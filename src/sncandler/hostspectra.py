@@ -815,6 +815,8 @@ def combine(measured, quantities=QUANTITIES, floor=None, contradiction=3.0):
     one kind (e.g. SDSS 3" and DESI 1.5" centres) are combined but their aperture sizes are listed: a gradient makes them
     differ for a real reason.  Returns a DataFrame: represents, quantity, value, err, n, chi2nu, used, left_out,
     apertures, contradictions, flag."""
+    if not len(measured):                            # no public spectrum: an empty table, not an error
+        return pd.DataFrame(columns=["represents", "quantity", "value", "err", "n", "chi2nu", "used", "left_out", "apertures", "contradictions", "flag"])
     fl = FLOOR | (floor or {})
     out, groups, same = [], [], []
     if "content" in measured and measured["content"].notna().any():   # archives serve one file under several names (GAMA holds 2dFGRS)

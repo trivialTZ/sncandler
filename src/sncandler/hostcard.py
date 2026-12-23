@@ -131,6 +131,9 @@ def _sed(d, h, z_hel, z_cmb):
     flags = list(p.checks.get("flags", []))
     if big:
         g = p.host
+        if p.host.get("catalogue_down"):
+            d.notes.append(f"host photometry: {'; '.join(str(x).split(':')[0] for x in p.host['catalogue_down'])} did not answer, so the galaxy's ellipse comes from "
+                           f"{p.host.get('size_source') or 'another catalogue'}: a later run can give a slightly different mass")
         d.put("host_photometry", "images", source="bigphot.assemble",
               note=f"large nearby galaxy {g.get('name', '')}: D25/2 = {g.get('a25_arcsec', np.nan):.0f}\" ({g.get('size_source', '')}); one ellipse of "
                    f"{_f(p.checks.get('aperture_arcsec')) or np.nan:.0f}\" for every band")

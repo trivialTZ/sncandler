@@ -229,6 +229,21 @@ def _csv_check(first):
     return f
 
 
+def patient(url, params, check, suffix="json", timeout=60, waits=(20, 60, 120)):
+    """fetch, but an archive that answers 'too many requests' (HTTP 429; the Legacy Surveys viewer does this to parallel clients) is
+    waited for and asked again (20, 60, 120 s) instead of being reported down at once.  Other failures raise SourceDown."""
+    host = urllib.parse.urlsplit(url).netloc
+    for k, w in enumerate((0,) + tuple(waits)):
+        if w:
+            time.sleep(w)
+            _down.pop(host, None)                  # the throttle is not an outage
+        try:
+            return fetch(url, params, check, suffix=suffix, timeout=timeout)
+        except SourceDown as e:
+            if "429" not in str(e) and "not asked again" not in str(e) or k == len(waits):
+                raise
+
+
 def first_that_works(*calls):
     """Try equivalent sources in order; raise SourceDown only if all of them fail.  A reply already in the cache from any of them is
     used before any archive is asked, so changing the order never asks again what an earlier run answered."""
@@ -571,8 +586,8 @@ def irsa_ebv(ra, dec):
 def cutout(ra, dec, size_arcsec=60.0, pixels=256, layers=("ls-dr10", "sdss")):
     """Colour JPEG bytes from the Legacy Surveys viewer, SDSS where it has none (north up, east left).  None without coverage."""
     for lay in layers:
-        b = fetch("https://www.legacysurvey.org/viewer/jpeg-cutout", {"ra": f"{ra:.6f}", "dec": f"{dec:.6f}", "layer": lay, "pixscale": f"{size_arcsec / pixels:.5f}",
-                  "size": pixels}, lambda x: "" if x[:2] == b"\xff\xd8" else "not a JPEG", suffix="jpg")
+        b = patient("https://www.legacysurvey.org/viewer/jpeg-cutout", {"ra": f"{ra:.6f}", "dec": f"{dec:.6f}", "layer": lay, "pixscale": f"{size_arcsec / pixels:.5f}",
+                  "size": pixels}, lambda x: "" if x[:2] == b"\xff\xd8" else "not a JPEG", suffix="jpg", timeout=25)
         if len(b) > 2000 * (pixels / 256) ** 2:          # an uncovered field is a flat tile that compresses to almost nothing
             return b
     return None
@@ -672,8 +687,9 @@ def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=
             extra = legacy_surveys(cra, cdec, rad)
         except SourceDown:
             continue
-        if _rows(extra):
-            T["ls"] = (pd.concat([ls, extra.assign(fetched=tag)], ignore_index=True) if _rows(ls) else extra.assign(fetched=tag)).drop_duplicates("ls_id")
+        if _rows(extra):          # sep from the supernova, like every other row
+            extra = extra.assign(fetched=tag, sep=sky.separation(ra, dec, extra.ra.to_numpy(float), extra.dec.to_numpy(float)))
+            T["ls"] = (pd.concat([ls, extra], ignore_index=True) if _rows(ls) else extra).drop_duplicates("ls_id")
     T["radii"] = {k: max(radii(x)[k] for x in zs) for k in ("images", "atlas", "spectra", "leda")}
     if not extras:
         return T, bad

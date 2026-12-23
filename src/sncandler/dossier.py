@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import textwrap
 import time
 import urllib.error
 import urllib.parse
@@ -187,23 +188,25 @@ class Dossier:
     def card(self, lang="en"):
         return card(self.as_dict(), lang)
 
-    def save(self, outdir, picture_too=True):
-        """Write <name>.json, <name>.csv (one row) and, if matplotlib is present, <name>.png.  Returns the paths."""
+    def save(self, outdir, picture_too=True, theme="light"):
+        """Write <name>.json, <name>.csv (one row) and, if matplotlib is present, <name>.png (theme: light or dark).  Returns the paths."""
         out = Path(outdir)
         out.mkdir(parents=True, exist_ok=True)
         base = out / _safe(self.get("name", self.input.get("text", "sn")))
-        js = base.with_suffix(".json")
+        js, table, png = (base.with_name(base.name + x) for x in (".json", ".csv", ".png"))      # not with_suffix: J208.36+40.28 holds dots
         tmp = js.with_suffix(f".tmp{os.getpid()}")
         tmp.write_text(json.dumps(self.as_dict(), indent=1, ensure_ascii=False))
         tmp.replace(js)
-        pd.DataFrame([self.row()]).to_csv(base.with_suffix(".csv"), index=False)
-        paths = [js, base.with_suffix(".csv")]
+        pd.DataFrame([self.row()]).to_csv(table, index=False)
+        paths = [js, table]
         if picture_too:
             try:
-                picture(self, base.with_suffix(".png"))
-                paths.append(base.with_suffix(".png"))
+                picture(self, png, theme=theme)
+                paths.append(png)
             except ImportError:
-                self.notes.append("picture not drawn: matplotlib is not installed")
+                self.notes.append("picture not drawn: matplotlib or pillow is not installed")
+            except Exception as e:                      # the numbers are saved and must still be shown
+                self.notes.append(f"picture not drawn: {type(e).__name__}: {e}")
         return paths
 
 
@@ -336,11 +339,34 @@ def _sexa(jpos):
 
 def sesame(name):
     """CDS Sesame (SIMBAD and NED).  Returns {resolver: dict or None (zero answers)}; resolvers that report an error are
-    left out and listed under '_failed'.  Raises SourceDown when no mirror answers."""
+    left out and listed under '_failed'.  Raises SourceDown when no mirror answers.
+
+    A mirror whose copy of SIMBAD is off answers 'zero' for objects it does hold (seen 2026-12-23), so a zero or an error from SIMBAD
+    or NED is asked of the next mirror too, and a position from any of them counts."""
     def ok(b):
         return "" if b"<Sesame" in b and b"</Sesame>" in b else "not a Sesame reply"
-    q = urllib.parse.quote(name)
-    b = query.first_that_works(*[lambda u=u: query.fetch(u + q, None, ok, suffix="xml") for u in SESAME])
+    out, failed, errs = {}, {}, []
+    for u in SESAME:
+        try:
+            got = _sesame_reply(query.fetch(u + urllib.parse.quote(name), None, ok, suffix="xml"))
+        except SourceDown as e:
+            errs.append(str(e))
+            continue
+        for f in got.pop("_failed"):
+            failed.setdefault(f.split(":")[0], f)
+        for k, v in got.items():
+            if out.get(k) is None:
+                out[k] = v
+        if all(out.get(k) for k in ("SIMBAD", "NED")):
+            break
+    if not out and not failed:
+        raise SourceDown(" | ".join(errs))
+    out["_failed"] = [f for k, f in failed.items() if k not in out]
+    return out
+
+
+def _sesame_reply(b):
+    """One Sesame reply -> {resolver: dict or None}, '_failed': [texts]."""
     root = ET.fromstring(b[:b.index(b"</Sesame>") + 9])
     out, failed = {}, []
     for r in root.iter("Resolver"):
@@ -415,7 +441,10 @@ def alert_fluxes(lc, min_drb=0.3, min_rb=0.2):
     f = sign * 10 ** (-0.4 * (d.magpsf.astype(float) - ALERT_ZP))
     t = pd.DataFrame({"mjd": d.mjd.astype(float), "band": d.band, "flux": f, "flux_err": np.abs(f) * d.sigmapsf.astype(float) * np.log(10) / 2.5,
                       "zp": ALERT_ZP, "candid": d.candid.astype(str)})
-    t = t[np.isfinite(t.flux) & (t.flux_err > 0)].drop_duplicates("candid").sort_values("mjd").reset_index(drop=True)
+    t = t[np.isfinite(t.flux) & (t.flux_err > 0)].drop_duplicates("candid").sort_values("mjd", kind="stable")
+    n = len(t)
+    t = t.drop_duplicates(["mjd", "band"]).reset_index(drop=True)          # ZTF can issue several alerts for one exposure
+    rep["dropped_repeats"] = n - len(t)
     rep["kept"] = len(t)
     return t, rep
 
@@ -622,6 +651,10 @@ def _resolve(d, name, refresh):
         d.put("other_names", sorted(aliases), source=", ".join(sorted(st["alias_src"])))
     if types:
         d.put("type", "; ".join(f"{t} ({s})" for s, t in types), source=", ".join(s for s, _ in types))
+        from .labels import family
+        other = [f"{t} ({s})" for s, t in types if family(re.sub(r"\s*\(object type.*", "", t)) == "non-Ia"]
+        if other:
+            d.notes.append(f"classified as {', '.join(other)}: a SALT fit and a Si II velocity only have a meaning for Type Ia supernovae")
     order = [pos[k] for k in ("ALeRCE", "TNS", "SIMBAD", "NED") if k in pos]
     # SIMBAD (value, error, reference) first; TNS host_redshift last: on ZTF DR2 it was the wrong one in 3 of 4 disagreements (2020kdb 0.24, DR2 0.124)
     sn_z.sort(key=lambda c: {"SIMBAD": 0, "TNS redshift": 1, "TNS host_redshift": 2}.get(c["source"], 3))
@@ -964,7 +997,13 @@ def _wiserep_rows(d, z, t_peak, refresh):
     return rows, t
 
 
+RISE = 13.0            # days: a nearby SN Ia is usually found about this long before maximum; only chooses which spectra to fetch
+
+
 def _spectra(d, z, t_peak, download, refresh, at_most=6):
+    """List the public spectra; with download, read the at_most nearest to maximum and measure Si II 6355 on them.  The nearest one
+    with a velocity gives si6355_v, a stable velocity before one that measure_line flags mc_unstable.  Without a maximum date (no light curve) maximum is guessed RISE days after discovery, and
+    the most precise velocity within 3 days of the best date is taken; the phase stays unknown."""
     from . import snspec as S
     rows = _tns_rows(d, z, t_peak)
     wrows, wtab = _wiserep_rows(d, z, t_peak, refresh)
@@ -978,7 +1017,12 @@ def _spectra(d, z, t_peak, download, refresh, at_most=6):
     pool = [dict(r, archive="TNS") for r in rows if r["public"] and r["file"]]
     seen = [r["mjd"] for r in pool]
     pool += [dict(r, archive="WISeREP") for r in wrows if r["mjd"] is None or not any(abs(r["mjd"] - m) < 0.05 for m in seen)]
-    use = sorted(pool, key=lambda r: abs(r["phase"]) if r["phase"] is not None else 99)[:at_most]
+    start = _f(d.get("discovery_mjd", None)) or min((r["mjd"] for r in pool if _f(r["mjd"]) is not None), default=None)
+    guess = None if start is None else start + RISE * (1 + z)
+
+    def away(r):
+        return abs(r["phase"]) if r["phase"] is not None else abs(r["mjd"] - guess) if _f(r["mjd"]) is not None and guess is not None else 999.0
+    use = sorted(pool, key=away)[:at_most]
     tables = {}
     ids = [r["spec_id"] for r in use if r["archive"] == "WISeREP"]
     if ids:
@@ -1005,14 +1049,19 @@ def _spectra(d, z, t_peak, download, refresh, at_most=6):
             d.ask("spectra", "Si II 6355", NONE, f"{r['instrument']} {r['mjd']}: {type(e).__name__}: {e}")
             continue
         n += 1
-        r.update(v_si=_f(m["v"]), v_si_err=_f(m["v_err_rec"]) or _f(m["v_err"]), pew_si=_f(m["pew"]), si_reason=m["reason"], path=str(path))
+        r.update(v_si=_f(m["v"]), v_si_err=_f(m["v_err_rec"]) or _f(m["v_err"]), pew_si=_f(m["pew"]), si_reason=m["reason"], si_unstable="mc_unstable" in str(m["flags"]), path=str(path))
         d.extra.setdefault("sn_spectra", []).append((r, t))
-        if best is None and r["v_si"] is not None:
-            best = r
+    good = sorted((r for r in use if r.get("v_si") is not None), key=lambda r: r["si_unstable"])         # keeps the order in time within each kind
+    good = [r for r in good if r["si_unstable"] == good[0]["si_unstable"]]
+    if good:
+        best = good[0] if good[0]["phase"] is not None else min(good, key=lambda r: (max(away(r) - away(good[0]) - 3, 0), r["v_si_err"] or 1e9))
+        d.extra["sn_spectra"].sort(key=lambda x: x[0] is not best)           # the measured one first: the picture shows it
     d.ask("spectra", "Si II 6355", FOUND if best else NONE, f"{n} public spectra measured" if n else "no public spectrum file read")
     if best:
+        late = best["mjd"] - d.get("discovery_mjd") if _f(best["mjd"]) is not None and _f(d.get("discovery_mjd", None)) is not None else None
         d.put("si6355_v", best["v_si"], best["v_si_err"], "km/s", f"snspec.measure_line ({best['archive']}, {best['instrument']}, MJD {best['mjd']})",
-              (f"at phase {best['phase']:+.1f} d" if best["phase"] is not None else "phase unknown (no maximum)") + "; error includes the repeat floor; positive = blueshift")
+              (f"at phase {best['phase']:+.1f} d" if best["phase"] is not None else "phase unknown (no maximum)" + (f", {late:.0f} d after discovery" if late is not None else ""))
+              + ("; unstable: the minimum moves with the noise, do not trust it alone" if best["si_unstable"] else "") + "; error includes the repeat floor; positive = blueshift")
         if best["phase"] is not None:
             v, e, why = S.phase_correct(best["v_si"], best["v_si_err"], best["phase"], "Si6355", "v")
             if _f(v) is not None:
@@ -1226,8 +1275,8 @@ def _resume_record(old, signature):
     return None
 
 
-def run_list(path, outdir, picture_too=False, **kw):
-    """One JSON per row. Resume successful rows with unchanged inputs and options unless refresh=True.
+def run_list(path, outdir, picture_too=False, theme="light", **kw):
+    """One JSON per row (and with picture_too a .png in the theme, light or dark). Resume successful rows with unchanged inputs and options unless refresh=True.
 
     The summary covers only the current list in input order. The list_file column identifies each JSON even when
     several rows have the same name. A row's z and z_err take precedence over list-wide defaults.
@@ -1242,17 +1291,17 @@ def run_list(path, outdir, picture_too=False, **kw):
         png = js.with_suffix(".png")
         signature = _list_signature(r, kw)
         previous = None if kw.get("refresh") else _resume_record(old, signature)
-        if previous is not None and (not picture_too or (old["input"].get("list_picture") and png.is_file())):
+        if previous is not None and (not picture_too or (old["input"].get("list_picture") in ((True, theme) if theme == "light" else (theme,)) and png.is_file())):
             rows_out.append(dict(previous, list_file=js.name))
             continue
         d = build(**{**kw, **r})
         d.input.update(list_name=r["name"], list_key=signature)
         if picture_too:
             try:
-                picture(d, png)
-                d.input["list_picture"] = True
-            except ImportError:
-                pass
+                picture(d, png, theme=theme)
+                d.input["list_picture"] = theme
+            except Exception as e:                      # also without matplotlib: one picture must not cost the list its numbers
+                d.notes.append(f"picture not drawn: {type(e).__name__}: {e}")
         record = d.as_dict()
         tmp = js.with_suffix(f".tmp{os.getpid()}")
         tmp.write_text(json.dumps(record, indent=1, ensure_ascii=False))
@@ -1438,92 +1487,393 @@ def card(dct, lang="en"):
 
 
 # ------------------------------------------------------------------ the picture
-def picture(d, path, size_arcsec=None):
-    """Finding chart (SN cross, host circle, north up, east left), light curve with the SALT model, host spectrum and the
-    best supernova spectrum, as far as each exists.  Needs matplotlib."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(2, 2, figsize=(11, 8.5))
-    ax = ax.ravel()
-    ra, dec = d.get("ra"), d.get("dec")
-    hra, hdec = d.get("host_ra", None), d.get("host_dec", None)
-    sep = float(sky.separation(ra, dec, hra, hdec)) if hra is not None else 0.0
-    size = size_arcsec or float(np.clip(4 * sep + 30, 40, 400))
-    try:
-        jpg = query.cutout(ra, dec, size, 256)
-    except SourceDown:
-        jpg = None
-    if jpg:
-        from PIL import Image
-        ax[0].imshow(Image.open(io.BytesIO(jpg)), extent=(size / 2, -size / 2, -size / 2, size / 2))
-        ax[0].plot(0, 0, "+", ms=16, mew=2, color="#ff3030")
-        if hra is not None:
-            dx, dy = sky.offsets(hra, hdec, ra, dec)
-            ax[0].plot(dx, dy, "o", ms=18, mfc="none", mew=1.5, color="#30c0ff")
-        ax[0].set_xlabel("east offset (arcsec)")
-        ax[0].set_ylabel("north offset (arcsec)")
-        ax[0].set_title(f"{d.get('name', '')}  host: {d.get('host_class', '-')}", fontsize=10)
+HOST_LINES = (("[O II]", 3728.8, 8), ("Ca H, K", 3952.2, 32), ("G band", 4305.6, 18), ("Hβ", 4862.7, 10), ("[O III]", 5008.2, 8), ("Mg b", 5176.6, 18),
+              ("Na D", 5895.6, 9), ("Hα, [N II]", 6572.0, 24), ("[S II]", 6725.5, 15), ("Ca II", 8544.4, 12))       # name, vacuum A, half width A
+CHART_LARGE = 150.0            # arcsec: wider fields hold a big galaxy, whose light the Legacy Surveys' sky subtraction eats
+
+
+def _jpeg(b):
+    return "" if b[:2] == b"\xff\xd8" else "not a JPEG"
+
+
+def _chart(ra, dec, size, pixels=640):
+    """Colour image of a field (north up, east left).  Returns (RGB array or None, archive, {archive that failed: why}).  Wide
+    fields ask SDSS first, small ones the deeper Legacy Surveys; then Pan-STARRS1 and the all-sky DSS2.  An image with a quarter
+    of its area empty, or 1 % of it burnt out, is used only if no archive has a better one."""
+    from PIL import Image
+    p = f"{size / pixels:.4f}"
+    hips = lambda h: query.fetch("https://alasky.cds.unistra.fr/hips-image-services/hips2fits", dict(hips=h, width=pixels, height=pixels, fov=f"{size / 3600:.6f}",      # noqa: E731
+                                 projection="TAN", coordsys="icrs", ra=f"{ra:.6f}", dec=f"{dec:.6f}", format="jpg"), _jpeg, suffix="jpg", timeout=40)
+    ask = {"SDSS": lambda: query.fetch("https://skyserver.sdss.org/dr18/SkyServerWS/ImgCutout/getjpeg", dict(ra=f"{ra:.6f}", dec=f"{dec:.6f}", scale=p, width=pixels,
+                                       height=pixels), _jpeg, suffix="jpg"),
+           "Legacy Surveys": lambda: query.cutout(ra, dec, size, pixels, layers=("ls-dr10",)),
+           "Pan-STARRS1": lambda: hips("CDS/P/PanSTARRS/DR1/color-i-r-g"), "DSS2": lambda: hips("CDS/P/DSS2/color")}
+    order = list(ask) if size > CHART_LARGE else ["Legacy Surveys", "SDSS", "Pan-STARRS1", "DSS2"]
+    best, failed = (0.9, None, ""), {}
+    for name in order:
+        try:
+            b = ask[name]()
+        except SourceDown as e:
+            if "outside the SDSS footprint" not in str(e) and "HTTP Error 404" not in str(e):
+                failed[name] = str(e)
+            continue
+        if not b:
+            continue
+        x = np.asarray(Image.open(io.BytesIO(b)).convert("RGB"), float) / 255
+        n = len(x) // 16 * 16
+        empty = float((x[:n, :n].mean(axis=2).reshape(n // 16, 16, n // 16, 16).std(axis=(1, 3)) < 1e-3).mean())       # sky has noise, a gap has none
+        burnt = float((x.min(axis=2) > 0.98).mean()) if empty < 0.9 else 0.0
+        if empty + burnt < best[0]:
+            best = (empty + burnt, x, name)
+        if empty < 0.25 and burnt < 0.01:
+            break
+    return best[1], best[2], failed
+
+
+def _field(d, size=None):
+    """(centre ra, dec, width) of the finding chart: supernova and host both inside, and the host whole where its size is known."""
+    ra, dec, hra, hdec = (d.get(k, None) for k in ("ra", "dec", "host_ra", "host_dec"))
+    if ra is None:
+        ra, dec, hra, hdec = hra, hdec, None, None
+    if ra is None:
+        return None
+    dx, dy = sky.offsets(hra, hdec, ra, dec) if hra is not None else (0.0, 0.0)
+    sep, x25, re50 = float(np.hypot(dx, dy)), _f(d.get("host_x_d25", None)), _f(d.get("host_re_arcsec", None))
+    r = sep / x25 if x25 and sep > 5 else 3.0 * (re50 or 0.0)                     # the galaxy's radius on the sky
+    half = size / 2 if size else float(np.clip(min(0.5 * sep + 1.15 * r, 1.4 * sep + 120), max(0.75 * sep + 8, 20), 900))
+    f = min(0.5, 0.7 * half / sep) if sep > 0 else 0.0                              # half-way to the host, unless that puts the supernova outside
+    return ra + f * dx / 3600 / math.cos(math.radians(dec)), dec + f * dy / 3600, 2 * half
+
+
+def _nice(name):
+    """'NGC5353' -> 'NGC 5353'."""
+    return re.sub(r"^(NGC|IC|UGC|UGCA|PGC|ESO|MCG|Mrk|CGCG|VCC|DDO)(?=\d)", r"\1 ", str(name))
+
+
+def _host_label(d):
+    """The host's name, with its Messier number when the TNS gives both; None without a host."""
+    n = d.get("host_name", None)
+    if n is None:
+        if d.get("host_ra", None) is None:
+            return None
+        from astropy.coordinates import SkyCoord
+        c = SkyCoord(d.get("host_ra"), d.get("host_dec"), unit="deg")
+        return "J" + c.ra.to_string("hour", sep="", precision=1, pad=True) + _pm(c.dec.to_string(sep="", precision=0, alwayssign=True, pad=True))
+    other = [x.strip() for x in str(d.get("tns_hostname", "")).split(",")]
+    m = next((x for x in other if re.match(r"^M\s?\d+$", x)), None) if n in other else None
+    return f"{m.replace(' ', '')} ({_nice(n)})" if m else _nice(n)
+
+
+def _clean_spectrum(w, f, ivar=None, step=5.0):
+    """Wavelength and flux for drawing: no bad pixels (no weight, exactly zero, not finite), means in steps of 5 A."""
+    w, f = np.asarray(w, float), np.asarray(f, float)
+    ok = np.isfinite(w) & np.isfinite(f) & (f != 0)
+    if ivar is not None:
+        ok &= np.asarray(ivar, float) > 0
+    w, f = w[ok], f[ok]
+    if len(w) < 10 or np.median(np.diff(w)) > 0.6 * step:
+        return w, f
+    k = ((w - w[0]) // step).astype(int)
+    n = np.bincount(k)
+    return np.bincount(k, w)[n > 0] / n[n > 0], np.bincount(k, f)[n > 0] / n[n > 0]
+
+
+def _lines_seen(w, f, lines=HOST_LINES):
+    """The lines that stand out of a galaxy spectrum: (name, wavelength, +1 emission or -1 absorption)."""
+    out = []
+    for name, l0, h in lines:
+        near = np.abs(w - l0)
+        a, side = near <= h, (near > 1.3 * h) & (near < 1.3 * h + 45)
+        if a.sum() < 2 or side.sum() < 8 or np.ptp(np.sign(w[side] - l0)) == 0:
+            continue
+        cont, noise = np.median(f[side]), 1.48 * np.median(np.abs(f[side] - np.median(f[side])))
+        up, down = f[a].max() - cont, cont - f[a].min()
+        s = 1 if up > down else -1
+        if max(up, down) > max((4 if s > 0 else 2.5) * noise, 0.08 * abs(cont)) and (s > 0 or (cont - f[a]).mean() > 3 * noise / math.sqrt(a.sum())):
+            out.append((name, l0, s))
+    return out
+
+
+def _missing(d, step, what):
+    """Why a panel is not there: (text, True if an archive failed); None when the step was switched off or does not apply."""
+    rows = [a for a in d.asked if a["step"] == step]
+    bad = [a["service"] for a in rows if a["status"] == FAILED]
+    if bad:
+        return f"{what} missing: {', '.join(dict.fromkeys(bad))} failed. This does not mean that nothing is there; run it again later.", True
+    rows = [a for a in rows if a["service"] != "user file"]
+    if not rows or any("switched off" in a["note"] or "no supernova" in a["note"] or "quick mode" in a["note"] for a in rows):
+        return None
+    a = next((a for a in reversed(rows) if a["status"] == NOT_ASKED), None)
+    if a:
+        return f"No {what.lower()}: {a['note']}.", False
+    return f"No {what.lower()}: the archives answered and have none.", False
+
+
+def _head(ax, title, sub=""):
+    ax.annotate(title, (0, 1), (0, 24), xycoords="axes fraction", textcoords="offset points", fontsize=13, weight="bold", va="bottom")
+    ax.annotate(sub, (0, 1), (0, 9), xycoords="axes fraction", textcoords="offset points", fontsize=10.5, va="bottom", color=ax.xaxis.label.get_color())
+
+
+def _pm(x):
+    return str(x).replace("-", "−")
+
+
+def _draw_chart(ax, d, c, img, field, archive):
+    from matplotlib import patheffects
+
+    from . import _style
+    ra0, dec0, size = field
+    top = np.percentile(img.max(axis=2), 99.8)
+    _style.sky_axis(ax, np.clip(img / max(top, 0.3), 0, 1) ** 0.9, size)
+    edge, amber = [patheffects.withStroke(linewidth=2.5, foreground="#000000b0")], _style.colours("dark").amber
+    marks = []
+    if d.get("ra", None) is not None:
+        marks.append((*sky.offsets(d.get("ra"), d.get("dec"), ra0, dec0), str(d.get("name", "supernova")), amber))
+    if d.get("host_ra", None) is not None:
+        marks.append((*sky.offsets(d.get("host_ra"), d.get("host_dec"), ra0, dec0), _host_label(d), "white"))
+    marks = [(float(x), float(y), n, k) for x, y, n, k in marks if max(abs(x), abs(y)) < size / 2]
+    u = size / 100
+    for i, (x, y, name, k) in enumerate(marks):
+        if k == amber:
+            for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                ax.plot([x + 1.6 * u * a, x + 5 * u * a], [y + 1.6 * u * b, y + 5 * u * b], color=k, lw=2.2, path_effects=edge, solid_capstyle="butt")
+        else:
+            ax.plot(x, y, "o", ms=13, mfc="none", mec=k, mew=1.6, path_effects=edge)
+        up = y >= marks[1 - i][1] if len(marks) == 2 else y < 0
+        if abs(y + (9 if up else -9) * u) > 47 * u:
+            up = not up
+        ha = "center" if abs(x) < 32 * u else "left" if x > 0 else "right"
+        ax.text(x if ha == "center" else math.copysign(48 * u, x), y + (6.5 if up else -6.5) * u, name, color=k, weight="bold", fontsize=12, ha=ha,
+                va="bottom" if up else "top", path_effects=edge)
+    ax.text(-0.92 * size / 2, -0.90 * size / 2, f"{archive}, north up", color="white", fontsize=9, ha="right", va="bottom")
+    for t in ax.texts:
+        t.set_path_effects(edge)
+        t.set_fontsize(max(t.get_fontsize(), 10))
+
+
+def _draw_lightcurve(ax, d, c):
+    from . import _style
+    t = d.extra["lc"]
+    f = d.extra.get("salt") or {}
+    f = f if f.get("converged") else {}
+    t0 = f.get("t0") or float(t.mjd[t.flux.idxmax()])
+    y = t.flux * 10 ** (-0.4 * (t.zp - 25)) * 0.36308                                # microjansky, AB zero point
+    e = t.flux_err * 10 ** (-0.4 * (t.zp - 25)) * 0.36308
+    use = (t.mjd - t0).between(-25, 80)
+    use = use if use.any() else use | True
+    unit, name = (1e-3, "mJy") if y[use].max() > 2000 else (1.0, "µJy")
+    x, y, e, z = t.mjd - t0, y * unit, e * unit, d.get("z", 0.0)
+    look, taken = {}, set()
+    for b in sorted(set(t.band[use]), key=lambda b: ("ubgcvroizyjhk".find(str(b)[-1].lower()), str(b))):
+        k, m = _style.band(b, c)
+        if (k, m) in taken:                                                        # B and b of two cameras: same colour, another marker
+            m = next((q for q in "osD^vP*Xph<>" if (k, q) not in taken), m)
+        taken.add((k, m))
+        look[b] = (k, m)
+    top = [float(np.nanpercentile(y[use], 99.5))]
+    if f:
+        import sncosmo
+        m, v = (str(d.input.get("salt", "salt3")).split(" ") + [None])[:2]
+        mod = sncosmo.Model(sncosmo.get_source(m, version=v or None), effects=[sncosmo.F99Dust(r_v=3.1)], effect_names=["mw"], effect_frames=["obs"])
+        mod.set(z=z, mwebv=d.get("ebv_sf11"), t0=t0, x0=f["x0"], x1=f["x1"], c=f["c"])
+        tt = np.linspace(-15 * (1 + z), 45 * (1 + z), 300)
+        for b in look:
+            try:
+                yy = mod.bandflux(b, t0 + tt, zp=25, zpsys="ab") * 0.36308 * unit
+            except Exception:               # a band the model does not cover
+                continue
+            ax.plot(tt, yy, color=look[b][0], lw=1.8, zorder=2)
+            top.append(float(yy.max()))
+    seen, first = [], float(x[use].min())
+    for b, (k, m) in look.items():
+        q = use & (t.band == b)
+        label = {"ztf": "ZTF ", "atlas": "ATLAS "}.get(b[:-1], b[:-1] + " " if len(b) > 1 else "") + b[-1]
+        seen.append(ax.errorbar(x[q], y[q], e[q], fmt=m, ms=5.5, color=k, mec=c.surface, mew=0.6, elinewidth=1, label=label, zorder=3))
+    lim = d.extra.get("limits")
+    if lim is not None and len(lim) and {"mjd", "fid", "diffmaglim"} <= set(lim.columns):
+        xl, yl = lim.mjd.astype(float) - t0, 10 ** (-0.4 * (lim.diffmaglim.astype(float) - 25)) * 0.36308 * unit
+        q = xl.between(-22, x[use].min())                                              # before the first detection: when it was not there yet
+        if q.any():
+            first = min(first, xl[q].min())
+            seen.append(ax.plot(xl[q], yl[q], "v", ms=5, mfc="none", mec=c.muted, mew=1, label="not seen (limit)", zorder=1)[0])
+    ax.axhline(0, color=c.edge, lw=0.8, zorder=0)
+    ax.set_xlim(max(-25, min(-17, first - 2)), min(80, max(20, x[use].max() + 3)))
+    ax.set_ylim(min(-0.04 * max(top), 1.1 * float(np.nanpercentile(y[use], 1))), 1.1 * max(top))
+    ax.set_xlabel("Days from maximum light" if f else "Days from the brightest point")
+    ax.set_ylabel(f"Flux ({name})")
+    ax.legend(loc="upper right", handles=seen, ncols=1 + (len(look) > 5))
+    src = str(d.extra.get("lc_source", ""))
+    src = "ZTF alerts" if src.startswith("ZTF alerts") else src.split(":")[0].split("(")[0].strip()[:40]
+    if f:
+        _head(ax, f"Light curve and {str(d.input.get('salt', 'salt3')).split(' ')[0].upper()} fit",
+              f"width $x_1$ = {_pm(fmt(d.get('salt_x1'), d.err('salt_x1')))}, colour $c$ = {_pm(fmt(d.get('salt_c'), d.err('salt_c')))}; {src}")
     else:
-        ax[0].text(0.5, 0.5, "no image (Legacy Surveys / SDSS)", ha="center", transform=ax[0].transAxes)
-    t = d.extra.get("lc")
-    col = {"ztfg": "#2a9d4b", "ztfr": "#d1495b", "ztfi": "#6a4c93", "atlasc": "#1f77b4", "atlaso": "#ff7f0e"}
-    if t is not None and len(t):
-        t0 = d.get("salt_t0", None) or float(t.mjd[t.flux.idxmax()])
-        for b, x in t.groupby("band"):
-            s = 10 ** (-0.4 * (x.zp.to_numpy(float) - 25))
-            ax[1].errorbar(x.mjd - t0, x.flux / s, x.flux_err / s, fmt="o", ms=3, color=col.get(b), label=b)
-        f = d.extra.get("salt") or {}
-        if f.get("converged"):
-            import sncosmo
-            m, v = d.input.get("salt", "salt3").split(" ")[0], (d.input.get("salt", "").split(" ") + [None])[1] or None
-            mod = sncosmo.Model(sncosmo.get_source(m, version=v), effects=[sncosmo.F99Dust(r_v=3.1)], effect_names=["mw"], effect_frames=["obs"])
-            mod.set(z=d.get("z"), mwebv=d.get("ebv_sf11"), t0=f["t0"], x0=f["x0"], x1=f["x1"], c=f["c"])
-            tt = np.linspace(f["t0"] - 15 * (1 + d.get("z")), f["t0"] + 45 * (1 + d.get("z")), 300)
-            for b in t.band.unique():
-                try:
-                    ax[1].plot(tt - t0, mod.bandflux(b, tt, zp=25, zpsys="ab"), color=col.get(b), lw=1)
-                except Exception:
-                    pass
-        lim = d.extra.get("limits")
-        if lim is not None and len(lim) and {"mjd", "fid", "diffmaglim"} <= set(lim.columns):
-            for fid, x in lim.groupby("fid"):
-                ax[1].plot(x.mjd - t0, 10 ** (-0.4 * (x.diffmaglim.astype(float) - 25)), "v", ms=4, alpha=0.4, color=col.get(ZTF_BANDS.get(int(fid))))
-        ax[1].set_xlim(-30, 90)
-        ax[1].axhline(0, color="0.6", lw=0.5)
-        ax[1].set_xlabel("observer days from t0")
-        ax[1].set_ylabel("flux (zero point 25)")
-        ax[1].legend(fontsize=8)
-        ax[1].set_title(str(d.extra.get("lc_source", ""))[:60], fontsize=8)
+        why = next((a["note"] for a in d.asked if a["service"] == "SALT fit" and a["status"] != FOUND), "")
+        _head(ax, "Light curve", f"{src}; no SALT fit: {why}"[:75] if why else src)
+
+
+def _draw_sn_spectrum(ax, d, c):
+    from astropy.time import Time
+    r, s = next((x for x in d.extra["sn_spectra"] if x[0].get("v_si") is not None), d.extra["sn_spectra"][0])
+    z = d.get("z", 0.0)
+    w, f = _clean_spectrum(s.wave_obs, s.flux)
+    w = w / (1 + z)
+    q = (w > 3300) & (w < 9800)
+    w, f = (w[q], f[q]) if q.sum() > 50 else (w, f)
+    smooth = pd.Series(f).rolling(21, center=True, min_periods=5).median().to_numpy()                 # over 100 A: what a broad line is, a bad pixel is not
+    f, smooth = f / np.nanmax(smooth), smooth / np.nanmax(smooth)
+    q = np.abs(f - smooth) < 0.5
+    w, f = w[q], f[q]
+    ax.plot(w, f, color=c.ink, lw=1.2)
+    lo, hi = float(np.nanpercentile(f, 0.5)), max(1.12, float(f.max()) + 0.04)
+    v = r.get("v_si")
+    if v is not None:
+        lam = 6355.0 * math.sqrt((1 - v / 299792.458) / (1 + v / 299792.458))
+        red = f[(w > 5900)]
+        y = min(max(float(np.nanpercentile(red, 99.5)) + 0.10, 0.5), 1.0) if len(red) else 0.8
+        y0 = float(np.interp(lam, w, f))
+        ax.plot([lam, lam], [y0, y], color=c.amber, lw=1.6)
+        ax.plot([6355, 6355], [float(np.interp(6355, w, f)), y], color=c.muted, lw=1, ls=(0, (3, 2)))
+        ax.annotate("", (lam, y), (6355, y), arrowprops=dict(arrowstyle="-|>", color=c.amber, lw=1.6, shrinkA=0, shrinkB=0))
+        v2, e2 = round_err(v, r.get("v_si_err"))
+        ax.annotate(f"Si II 6355 Å\n{v2:,.0f}" + (f" ± {e2:,.0f}" if e2 else "") + " km/s" + (" (unstable)" if r.get("si_unstable") else ""),
+                    (6355, y), (8, 0), textcoords="offset points", va="center", fontsize=11, linespacing=1.35)
+    ax.set_xlim(w.min(), w.max())
+    ax.set_ylim(min(0.0, lo) - 0.02, hi)
+    ax.set_xlabel("Rest wavelength (Å)")
+    ax.set_ylabel("Relative flux")
+    ax.set_yticks([0, 0.5, 1])
+    p, disc, mjd = r.get("phase"), _f(d.get("discovery_mjd", None)), _f(r.get("mjd"))
+    if p is not None:
+        when = ", at maximum light" if abs(p) < 0.5 else f", {abs(p):.0f} day{'s' * (round(abs(p)) != 1)} {'before' if p < 0 else 'after'} maximum"
     else:
-        ax[1].text(0.5, 0.5, "no light curve", ha="center", transform=ax[1].transAxes)
-    hs = d.extra.get("hostspec_plot")
-    if hs:
-        g, z, _ = hs
-        w, f, iv = g.wave_vac.to_numpy(float) / (1 + z), g.flux.to_numpy(float), g.ivar.to_numpy(float)
-        ax[2].plot(w, np.where(iv > 0, f, np.nan), lw=0.5, color="0.2")
-        for l0 in (4862.7, 5008.2, 6564.6, 6585.3):
-            ax[2].axvline(l0, color="#d1495b", lw=0.5, alpha=0.5)
-        ax[2].set_xlabel("rest wavelength, vacuum (A)")
-        ax[2].set_title(f"host spectrum {d.get('hostspec_file', '')}: {d.get('hostspec_class', '')}", fontsize=9)
-    else:
-        ax[2].text(0.5, 0.5, "no host spectrum fetched", ha="center", transform=ax[2].transAxes)
-    sp = d.extra.get("sn_spectra")
-    if sp:
-        r, s = next(((r, s) for r, s in sp if r.get("v_si") is not None), sp[0])
-        z = d.get("z")
-        ax[3].plot(s.wave_obs / (1 + z), s.flux, lw=0.6, color="0.2")
-        ax[3].axvline(6355.0, color="0.6", lw=0.5)
-        if r.get("v_si") is not None:
-            ax[3].axvline(6355.0 * np.sqrt((1 - r["v_si"] / 299792.458) / (1 + r["v_si"] / 299792.458)), color="#d1495b", lw=1)
-        ax[3].set_xlabel("rest wavelength (A)")
-        ax[3].set_title(f"{r['instrument']} MJD {r['mjd']:.0f} phase {r['phase']}: Si II {fmt(r.get('v_si'), r.get('v_si_err'), 'km/s', none_text='')}", fontsize=9)
-    else:
-        ax[3].text(0.5, 0.5, "no supernova spectrum downloaded", ha="center", transform=ax[3].transAxes)
-    for a in ax:
-        if not a.has_data() and not a.images:
-            a.set_axis_off()
-    fig.tight_layout()
-    fig.savefig(path, dpi=110)
-    plt.close(fig)
+        when = f", {mjd - disc:.0f} days after discovery" if mjd and disc is not None and mjd - disc >= 0.5 else ""
+    _head(ax, "Supernova spectrum" + when, ", ".join(str(x) for x in ("" if r.get("instrument") == "Other" else r.get("instrument"), Time(mjd, format="mjd").strftime("%Y-%m-%d") if mjd else None,
+                                                                      f"from {r.get('archive', 'a public archive')}") if x))
+
+
+def _draw_host_spectrum(ax, d, c):
+    g, z, label = d.extra["hostspec_plot"]
+    w, f = _clean_spectrum(g.wave_vac, g.flux, g.ivar)
+    w, f = w / (1 + z), f / np.nanmedian(f)
+    lo, hi = np.nanpercentile(f, [0.5, 99.5])
+    seen = _lines_seen(w, f)
+    for name, l0, s in seen:
+        if s > 0:
+            hi = max(hi, float(f[np.abs(w - l0) < 25].max()))
+    lo, hi = min(lo, 0.0) if lo < 0.35 * hi else lo, float(hi)
+    room, span = hi - lo, w.max() - w.min()
+    ok = (f > lo - 0.5 * room) & (f < hi + 0.1 * room)                                       # far off the scale of light and lines: bad pixels
+    ax.plot(w[ok], f[ok], color=c.ink, lw=1.0)
+    dips = [float(f[np.abs(w - l0) < 25].min()) for _, l0, s in seen if s < 0]
+    ax.set_xlim(w.min(), w.max())
+    ax.set_ylim(min([lo - 0.04 * room] + [y - 0.22 * room for y in dips]), hi + (0.15 if any(s > 0 for *_, s in seen) else 0.08) * room)
+    pt = 72 * ax.get_position().height * ax.figure.get_figheight() / np.ptp(ax.get_ylim())         # points per unit of flux
+    before = {1: (-1e9, 0.0), -1: (-1e9, 0.0)}
+    for name, l0, s in seen:
+        h = f[np.abs(w - l0) < 25]
+        y, close = float(h.max() if s > 0 else h.min()), l0 - before[s][0] < 0.09 * span
+        drop = y * pt - before[s][1] + 14 if close and s < 0 and abs(y * pt - 8 - before[s][1]) < 12 else 8.0       # not on the label before it
+        if s < 0 and y * pt - drop - 12 < ax.get_ylim()[0] * pt:
+            continue
+        before[s] = (l0, y * pt - drop)
+        ha = "left" if (close and s > 0) or l0 - w.min() < 0.05 * span else "right" if w.max() - l0 < 0.05 * span else "center"
+        ax.annotate(name, (l0, y), (0, s * drop), textcoords="offset points", ha=ha, va="bottom" if s > 0 else "top", fontsize=10.5, color=c.blue if s > 0 else c.amber,
+                    arrowprops=dict(arrowstyle="-", color=c.edge, lw=0.8, shrinkA=0, shrinkB=2, relpos=(0.5 if ha == "center" else float(ha == "right"), 0.5)))
+    ax.set_xlabel("Rest wavelength (Å)")
+    ax.set_ylabel("Relative flux")
+    k = str(d.get("hostspec_class", "unknown"))
+    _head(ax, f"Spectrum of the host: {k}" if k != "unknown" else "Spectrum of the host", re.sub(r"\s[0-9a-f]{8}-[0-9a-f-]{27}$", "", str(label)))
+
+
+def _numbers(d):
+    """The strip of key numbers: [(label, value, small print)]."""
+    out = []
+    ty = str(d.get("type", "")).split(";")[0]                  # 'SN Ia (TNS)', 'SNIa (object type SN*) (SIMBAD)'
+    if ty:
+        out.append(("Type", re.sub(r"^SN(?=I)", "SN ", ty.split(" (")[0]), f"from {ty.rsplit('(', 1)[1].rstrip(')')}" if "(" in ty else ""))
+    if _f(d.get("z", None)) is not None:
+        v, _, e = fmt(d.get("z"), d.err("z"), none_text="").strip().partition(" ± ")
+        out.append(("Redshift", v, (f"± {e}, " if e else "") + ("host" if str(d.values["z"]["source"]).startswith("host") else str(d.values["z"]["source"])[:14])))
+    host, klass = _host_label(d), str(d.get("host_class", ""))
+    if klass:
+        sep = _f(d.get("host_sep_arcsec", None))
+        out.append(("Host galaxy", host or "none found", f'{sep:.0f}" from the supernova' if host and sep is not None else ""))
+    if (ph := _f(d.get("host_p_host", None))) is not None:
+        out.append(("Probability it is the host", f"{ph:.2f}" if ph < 0.995 else "> 0.99", f"rated {klass}"))
+    if _f(d.get("host_logm", None)) is not None:
+        e = _f(d.err("host_logm"))
+        out.append(("Host mass, log $M/M_\\odot$", f"{d.get('host_logm'):.2f}", f"± {e:.2f} dex, stars only" if e else "stars only, no error given"))
+    elif host and "host_logm_rejected" in d.values:
+        out.append(("Host mass, log $M/M_\\odot$", "not usable", "see the text output"))
+    if _f(d.get("ebv_sf11", None)) is not None:
+        v, _, e = fmt(d.get("ebv_sf11"), d.err("ebv_sf11"), none_text="").strip().partition(" ± ")
+        out.append(("Milky Way E(B−V)", f"{v} mag", f"± {e} mag" if e else ""))
+    return out
+
+
+def picture(d, path, size_arcsec=None, theme="light"):
+    """One page on a supernova: key numbers, finding chart (north up, east left), light curve with the SALT fit, the supernova
+    spectrum nearest maximum and the host spectrum.  Only what exists is drawn; what is missing is named below, and an archive
+    that failed is told from one that has nothing.  size_arcsec: width of the chart (default: supernova and host both inside).
+    theme: 'light' or 'dark'.  path: .png or .webp (or .pdf, .svg).  Needs matplotlib and pillow."""
+    from matplotlib.figure import Figure
+
+    from . import _style
+    field, img, archive, failed, notes = _field(d, size_arcsec), None, "", {}, []
+    if field:
+        img, archive, failed = _chart(*field)
+        if img is None:
+            notes.append((f"Image missing: {', '.join(failed)} failed. This does not mean that nothing is there; run it again later.", True) if failed
+                         else ("No image: no archive covers this position.", False))
+    lc, X = d.extra.get("lc"), d.extra
+    charts = []
+    for ok, draw, step, what in ((lc is not None and len(lc), _draw_lightcurve, "lightcurve", "Light curve"), (X.get("sn_spectra"), _draw_sn_spectrum, "spectra", "Supernova spectrum"),
+                                 (X.get("hostspec_plot"), _draw_host_spectrum, "hostspec", "Host spectrum")):
+        if ok:
+            charts.append(draw)
+        elif (why := _missing(d, step, what)) is not None:
+            notes.append(why)
+    shown = {s for s, k in (("lightcurve", _draw_lightcurve), ("spectra", _draw_sn_spectrum), ("hostspec", _draw_host_spectrum)) if k in charts}
+    other = list(dict.fromkeys(a["service"] for a in d.asked if a["status"] == FAILED and (a["step"] in shown or a["step"] in ("name", "dust", "host"))))
+    if other:
+        notes.append(("Archives that failed: " + ", ".join(other) + ". What they hold may be missing here; run it again later.", True))
+    with _style.theme(theme) as c:
+        W, m, numbers, n, chart = 11.17, 0.12, _numbers(d), len(charts), img is not None                    # inches; m: outer margin
+        over, under, gap, left = 0.6, 0.62, 0.9, 0.62                    # above, below and left of a pair of axes: titles and tick labels
+        rows = {(True, 3): [3.7, 2.5], (True, 2): [4.6], (True, 1): [3.7], (True, 0): [4.6], (False, 3): [2.8, 2.5], (False, 2): [2.8], (False, 1): [3.2]}.get((chart, n), [])
+        notes = [(line, bad) for text, bad in notes for line in textwrap.wrap(text, 150)]
+        alone = chart and not n                                          # the chart alone: the numbers stand beside it, not above
+        head = 0.65 if alone else 1.5
+        H = head + sum(rows) + (over + (under if n else 0.1)) * len(rows) + 0.2 * len(notes) + m
+        fig = Figure(figsize=(W, H))
+
+        def box(x, top, w, h):
+            return fig.add_axes((x / W, (H - top - h) / H, w / W, h / H))
+        fig.text(m / W, 1 - 0.36 / H, str(d.get("name", d.input.get("text", ""))), fontsize=24, weight="bold", va="center")
+        for i, (label, value, small) in enumerate(numbers):
+            x, y = (5.8 + i % 2 * 2.7, 1.1 + i // 2 * 1.2) if alone else (m + i * (W - m) / max(len(numbers), 5), 0.84)
+            fig.text(x / W, 1 - y / H, label, fontsize=10.5, color=c.muted, va="center")
+            fig.text(x / W, 1 - (y + 0.24) / H, value, fontsize=15 if len(value) < 14 else 12.5, weight="bold", va="center")
+            fig.text(x / W, 1 - (y + 0.47) / H, small, fontsize=10, color=c.muted, va="center")
+        where, y = [], head
+        if chart:                                            # the chart as tall as what stands beside it, titles included
+            side = rows[0] + over - 0.1
+            _draw_chart(box(m, y + 0.1, side, side), d, c, img, field, archive)
+            x0 = m + side + gap
+            k = min(n, 2) if n < 3 else 1
+            h = (rows[0] - (k - 1) * (over + under)) / max(k, 1)
+            where = [(x0, y + over + i * (h + over + under), W - x0 - 0.22, h) for i in range(k)]
+        elif n in (1, 3):
+            where = [(left, y + over, W - left - 0.22, rows[0])]
+        w = (W - 2 * left - 0.22 - 0.2) / 2
+        where += [(left + i * (w + left + 0.2), H - m - 0.2 * len(notes) - under - rows[-1], w, rows[-1]) for i in range(n - len(where))]
+        for draw, a in zip(charts, where):
+            draw(box(*a), d, c)
+        for i, (text, bad) in enumerate(reversed(notes)):
+            fig.text(m / W, (m + 0.2 * i) / H, text, fontsize=10, color=c.bad if bad else c.muted, va="center")
+        if Path(path).suffix.lower() in (".png", ".webp"):
+            _style.save(fig, path, width_px=1676, colours_png=None)
+        else:
+            fig.savefig(path)
     return path

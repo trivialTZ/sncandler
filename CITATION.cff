@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "sncandler: Type Ia supernovae and host galaxies, held up to the light"
 message: "If you use sncandler in your research, please cite this software along with the underlying public surveys and models it queries."
 type: software
-version: "0.7.1"
+version: "0.8.0"
 date-released: "2026-12-23"
 license: MIT
 repository-code: "https://github.com/trivialTZ/sncandler"

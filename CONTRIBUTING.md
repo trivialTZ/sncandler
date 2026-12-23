@@ -12,7 +12,7 @@ Reports of wrong numbers are the most useful contribution. Give the object or th
    ruff check src/
    ```
    Tests never use the network. Those that need templates are skipped until you run `sncandler data --sed --get`.
-3. Add a line to `CHANGELOG.md` under *Unreleased*. A new module also needs a row in the README module index.
+3. Add a line to `CHANGELOG.md` under *Unreleased*. A new module also needs a row in `docs/modules.md`.
 
 ## What belongs here
 
@@ -21,6 +21,13 @@ Reports of wrong numbers are the most useful contribution. Give the object or th
 - Data from others go in only with a licence that allows it, and with a row in `THIRD_PARTY.md`. Otherwise fetch them from their source, as `sedgrids.py` does. "Free to download" is not a licence to pass on.
 - New dependencies are optional extras, imported inside the function that needs them.
 - Never start worker processes with `fork` in a program that has threads. Use `multiprocessing.get_context("spawn")`.
+
+## Pages and pictures
+
+- The README is one page: what the tool does, in pictures. Everything longer goes to `docs/`.
+- Every picture of data comes from a script in `examples/`, from public data or data marked SYNTHETIC. Never retouch one. Run the script again when the tool changes: `python examples/NAME.py`.
+- Draw with `sncandler._style`, once for light pages and once for dark ones. Keep a still picture below 300 KB and all of `assets/` below 12 MB.
+- `tests/test_release.py` checks links, pictures, counts and versions.
 
 ## Versions
 

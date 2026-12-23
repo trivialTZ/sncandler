@@ -57,3 +57,6 @@ jobs:
 
       - name: Run offline unit tests
         run: pytest -q -n auto --dist loadfile --timeout 180 -rs --durations 10
+
+      - name: Run the example that needs no network
+        run: python examples/check_your_estimator.py --quick --out pictures

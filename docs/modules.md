@@ -1,0 +1,96 @@
+[Home](../README.md) · [All pages](README.md)
+
+# Modules
+
+Find what you want to do; the second column is what to call. Every module's docstring says what it assumes and what was tested.
+
+[Host galaxies](#host-galaxies) · [Supernovae](#supernovae) · [Statistics](#statistics) · [Cosmology and SNANA](#cosmology-and-snana) · [Archives and tables](#archives-and-tables) · [Keeping a project in order](#keeping-a-project-in-order) · [Balance, bounds and delay times](#balance-bounds-and-delay-times)
+
+## Host galaxies
+
+| You want | Use | Good to know |
+|---|---|---|
+| Everything about one host | `hostcard.host`, `sncandler host` | Which galaxy, mass, star formation, age, size, spectra, with grades |
+| Which galaxy is the host | `query.find_host`, `query.find_hosts`, `sncandler hosts` | Asks public catalogues; gives P(host), a class and the runner-up |
+| The same from tables on disk | `hosts.decide` | No network; you pass the catalogues and the votes |
+| To settle two catalogues that disagree | `hosts.adjudicate` | Can answer `undecided` |
+| To check hosts by eye, blind | `look.montage` | Candidates are lettered at random; the key is a separate file |
+| Photometry of a large nearby galaxy | `bigphot.assemble`, `fit`, `distance` | One ellipse from ultraviolet to infrared, on images; called by itself when needed |
+| Mass, star formation, age and dust | `hostsed.assemble`, `hostsed.fit` | GALEX to WISE, Bayesian, systematic errors included |
+| A quick mass from one catalogue row | `measure.mass_from_tractor`, `prob_above`, `convert_mass` | Colour mass after Taylor et al. 2011; wrong for large galaxies |
+| Size and shape from images | `morph.from_legacy`, `fit_sersic`, `star_psf` | Measures the seeing from stars in the image; small galaxies become upper limits |
+| Where the supernova sits | `hostparams.sn_position` | Distance in kpc and in galaxy radii, enclosed light, angle to the major axis |
+| Star-forming or passive; rates; density; tilt | `hostparams.p_passive`, `sfr_*`, `density`, `inclination`; `measure.escape_speed` | `uncertain` is a possible answer |
+| Your own photometry on survey images | `imphot`, `measure.local_flux` | Cut-outs, matched seeing, masks, and noise measured on empty sky |
+| Every public spectrum of a host | `hostspectra.search`, `fetch`, `measure`, `combine` | SDSS, DESI, LAMOST, GAMA, 6dFGS, 2dFGRS, OzDES; lists MaNGA, CALIFA and MUSE cubes |
+| The whole galaxy from a fibre; the supernova's site from a cube | `hostspectra.fibre_to_total`, `hostspectra.site` | Calibrated for 3″ SDSS fibres |
+| Lines and indices of one spectrum | `hostspec` | Emission lines, dust from Hα/Hβ, metallicity, Dn4000, Lick indices |
+| Age and metallicity from a full spectrum | `starpop.population`, `site_spectrum`, `register_cube` | pPXF; lines a cube up with an image first |
+| The star templates behind the masses | `sedgrids.path`, `sncandler data --sed` | Fetched once from their authors, never shipped |
+
+## Supernovae
+
+| You want | Use | Good to know |
+|---|---|---|
+| Everything public on one supernova | `dossier.build`, `run_list`, `sncandler sn` | Says for every archive whether it answered |
+| To read a light curve | `lightcurves.read_*` | SNANA, ZTF DR2, ZTF and ATLAS forced photometry; one table format in flux |
+| To clean forced photometry and fit SALT | `lightcurves.clean_ztf_forced`, `fit_salt` | Baseline, error scaling, full covariance of mB, x1 and c |
+| Peak, Δm15, second maximum, tail | `lcparams` | No light-curve model |
+| Photometry on public ZTF images | `ztfimg.light_curve`, `centroid`, `recover`, `bias_table` | Plants fake supernovae to measure its own bias |
+| Line velocities and widths, stacks | `snspec` | Si II with calibrated errors; Na I D; synthetic magnitudes |
+| Extinction laws and colour distributions | `dustlaw` | Always names the law and the scale of an R_V |
+| One label from many classifications | `labels.family`, `merge`, `compare` | Shows where sources disagree |
+| To find the same supernova in several surveys | `samples.merge_supernovae` | By name, position, redshift and date |
+
+## Statistics
+
+| You want | Use | Good to know |
+|---|---|---|
+| A brightness step or slope with host property | `standardize.fit_tripp`, `bootstrap_tripp`, `effect` | Errors in all variables; resamples hosts |
+| The likelihood behind it | `eiv.fit`, `eiv.wald` | With gradient |
+| To know whether your method is biased | `standardize.recovery` | Puts a known step, or none, into SYNTHETIC samples |
+| To know whether a new variable really helps | `compare.cv_gain`, `leave_one_group_out` | Held-out hosts, everything refitted in each draw |
+
+## Cosmology and SNANA
+
+| You want | Use | Good to know |
+|---|---|---|
+| The effect of a distance error on w0 and wa | `cosmoshift.shift` | Shifts only, not tensions |
+| SNANA on a cluster | `snana` | Edits namelists, splits and joins jobs, compares fits, writes GENPDF files |
+
+## Archives and tables
+
+| You want | Use | Good to know |
+|---|---|---|
+| Any public catalogue, politely and cached | `query` | Legacy Surveys, Pan-STARRS, SDSS, DESI, Gaia, NED, any VizieR table |
+| Forced photometry, TNS and WISeREP | `services.AtlasForced`, `ZtfForced`, `tns_*`, `wiserep_*` | Runs under your account; `dry_run=True` first |
+| Redshift frames, Milky Way dust, air and vacuum | `frames` | Planck 2018 dipole; SFD98 maps read directly |
+| Which public datasets exist, and their traps | `sources`, `sncandler data` | Your private table can be merged in |
+| Known mistakes on a topic | `sources.traps`, `sncandler traps` | Each with a remedy |
+
+## Keeping a project in order
+
+| You want | Use | Good to know |
+|---|---|---|
+| Which files a figure script really opens | `closeout.trace` | Runs the script and lists its input |
+| To pack finished folders and still search them | `closeout`, `sncandler archive` | Checks every file before anything is removed |
+| To search and extend a long experiment log | `logbook`, `sncandler log` | Appends whole tagged blocks |
+
+## Balance, bounds and delay times
+
+Building blocks for comparing groups and for bounding explanations. They have offline tests on synthetic data only; none has a benchmark in the [validation record](VALIDATION.md).
+
+| You want | Use | Good to know |
+|---|---|---|
+| Two groups with equal covariates | `overlap.overlap_weights` | The outcome does not enter |
+| Balance in several yes/no labels at once | `factorial_balance.layout`, `fit`, `fit_target` | No negative weights |
+| The contrast with the least worst-case bias | `optimal_balance.optimal_weights` | Needs `clarabel` |
+| How wrong a width or colour correction must be | `lightcurve_bounds.graph_weights`, `cost_bound`, `mixed_bound` | Bounds for corrections of limited slope |
+| How far population shares must move | `mixture_bounds.binary_floor`, `turnover` | Between fixed components |
+| What foreground reddening can explain | `dust_transport.intrinsic_limit`, `level_interval` | For a range of dust laws |
+| Colour as a Gaussian plus a positive tail | `color_columns.column_terms` | Density, CDF and derivatives |
+| Delay-time weights from a star-formation history | `delay_response.continuity_mass`, `ssp_delay_mass` | Formed mass per time bin |
+| Whether one delay law fits all hosts | `delay_response.threshold_design`, `project_hull`; `delay_capacity` | Convex-hull test |
+| Whether two responses point the same way | `response_rank.profile_null_direction`, `proportionality` | Errors in both |
+| Slopes of a mean and its covariance | `moment_slopes.slope_moments`, `gaussian_moments.weighted_monomials` | Corrected for known noise |
+| Light on the supernova's side of the galaxy | `azimuth.rotate_offsets`, `paired_flux`, `pair_logit` | Same radius, opposite side |

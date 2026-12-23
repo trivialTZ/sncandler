@@ -210,6 +210,11 @@ class Measure(unittest.TestCase):
 
 
 class Combine(unittest.TestCase):
+    def test_no_spectrum_is_an_empty_table(self):
+        c = HS.combine(HS.measure([], z=0.02))
+        self.assertEqual(len(c), 0)
+        self.assertIn("quantity", c)
+
     def test_weights_contradictions_and_kinds(self):
         m = pd.DataFrame(dict(survey=["SDSS", "DESI", "MaNGA", "X"], id=["a", "b", "c", "d"], represents=["centre", "centre", "supernova site", "centre"],
                               aperture_arcsec=[1.5, 0.75, 1.0, 1.0], dn4000=[1.50, 1.56, 1.2, 9.0], dn4000_err=[0.02, 0.02, 0.05, 0.01],

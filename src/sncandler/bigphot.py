@@ -997,29 +997,30 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
 def plot(res, path, bands=("NUV", "r", "W1")):
     """PNG of measure(..., keep_images=True): each band's image (asinh stretch), masked pixels, the aperture and the inner sky
     edge.  Needs matplotlib.  Look at outliers before explaining them."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap
+    from matplotlib.figure import Figure
+
+    from . import _style
     ims = res.get("images", {})
     use = [b for b in bands if b in ims]
-    fig, axs = plt.subplots(1, max(len(use), 1), figsize=(4.2 * max(len(use), 1), 4.4))
-    axs = np.atleast_1d(axs)
     a25 = float(res["galaxy"]["a25"])
-    for ax, b in zip(axs, use):
-        img, mask, R, ps = ims[b]
-        sky_ = res["bands"][b].get("sky_level", 0.0)
-        s = np.nanpercentile(np.abs(img - sky_), 50) + 1e-12
-        ax.imshow(np.arcsinh((img - sky_) / (3 * s)), origin="lower", cmap="gray_r", vmin=-1, vmax=np.nanpercentile(np.arcsinh((img - sky_) / (3 * s)), 99.7))
-        ax.imshow(np.where(mask, 1.0, np.nan), origin="lower", cmap="autumn", alpha=0.35)
-        ax.contour(R, levels=[a25, res["aperture_arcsec"], SKY_IN * a25], colors=["c", "lime", "m"], linewidths=0.8)
-        d = res["bands"][b]
-        m = 22.5 - 2.5 * np.log10(d["flux_nmgy"]) + d.get("ab_offset", 0.0) if d.get("flux_nmgy", 0) > 0 else np.nan
-        ax.set_title(f"{res['galaxy']['name']} {b}: {m:.2f} AB, {d.get('pixscale', ps):.2f}\"/pix", fontsize=9)
-        ax.set_xticks([]); ax.set_yticks([])
-    fig.text(0.01, 0.01, "cyan D25, green aperture, magenta sky starts; orange = masked", fontsize=7)
-    fig.tight_layout()
-    fig.savefig(path, dpi=90)
-    plt.close(fig)
+    with _style.theme("light", size=9) as c:
+        fig = Figure(figsize=(4.2 * max(len(use), 1), 4.6))
+        axs = fig.subplots(1, max(len(use), 1), squeeze=False)[0]
+        for ax, b in zip(axs, use):
+            img, mask, R, ps = ims[b]
+            sky_ = res["bands"][b].get("sky_level", 0.0)
+            s = np.nanpercentile(np.abs(img - sky_), 50) + 1e-12
+            ax.imshow(np.arcsinh((img - sky_) / (3 * s)), origin="lower", cmap="gray_r", vmin=-1, vmax=np.nanpercentile(np.arcsinh((img - sky_) / (3 * s)), 99.7))
+            ax.imshow(np.where(mask, 1.0, np.nan), origin="lower", cmap=ListedColormap([c.bad]), alpha=0.35)
+            ax.contour(R, levels=[a25, res["aperture_arcsec"], SKY_IN * a25], colors=[c.blue, c.amber, c.teal], linestyles=["-", "--", ":"], linewidths=1.2)
+            d = res["bands"][b]
+            m = 22.5 - 2.5 * np.log10(d["flux_nmgy"]) + d.get("ab_offset", 0.0) if d.get("flux_nmgy", 0) > 0 else np.nan
+            ax.set_title(f"{res['galaxy']['name']} {b}: {m:.2f} AB, {d.get('pixscale', ps):.2f}\"/pix")
+            ax.set_axis_off()
+        fig.subplots_adjust(left=0.01, right=0.99, top=0.93, bottom=0.05, wspace=0.03)
+        fig.text(0.01, 0.015, "blue: D25;  amber, dashed: aperture;  teal, dotted: sky starts;  red: masked", fontsize=8, color=c.muted)
+        fig.savefig(path, dpi=120)
 
 
 def _tile_band(results, centres, out_bands, layers, c, b, g, stars, others, a25, ps_req, flags):

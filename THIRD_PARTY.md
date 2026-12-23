@@ -20,3 +20,19 @@ The MIT licence of sncandler covers its own code and text. Checked on 2026-12-23
 | pPXF template sets (E-MILES, FSPS, GALAXEV) | [ppxf_data](https://github.com/micappe/ppxf_data), Cappellari 2023 and the authors named there | Given there with the authors' permission, which does not extend to us. |
 
 If you publish results made with one of these sets, cite its authors.
+
+## Pictures
+
+The pictures in `assets/gallery/` are drawn by the scripts in `examples/`, except the terminal animation. They hold images and data from others, which keep their own terms. The MIT licence does not cover those images.
+
+| Picture | Images and data | Terms or credit |
+|---|---|---|
+| `find-the-host` | Colour image from the Legacy Surveys viewer | [Legacy Surveys / D. Lang (Perimeter Institute)](https://www.legacysurvey.org/acknowledgment/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Marks and an enlarged part were added. |
+| `large-galaxy` | GALEX near ultraviolet; Legacy Surveys r band; unWISE W1; published mass and distance | Based on observations made with the Galaxy Evolution Explorer, obtained from the MAST data archive at the Space Telescope Science Institute, operated by AURA under NASA contract NAS5-26555. [Legacy Surveys / D. Lang (Perimeter Institute)](https://www.legacysurvey.org/acknowledgment/) and [unWISE / NASA/JPL-Caltech / D. Lang (Perimeter Institute)](https://www.legacysurvey.org/acknowledgment/), CC BY 4.0. Leroy et al. 2019, ApJS 244, 24; Tully et al. 2023. |
+| `watch-a-supernova` | ZTF science, reference and difference images of SN 2021hpr | Zwicky Transient Facility (Bellm et al. 2019; Masci et al. 2019), public data from the NASA/IPAC Infrared Science Archive |
+| `one-supernova` | SDSS image; ZTF alerts through ALeRCE; a FLOYDS spectrum (Pellegrino et al. 2020, ApJ 897, 159); a LAMOST spectrum | [SDSS](https://www.sdss.org/collaboration/#image-use), CC BY; Förster et al. 2021; WISeREP (Yaron & Gal-Yam 2012); LAMOST DR10 |
+| `fit-a-galaxy` | GALEX, Legacy Surveys and WISE photometry of NGC 5584 | Cite the surveys |
+| `measure-a-spectrum` | Five spectra of SN 2011fe | Pereira et al. 2013, A&A 554, A27, from WISeREP |
+| `shift-cosmology` | DES-SN5YR distances; Planck 2018 distance prior; DESI DR2 BAO | DES Collaboration 2024; Chen, Huang & Wang 2019; DESI Collaboration 2025 |
+| `terminal` | Output of three commands | Sources as on the card: SIMBAD, HyperLEDA, Cosmicflows-4, GALEX, Legacy Surveys, WISE, SDSS |
+| `check-your-estimator` | SYNTHETIC | |

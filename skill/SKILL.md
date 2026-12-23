@@ -15,7 +15,7 @@ description: >
 
 Installed in the active Python environment (editable install: edits in the package directory take effect immediately). Run
 `sncandler --help`, or `from sncandler import query, measure, ...`. The package root is two levels above
-`python3 -c "import sncandler; print(sncandler.__file__)"`: `README.md` lists every tool and caveat, and `docs/VALIDATION.md`
+`python3 -c "import sncandler; print(sncandler.__file__)"`: `docs/modules.md` lists every tool, `docs/limits.md` every caveat, and `docs/VALIDATION.md`
 records what was empirically benchmarked. Another environment or cluster: `pip install -e FOLDER`.
 
 ## Before writing new code
@@ -54,7 +54,7 @@ records what was empirically benchmarked. Another environment or cluster: `pip i
 | Cosmology shift from a distance change | `cosmoshift.shift(dmu, sn, cmb, bao)`; differential shifts only, not tension claims |
 | SNANA on a cluster | `snana.prepare_fit`, `job_script`, `merge_fits`, `compare_fitres`; `write_genpdf`, `read_sim_truth` |
 | Balance groups on covariates before comparing them | `overlap.overlap_weights`; `factorial_balance.layout` + `fit` (several binary labels, no negative weights); `optimal_balance.optimal_weights` (needs `clarabel`) |
-| Bounds without a parametric model | `lightcurve_bounds`, `mixture_bounds`, `dust_transport`, `delay_response`, `delay_capacity`: see the module index in `README.md` |
+| Bounds without a parametric model | `lightcurve_bounds`, `mixture_bounds`, `dust_transport`, `delay_response`, `delay_capacity`: see `docs/modules.md` |
 | Estimator bias check | `standardize.recovery` with a null world |
 | Provenance tracing; pack, find, restore folders | `closeout.trace`; `sncandler archive pack / find / grep / show / restore` (`grep` searches reports and code; `restore` fetches bundles from clusters if absent locally) |
 

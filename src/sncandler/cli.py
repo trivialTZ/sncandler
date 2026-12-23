@@ -86,7 +86,7 @@ def _sn(a):
             raise SystemExit("--list needs --out FOLDER (one JSON per supernova; rerun to resume)")
         if any(r.get("ra") is not None for r in D.table_rows(a.list)):
             print(D.POSITION_NOTICE, file=sys.stderr)
-        done, total = D.run_list(a.list, a.out, picture_too=a.png, z=a.z, z_err=a.z_err, **kw)
+        done, total = D.run_list(a.list, a.out, picture_too=a.png, theme=a.theme, z=a.z, z_err=a.z_err, **kw)
         print(f"{done} new, {total} in {a.out}; table: {a.out}/summary.csv")
         return
     ra, dec, z = a.ra, a.dec, a.z
@@ -108,7 +108,7 @@ def _sn(a):
         print(D.POSITION_NOTICE, file=sys.stderr)
     d = D.build(a.name, ra, dec, z, a.z_err, **kw)
     if a.out:
-        paths = d.save(a.out)
+        paths = d.save(a.out, theme=a.theme)
         print("written: " + ", ".join(str(x) for x in paths), file=sys.stderr)
     if a.json:
         import json
@@ -145,10 +145,15 @@ def _host(a):
     if ra is not None:
         print(D.POSITION_NOTICE, file=sys.stderr)
     if a.find:
-        if ra is None:
-            raise SystemExit("--find needs RA DEC (for a name use: sncandler host NAME --quick)")
         from . import query
         nan = float("nan")
+        if ra is None:
+            q = D.build(name, z=a.z, z_err=a.z_err, parts=("name",), refresh=a.refresh)
+            ra, dec = q.get("ra", None), q.get("dec", None)
+            if ra is None:
+                raise SystemExit(f"no position found for {name!r}: give RA DEC")
+            if a.z is None and q.get("z", None) is not None:
+                a.z, a.z_err = q.get("z"), None
         r, bad, T = query.find_host(ra, dec, a.z if a.z is not None else nan, a.z_err if a.z_err is not None else nan, refresh=a.refresh)
         print(r)
         for k, v in bad.items():
@@ -156,7 +161,7 @@ def _host(a):
         return
     d = D.build(name, ra, dec, a.z, a.z_err, **kw)
     if a.out:
-        paths = d.save(a.out)
+        paths = d.save(a.out, theme=a.theme)
         print("written: " + ", ".join(str(x) for x in paths), file=sys.stderr)
     if a.json:
         import json
@@ -181,6 +186,7 @@ def main(argv=None):
     h.add_argument("--templates", help="pPXF stellar templates (npz) for --full; default $SNCANDLER_TEMPLATES, else E-MILES")
     h.add_argument("--list", help="many: a csv with name (ra, dec, z, z_err); needs --out; resumable")
     h.add_argument("--out", help="folder for <name>.json, .csv and .png (with --list: summary.csv too)")
+    h.add_argument("--theme", default="light", choices=["light", "dark"], help="background of the picture (default light)")
     h.add_argument("--lang", default="en", choices=["en", "zh"])
     h.add_argument("--json", action="store_true", help="print the JSON instead of the card")
     h.add_argument("--refresh", action="store_true", help="ask the archives again instead of using the cache")
@@ -221,6 +227,7 @@ def main(argv=None):
     n.add_argument("--list", help="many supernovae: one name per line, or a csv with name (ra, dec, z, z_err); needs --out; resumable")
     n.add_argument("--out", help="folder for <name>.json, .csv and .png (with --list: summary.csv too)")
     n.add_argument("--png", action="store_true", help="with --list: also draw a picture per supernova")
+    n.add_argument("--theme", default="light", choices=["light", "dark"], help="background of the picture (default light)")
     n.add_argument("--lc", help="light-curve file instead of ZTF alerts (SNANA, ZTF DR2, IPAC or ATLAS forced, or csv mjd,band,flux,flux_err,zp)")
     n.add_argument("--band-map", help="rename bands to sncosmo names, e.g. g=ztfg,r=ztfr")
     n.add_argument("--spectra", action="store_true", help="download public TNS and WISeREP spectra and measure Si II 6355")

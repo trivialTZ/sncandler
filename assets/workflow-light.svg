@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1676 640" width="1676" height="640" role="img" aria-labelledby="t">
+<title id="t">How sncandler works. From one supernova name or position it asks public archives. For the host galaxy: which galaxy it is, with a probability and a grade; photometry from catalogues, or from images when the galaxy is large and nearby; host spectra; then mass, star formation and age, each graded ok, weak or bad, and size and the supernova's position in the galaxy. For the supernova: light curve and spectra. Both feed standardization and cosmology.</title>
+<style>
+text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif;fill:#1f2328}
+.head{font-size:31px;font-weight:600}
+.item{font-size:26px}
+.note{font-size:25px;fill:#59636e}
+.code{font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;font-size:23px;fill:#59636e}
+.box{fill:#f6f8fa;stroke-width:3}
+.end{stroke:#d1d9e0} .host{stroke:#2563EB} .sn{stroke:#D97706}
+.arrow{fill:none;stroke:#59636e;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+.rule{stroke:#d1d9e0;stroke-width:2}
+.ok{fill:#0D9488} .weak{fill:#D97706} .bad{fill:#CF222E}
+</style>
+<rect class="box end" x="3" y="3" width="290" height="104" rx="14"/>
+<text class="head" x="27" y="47">One supernova</text>
+<text class="note" x="27" y="83">name or position</text>
+<path class="arrow" d="M148.0 107V147"/><path class="arrow" d="M140.0 143L148.0 153L156.0 143"/>
+<rect class="box end" x="3" y="156" width="290" height="481" rx="14"/>
+<text class="head" x="27" y="206">Public archives</text>
+<text class="note" x="27" y="256">Legacy Surveys</text>
+<text class="note" x="27" y="298">Pan-STARRS</text>
+<text class="note" x="27" y="340">SDSS, DESI</text>
+<text class="note" x="27" y="382">GALEX, WISE</text>
+<text class="note" x="27" y="424">ZTF, TNS, WISeREP</text>
+<text class="note" x="27" y="466">and others</text>
+<text class="code" x="27" y="607">query · services</text>
+<path class="arrow" d="M293 200H339"/><path class="arrow" d="M335 192L345 200L335 208"/>
+<rect class="box host" x="348" y="98" width="290" height="204" rx="14"/>
+<text class="head" x="372" y="148">Which galaxy?</text>
+<text class="note" x="372" y="188">with a probability</text>
+<text class="note" x="372" y="222">and a grade</text>
+<text class="code" x="372" y="272">hosts</text>
+<path class="arrow" d="M638 200H665.5V98H684"/><path class="arrow" d="M680 90L690 98L680 106"/>
+<path class="arrow" d="M638 200H665.5V310H684"/><path class="arrow" d="M680 302L690 310L680 318"/>
+<rect class="box host" x="693" y="3" width="290" height="190" rx="14"/>
+<text class="head" x="717" y="50">Photometry</text>
+<text class="note" x="717" y="89">catalogue, or images</text>
+<text class="note" x="717" y="123">if large and nearby</text>
+<text class="code" x="717" y="167">hostsed · bigphot</text>
+<rect class="box host" x="693" y="221" width="290" height="179" rx="14"/>
+<text class="head" x="717" y="270">Host spectra</text>
+<text class="note" x="717" y="309">SDSS, DESI, …</text>
+<text class="code" x="717" y="370">hostspectra</text>
+<path class="arrow" d="M983 98H1029"/><path class="arrow" d="M1025 90L1035 98L1025 106"/>
+<path class="arrow" d="M983 310H1029"/><path class="arrow" d="M1025 302L1035 310L1025 318"/>
+<rect class="box host" x="1038" y="3" width="290" height="397" rx="14"/>
+<text class="head" x="1062" y="50">Host properties</text>
+<text class="item" x="1062" y="93">mass</text>
+<text class="item" x="1062" y="128">star formation</text>
+<text class="item" x="1062" y="163">age</text>
+<text class="note" x="1062" y="206">each graded</text>
+<circle class="ok" cx="1070" cy="232" r="8"/>
+<text class="note" x="1085" y="241">ok</text>
+<path class="weak" d="M1131 240h20l-10 -18z"/>
+<text class="note" x="1157" y="241">weak</text>
+<rect class="bad" x="1229" y="224" width="16" height="16" rx="2"/>
+<text class="note" x="1252" y="241">bad</text>
+<path class="rule" d="M1062 265H1304"/>
+<text class="item" x="1062" y="305">size, SN position</text>
+<text class="code" x="1062" y="370">hostcard</text>
+<path class="arrow" d="M293 548.5H339"/><path class="arrow" d="M335 540.5L345 548.5L335 556.5"/>
+<rect class="box sn" x="348" y="460" width="980" height="177" rx="14"/>
+<text class="head" x="372" y="510">Supernova light curve</text>
+<text class="note" x="372" y="549">survey files, forced photometry, SALT fit</text>
+<text class="code" x="372" y="605">lightcurves · lcparams · ztfimg</text>
+<path class="rule" d="M953 486V611"/>
+<text class="head" x="993" y="510">Supernova spectra</text>
+<text class="note" x="993" y="549">line velocities, Na I D</text>
+<text class="code" x="993" y="605">snspec</text>
+<path class="arrow" d="M1328 200H1374"/><path class="arrow" d="M1370 192L1380 200L1370 208"/>
+<path class="arrow" d="M1328 548.5H1374"/><path class="arrow" d="M1370 540.5L1380 548.5L1370 556.5"/>
+<rect class="box end" x="1383" y="3" width="290" height="634" rx="14"/>
+<text class="note" x="1407" y="62">In your analysis</text>
+<text class="head" x="1407" y="206">Standardisation</text>
+<text class="note" x="1407" y="245">width, colour, dust</text>
+<text class="code" x="1407" y="290">standardize · eiv</text>
+<path class="arrow" d="M1528.0 318V363"/><path class="arrow" d="M1520.0 359L1528.0 369L1536.0 359"/>
+<text class="head" x="1407" y="422">Cosmology</text>
+<text class="note" x="1407" y="461">shift in w and Ωm</text>
+<text class="code" x="1407" y="506">cosmoshift</text>
+</svg>

@@ -1,0 +1,24 @@
+name: A number looks wrong
+description: The tool gave a value, a host or a grade that you do not believe
+labels: [wrong number]
+body:
+  - type: input
+    id: object
+    attributes: {label: Object, description: Name, or RA Dec in degrees and redshift. Public objects only., placeholder: SN 2011fe}
+    validations: {required: true}
+  - type: textarea
+    id: command
+    attributes: {label: What you ran, render: shell, placeholder: 'sncandler host "SN 2011fe"'}
+    validations: {required: true}
+  - type: textarea
+    id: got
+    attributes: {label: What you got, description: The lines that matter. A line that says service_failed is worth keeping.}
+    validations: {required: true}
+  - type: textarea
+    id: expected
+    attributes: {label: What you expected, and why, description: A published value with its reference helps most.}
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes: {label: Version, description: 'python -c "import sncandler; print(sncandler.__version__)"'}
+    validations: {required: true}

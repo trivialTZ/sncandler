@@ -1,0 +1,12 @@
+name: Something fails
+description: An error, an archive that moved, or a page that is unclear
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes: {label: What happened, description: The command and the full error. Remove keys and private paths.}
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes: {label: 'Versions of sncandler and Python, and your system', placeholder: '0.8.0, Python 3.12, macOS'}
+    validations: {required: true}

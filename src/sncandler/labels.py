@@ -33,7 +33,7 @@ import pandas as pd
 FAMILIES = ("normal", "91T", "91bg", "Iax", "03fg", "CSM", "pec", "non-Ia", "unknown")
 REMOVE = frozenset({"91bg", "Iax", "03fg", "CSM", "pec", "non-Ia"})
 IA = frozenset({"normal", "91T", "91bg", "Iax", "03fg", "CSM", "pec"})
-_NONIA = re.compile(r"^(sn )?(ii|ib|ic|ie|slsn|tde|cv|agn|nova|galaxy|varstar|qso|m dwarf|impostor|lbv|frb|ilrt|lrn|kilonova|fbot|afterglow|"
+_NONIA = re.compile(r"^(sn ?)?(ii|ib|ic|ie|slsn|tde|cv|agn|nova|galaxy|varstar|qso|m dwarf|impostor|lbv|frb|ilrt|lrn|kilonova|fbot|afterglow|"
                     r"light-echo|light echo|wr|gap|blazar|wd\b|std-spec|other\b|i-faint|i-rapid|sn i-faint|sn i-rapid)")
 _NONE = {"", "nan", "-", "none", "(na)", "unclassified", "candidate", "na/unknown", "unknown", "unclear", "null"}
 _UNC = {"sn", "sn i", "i", "sn?", "sn ia?", "ia?", "snia?", "sn i?", "ia-?", "sn ia-?"}

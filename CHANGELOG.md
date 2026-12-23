@@ -4,6 +4,32 @@ All notable changes to **`sncandler`** (formerly `sniakit`) are documented in th
 
 ## Unreleased
 
+## [0.8.0] - 2026-12-23
+
+Two fixes can change numbers: SALT fits from ZTF alerts where an exposure had several alerts (19 of 102 supernovae tested; at most 0.1 in x1 and 0.014 in c), and the Si II velocity when the date of maximum is unknown.
+
+### Added
+- `examples/`: short scripts for common tasks, each with the picture it makes. The home page shows them.
+- `sncandler sn` and `sncandler host`: `--theme dark` for a dark summary picture. `dossier.picture` takes `theme`.
+- Documentation pages for installing, the two main commands, Python recipes, modules and limits. The README is one page now.
+- `sncandler host NAME --find` accepts a name.
+- Forms for reporting a wrong number or a failure.
+
+### Changed
+- The summary picture was drawn anew. It shows only the panels that have data, keeps a distant host inside the image, labels lines and units, and names an archive that failed.
+
+### Fixed
+- `sncandler sn` counted an exposure two or three times when ZTF had issued several alerts for it.
+- Without a date of maximum, `sncandler sn --spectra` took a spectrum from the discovery day. It takes one near the expected maximum now, and prefers a stable velocity.
+- SIMBAD could be reported as `not_found` when one mirror was off. The other mirror is asked now.
+- The Legacy Surveys image server was reported as down when it only asked to wait.
+- In `find_host` tables, `sep` was measured from the galaxy for some rows. It is always from the supernova now.
+- `labels.family` did not know types written without a space, such as SIMBAD's `SNII`.
+- Files of objects named by position lost the last part of their name.
+- The card says so when a catalogue failure changed the ellipse of a large galaxy, and when a supernova is not of Type Ia.
+- `hostspectra.combine` failed when a galaxy has no public spectrum. It returns an empty table now.
+- The README linked to a SNooPy address that no longer exists.
+
 ## [0.7.1] - 2026-12-23
 
 First public release.

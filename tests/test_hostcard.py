@@ -103,6 +103,8 @@ class Body(Env):
 
     def test_large_galaxy_that_cannot_be_measured_gives_no_number(self):
         f = [dict(code="inside_larger_galaxy", text="NGC 5195 lies inside the D25 ellipse of M51", level="bad")]
+        q = phot("bigphot", host=dict(name="NGC 1", a25_arcsec=60.0, size_source="HyperLEDA", catalogue_down=["SGA-2020: HTTP 502"]))
+        self.assertTrue(any("SGA-2020 did not answer" in n and "HyperLEDA" in n for n in self.body(q, fit())[0].notes))
         p = phot("bigphot", bad=True, flags=f, host=dict(name="NGC 5195", a25_arcsec=170.0, size_source="SYNTHETIC"))
         d, _ = self.body(p, fit())
         self.assertNotIn("host_logm", d.values)
