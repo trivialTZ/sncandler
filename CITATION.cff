@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+title: "sncandler: Type Ia supernovae and host galaxies, held up to the light"
+message: "If you use sncandler in your research, please cite this software along with the underlying public surveys and models it queries."
+type: software
+version: "0.7.1"
+date-released: "2026-12-23"
+license: MIT
+repository-code: "https://github.com/trivialTZ/sncandler"
+url: "https://github.com/trivialTZ/sncandler"
+authors:
+  - family-names: Tang
+    given-names: Xianzhe
+    alias: TZ
+    email: txz273.15@gmail.com
+    affiliation: Boston University
+keywords:
+  - astronomy
+  - astrophysics
+  - cosmology
+  - Type Ia supernovae
+  - host galaxies
+  - photometry
+  - spectroscopy
+abstract: >-
+  A Python toolkit and CLI, benchmarked against public data, for Type Ia supernovae and
+  their host galaxies, providing probabilistic host identification, automatic
+  matched-ellipse nearby-galaxy image photometry, UV-to-IR SED fitting with
+  explicit quality grades, public host and supernova spectroscopy, light-curve
+  standardization, differential cosmology shifts, and a registry of
+  empirically documented analysis pitfalls.

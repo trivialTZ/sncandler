@@ -1,0 +1,291 @@
+"""Offline tests of hostspec on SYNTHETIC spectra and cubes with known answers.  Run: python -m unittest tests/test_hostspec.py"""
+import json, sys, tempfile, unittest
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import numpy as np, pandas as pd
+from sncandler import hostspec as H
+
+LINES = dict(Halpha=50.0, NII6584=15.0, Hbeta=14.0, OIII5007=10.0, SII6716=8.0, SII6731=6.0)
+NAMES = list(LINES)
+
+
+def synth(z=0.05, lines=LINES, sig_int=60.0, sn=30.0, trough=2.0, seed=0, dn=None, hda=0.0):
+    """SYNTHETIC SDSS-like spectrum (vacuum, log-lambda 1e-4 dex, FWHM 2.7 A observed).  Continuum: power law, or an F_nu step
+    of ratio dn between 3950 and 4000 A (outside both Dn4000 bands); Gaussian Balmer troughs of EW `trough` (sigma 10 A);
+    an Hdelta absorption of EW hda (sigma 2.5 A); emission lines with the doublet ratios of the module."""
+    w = 10 ** np.arange(np.log10(3700), np.log10(9200), 1e-4)
+    lam = H.vac_to_air(w / (1 + z))
+    lo, hi = H._edges(lam)
+    if dn is None:
+        cont = 10 * (lam / 5500.0) ** -0.5
+    else:
+        fnu = 1 + (dn - 1) * 0.5 * (1 + np.tanh((lam - 3975.0) / 6.0))
+        cont = fnu / lam ** 2 / np.interp(5500, lam, fnu / lam ** 2) * 10
+    f = cont - hda * cont * H._gauss_pix(lo, hi, H.LAM["Hdelta"], 2.5)
+    for n in ("Halpha", "Hbeta"):
+        f = f - trough * cont * H._gauss_pix(lo, hi, H.LAM[n], 10.0)
+    comps = [(n, F) for n, F in lines.items()] + [("NII6548", lines.get("NII6584", 0) / H.R_NII), ("OIII4959", lines.get("OIII5007", 0) / H.R_OIII)]
+    for n, F in comps:
+        f = f + F * H._gauss_pix(lo, hi, H.LAM[n], np.hypot(H.LAM[n] * sig_int / H.C_KMS, 2.7 / (1 + z) / H.FWHM))
+    jac = np.gradient(w) / np.gradient(lam)
+    sd = cont / sn / jac
+    f = f / jac + np.random.default_rng(seed).normal(0, sd)
+    return H._table(w, f, 1 / sd ** 2, np.full(w.size, 2.7), frame_in="vacuum", flux_unit=1e-17, source="SYNTHETIC")
+
+
+def pulls(truth, n, **kw):
+    P, D, U = [], [], []
+    for s in range(n):
+        L, _ = H.fit_lines(synth(lines=truth, seed=s, **kw), 0.05)
+        P.append([(L.at[k, "flux"] - truth[k]) / L.at[k, "err"] for k in NAMES])
+        D.append(L.loc[NAMES, "det"].to_numpy(bool))
+        U.append([L.at[k, "upper"] >= truth[k] for k in NAMES])
+    return np.array(P), np.array(D), np.array(U)
+
+
+class Frames(unittest.TestCase):
+    def test_air_vacuum(self):
+        self.assertAlmostEqual(float(H.air_to_vac(6562.80)), 6564.61, 1)           # Halpha in vacuum
+        x = np.linspace(3500, 9500, 50)
+        self.assertLess(np.abs(H.air_to_vac(H.vac_to_air(x)) - x).max(), 1e-6)
+
+
+class Lines(unittest.TestCase):
+    def test_recovery_bias_and_coverage(self):
+        P, D, _ = pulls(LINES, 40)
+        self.assertLess(abs(P.mean()), 0.15)
+        self.assertTrue(0.8 < P.std() < 1.25, P.std())
+        self.assertTrue(0.6 < np.mean(np.abs(P) < 1) < 0.78)
+        self.assertTrue(D.all())
+
+    def test_null_no_lines(self):
+        P, D, U = pulls(dict.fromkeys(NAMES, 0.0), 40)
+        self.assertLess(abs(P.mean()), 0.15)
+        self.assertTrue(0.75 < P.std() < 1.3, P.std())
+        self.assertLess(D.mean(), 0.03)                       # 3 sigma false detections
+        self.assertTrue(U.mean() > 0.9)                       # 95 % limits hold the true zero
+
+    def test_low_sn(self):
+        weak = {k: v / 8 for k, v in LINES.items()}
+        P, D, U = pulls(weak, 40)
+        self.assertLess(abs(P.mean()), 0.2)
+        self.assertTrue(0.75 < P.std() < 1.3, P.std())
+        self.assertTrue(U.mean() > 0.9)
+
+    def test_trough_cannot_make_a_detection(self):
+        L, _ = H.fit_lines(synth(lines=dict.fromkeys(NAMES, 0.0), trough=0.0, seed=3), 0.05, trough_ew=4.0)
+        self.assertFalse(L.at["Hbeta", "det"])
+        self.assertGreater(L.at["Hbeta", "flux"], 0)          # the assumed trough is filled by "emission", which det ignores
+
+    def test_continuum_model(self):
+        t = synth(trough=0.0, seed=5)
+        t0 = synth(lines=dict.fromkeys(NAMES, 0.0), trough=0.0, sn=1e9, seed=5)
+        L, _ = H.fit_lines(t, 0.05, continuum=t0["flux"].to_numpy())
+        p = np.array([(L.at[k, "flux"] - LINES[k]) / L.at[k, "err"] for k in NAMES])
+        self.assertLess(np.abs(p).max(), 3.5)
+
+
+class Derived(unittest.TestCase):
+    def setUp(self):
+        idx = NAMES
+        self.L = pd.DataFrame(dict(flux=[2.86 * 10 ** (0.4 * 0.3 * 1.0738), 0.5, 1.0, 1.2, 0.4, 0.3], err=[0.02, 0.02, 0.02, 0.02, 0.02, 0.02],
+                                   ew=[20, 1, 1, 1, 1, 1]), index=idx)
+        self.C = pd.DataFrame(np.diag(self.L["err"] ** 2), index=idx, columns=idx)
+
+    def test_published_law_values(self):
+        self.assertAlmostEqual(float(H.k_lambda(6562.8)), 2.53, delta=0.01)          # CCM89, R_V 3.1
+        self.assertAlmostEqual(float(H.k_lambda(4861.33)), 3.61, delta=0.01)
+        self.assertAlmostEqual(float(H.k_lambda(6562.8, "calzetti00")), 3.33, delta=0.01)   # Calzetti+00
+        self.assertAlmostEqual(float(H.k_lambda(4861.33, "calzetti00")), 4.60, delta=0.01)
+
+    def test_balmer(self):
+        self.assertAlmostEqual(H.balmer_ebv(self.L, self.C)["ebv"], 0.3, 2)
+
+    def test_calibration_worked_values(self):
+        L = self.L.copy()
+        L.loc["NII6584", "flux"] = L.at["Halpha", "flux"] * 10 ** -0.5
+        self.assertAlmostEqual(H.metallicity(L, self.C, "PP04_N2")["oh"], 8.615, 6)
+        self.assertAlmostEqual(H.metallicity(L, self.C, "M13_N2")["oh"], 8.743 - 0.231, 6)
+        L.loc["OIII5007", "flux"] = L.at["Hbeta", "flux"] * 10 ** 0.5           # O3N2 = 0.5 - (-0.5) = 1
+        self.assertAlmostEqual(H.metallicity(L, self.C, "PP04_O3N2")["oh"], 8.41, 6)
+        self.assertAlmostEqual(H.metallicity(L, self.C, "M13_O3N2")["oh"], 8.319, 6)
+        self.assertTrue(np.isnan(H.metallicity(L, self.C, "PP04_O3N2", star_forming=False)["oh"]))
+
+    def test_d16_error_includes_shared_nii(self):
+        rng = np.random.default_rng(1)
+        F = self.L["flux"].to_numpy()
+        draws = F + rng.normal(0, 1, (20000, F.size)) * self.L["err"].to_numpy()
+        y = np.log10(draws[:, 1] / (draws[:, 4] + draws[:, 5])) + 0.264 * np.log10(draws[:, 1] / draws[:, 0])
+        oh = 8.77 + y + 0.45 * (y + 0.3) ** 5
+        self.assertAlmostEqual(H.metallicity(self.L, self.C, "D16")["err"] / oh.std(), 1.0, delta=0.05)
+
+    def test_joint_covariance_sign(self):
+        m, b = H.metallicity(self.L, self.C, "PP04_N2"), H.balmer_ebv(self.L, self.C)
+        self.assertLess(m["grad"] @ self.C @ b["grad"], 0)      # shared Halpha: N2 metallicity and E(B-V) anti-correlate
+
+    def test_sfr(self):
+        z = 0.03
+        flux = 10 ** 41.27 / (4 * np.pi * (H.COSMO.luminosity_mpc(z) * H.MPC_CM) ** 2) / 1e-17
+        L = self.L.copy()
+        L["flux"] = L["flux"] * flux / L.at["Halpha", "flux"]
+        L["err"] = L["flux"] / 50
+        C = pd.DataFrame(np.diag(L["err"] ** 2), index=NAMES, columns=NAMES)
+        self.assertAlmostEqual(H.sfr_halpha(L, C, z, dust=False)["log_sfr"], 0.0, 6)
+        r = H.sfr_halpha(L, C, z)
+        self.assertAlmostEqual(r["log_sfr"], 0.4 * 0.3 * float(H.k_lambda(6562.8)), 2)
+        rng = np.random.default_rng(2)
+        ha, hb = (L.at[k, "flux"] + L.at[k, "err"] * rng.normal(size=20000) for k in ("Halpha", "Hbeta"))
+        mc = np.log10(ha) + 2.5 / 1.0738 * 0.4 * float(H.k_lambda(6562.8)) * np.log10(ha / hb / 2.86)
+        self.assertAlmostEqual(r["err"] / mc.std(), 1.0, delta=0.05)
+
+    def test_classes(self):
+        L = self.L.copy()
+        self.assertEqual(H.classify(L)["bpt"], "SF")
+        L.loc["NII6584", "flux"], L.loc["OIII5007", "flux"] = 2 * L.at["Halpha", "flux"], 8 * L.at["Hbeta", "flux"]
+        self.assertEqual(H.classify(L)["bpt"], "SEY")
+        L.loc["OIII5007", "flux"] = 1.0 * L.at["Hbeta", "flux"]
+        self.assertEqual(H.classify(L)["bpt"], "LINER")
+        L.loc["Halpha", "ew"] = 1.0
+        self.assertEqual(H.classify(L)["whan"], "RETIRED_OR_PASSIVE")
+
+
+class Classes(unittest.TestCase):
+    def test_line_classes(self):
+        self.assertEqual(list(H.bpt_class([-0.6, -0.2, 0.3, 0.3], [-0.3, 0.0, 1.0, 0.2], [True] * 4, [9] * 4)), ["SF", "COMP", "SEY", "LINER"])
+        self.assertEqual(list(H.bpt_class([np.nan] * 3, [np.nan] * 3, [False] * 3, [5, 1, np.nan])), ["WEAK", "NOEM", "UNK"])
+        self.assertEqual(list(H.whan_class([1, 10, 4, 10], [-0.5, -0.6, 0.0, 0.0])), ["RETIRED_OR_PASSIVE", "SF", "WAGN", "SAGN"])
+        self.assertEqual(list(H.fibre_passive(["retired_or_passive", "retired_or_passive", "sf", ""], [1, 1, 10, np.nan], [1.8, 1.4, 1.2, np.nan])), [1, 0, -1, -9])
+
+
+class Indices(unittest.TestCase):
+    def test_dn4000_exact_and_pulls(self):
+        t = synth(lines=dict.fromkeys(NAMES, 0.0), dn=1.6, sn=1e9, trough=0.0)
+        lam, f, v, g = H.rest_frame(t, 0.05)
+        self.assertAlmostEqual(H.dn4000(lam, f, v, g)["value"], 1.6, 3)
+        p = []
+        for s in range(200):
+            lam, f, v, g = H.rest_frame(synth(lines=dict.fromkeys(NAMES, 0.0), dn=1.6, sn=8, seed=s), 0.05)
+            r = H.dn4000(lam, f, v, g)
+            p.append((r["value"] - 1.6) / r["err"])
+        self.assertTrue(0.85 < np.std(p) < 1.15 and abs(np.mean(p)) < 0.2, (np.mean(p), np.std(p)))
+
+    def test_hdelta_ew_and_error(self):
+        for ew in (0.0, 3.0, 6.0):
+            lam, f, v, g = H.rest_frame(synth(lines=dict.fromkeys(NAMES, 0.0), sn=1e9, hda=ew, trough=0.0), 0.05)
+            self.assertAlmostEqual(H.lick(lam, f, v, "HdA", g)["value"], ew, delta=0.05)
+        vals = [H.lick(*H.rest_frame(synth(lines=dict.fromkeys(NAMES, 0.0), sn=10, hda=3.0, seed=s), 0.05)[:3], "HdA") for s in range(200)]
+        self.assertAlmostEqual(np.mean([r["err"] for r in vals]) / np.std([r["value"] for r in vals]), 1.0, delta=0.12)
+
+    def test_smoothing_keeps_value_and_exact_error(self):
+        lam, f, v, g = H.rest_frame(synth(lines=dict.fromkeys(NAMES, 0.0), sn=10, hda=3.0, seed=1), 0.05)
+        op = H.smoothing_operator(lam, 2.6, 6.0)
+        a, b = H.lick(lam, f, v, "HdA", g), H.lick(lam, f, v, "HdA", g, op=op)
+        self.assertLess(abs(a["value"] - b["value"]), 0.3)
+        self.assertLess(b["err"], 1.2 * a["err"])
+
+    def test_sigma_model_round_trip(self):
+        A, B = H.SIGMA_RESPONSE["HdA"]
+        w = (150 / 200) ** 2
+        self.assertAlmostEqual(float(H.sigma_correct(2.0 - w * (A + B * 2.0), 150, "HdA")), 2.0, 10)
+
+    def test_infill_sign(self):
+        self.assertGreater(H.hdelta_infill(10.0, 0.2, 5.0), 0)
+        self.assertAlmostEqual(H.hdelta_infill(10.0, 0.0, 5.0), 0.259 * 2.0, 10)
+
+
+class Apertures(unittest.TestCase):
+    def test_fibre(self):
+        s = 1.5 / H.FWHM
+        self.assertAlmostEqual(float(H.fibre_capture(0.0, 1.5, 1.5)), 1 - np.exp(-1.5 ** 2 / (2 * s ** 2)), 6)
+        self.assertAlmostEqual(H.fibre_fraction(0.01, 1.0, 1.5, 1.5), float(H.fibre_capture(0.0, 1.5, 1.5)), 2)
+        self.assertLess(H.fibre_fraction(10.0, 1.0, 1.5, 1.5), 0.05)
+        self.assertAlmostEqual(float(H.fibre_fraction_mag(18.0, 16.0)), 10 ** -0.8, 10)
+        self.assertAlmostEqual(float(H.sigma_aperture(200.0, 2.0, 2.0)), 200.0, 10)
+        self.assertLess(float(H.sigma_aperture(200.0, 1.0, 4.0)), 200.0)
+
+    def test_cube_aperture(self):
+        from astropy.io import fits
+        from astropy.wcs import WCS
+        w = WCS(naxis=3)
+        w.wcs.ctype, w.wcs.crval, w.wcs.crpix = ["RA---TAN", "DEC--TAN", "WAVE"], [150.0, 2.0, 6000.0], [32.5, 32.5, 1]
+        w.wcs.cdelt, w.wcs.cunit = [-0.2 / 3600, 0.2 / 3600, 1.25], ["deg", "deg", "Angstrom"]
+        data = np.ones((40, 64, 64)) * 3.0
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "cube.fits"
+            hdr = w.to_header()
+            hdr["BUNIT"] = "10**(-20)*erg/s/cm**2/Angstrom"
+            fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(data, hdr, name="DATA"), fits.ImageHDU(data * 0 + 0.25, hdr, name="STAT")]).writeto(p)
+            cube = H.read_cube(p, "MUSE")
+            t = H.extract_aperture(cube, 150.0, 2.0, 1.0)
+            cube["hdul"].close()
+        self.assertAlmostEqual(t.attrs["coverage"], 1.0, 2)
+        self.assertAlmostEqual(t["flux"].iloc[0] / (3.0 * np.pi * 25), 1.0, 2)      # 1" radius = 5 spaxels
+        self.assertAlmostEqual(cube["wave_vac"][0], float(H.air_to_vac(6000.0)), 6)
+        self.assertEqual(t.attrs["cov_factor"], 1.0)
+
+
+class Readers(unittest.TestCase):
+    def test_sdss_and_slit_and_sparcl(self):
+        from astropy.io import fits
+        n = 500
+        loglam = np.log10(4000) + 1e-4 * np.arange(n)
+        mask = np.zeros(n, np.int32)
+        mask[10] = 1 << 23
+        cols = [fits.Column(name=k, format=f, array=a) for k, f, a in (("loglam", "E", loglam), ("flux", "E", np.ones(n)), ("ivar", "E", np.full(n, 4.0)),
+                                                                        ("and_mask", "J", mask), ("wdisp", "E", np.ones(n)))]
+        spec = fits.BinTableHDU.from_columns([fits.Column(name="Z", format="E", array=[0.05]), fits.Column(name="RUN2D", format="4A", array=["26"])])
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "spec.fits"
+            fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU.from_columns(cols), spec]).writeto(p)
+            t = H.read_sdss(p)
+            a = Path(d) / "slit.txt"
+            np.savetxt(a, np.c_[np.linspace(5000, 6000, 101), np.ones(101), np.full(101, 0.5)], header="lambda flux sigma")
+            s = H.read_slit(a, "air", error="sigma", fwhm=5.0)
+            j = Path(d) / "sp.json"
+            j.write_text(json.dumps(dict(specid=1, wavelength=[4000, 4001], flux=[1, 2], ivar=[1, 1], mask=[0, 8])))
+            q = H.read_desi(j, resolution=3000)
+            j2 = Path(d) / "sp2.json"
+            j2.write_text(json.dumps(dict(targetid=3, wavelength=[4000, 4001], flux=[1, 2], ivar=[1, 1], mask=[0, 0], wave_sigma=[0.7, 0.8])))
+            q2 = H.read_desi(j2)
+            with self.assertRaises(ValueError):
+                H.read_slit(a, "unknown")
+        self.assertEqual(t["ivar"].iloc[10], 0.0)
+        self.assertAlmostEqual(t["fwhm"].iloc[0], H.FWHM * 4000 * np.log(10) * 1e-4, 4)
+        self.assertEqual(t.attrs["fibre_radius"], 1.5)
+        self.assertAlmostEqual(s["wave_vac"].iloc[0], float(H.air_to_vac(5000.0)), 6)
+        self.assertAlmostEqual(s["ivar"].iloc[50], 4.0, 2)
+        self.assertEqual(list(q["ivar"]), [1.0, 0.0])
+        self.assertAlmostEqual(q2["fwhm"].iloc[1], 0.8 * H.FWHM, 6)              # SPARCL's per-pixel LSF sigma
+        self.assertEqual(q2.attrs["lsf"], "wave_sigma")
+
+    def test_desi_coadd(self):
+        from astropy.io import fits
+        hd = [fits.PrimaryHDU(), fits.BinTableHDU.from_columns([fits.Column(name="TARGETID", format="K", array=[7, 9])], name="FIBERMAP")]
+        k = np.exp(-0.5 * (np.arange(5, -6, -1) / 1.0) ** 2)
+        for cam, w0 in zip("BRZ", (3600.0, 5600.0, 7400.0)):
+            w = w0 + 0.8 * np.arange(2600)
+            R = np.repeat((k / k.sum())[None, :, None], 2, 0) * np.ones((2, 11, w.size))
+            hd += [fits.ImageHDU(w, name=f"{cam}_WAVELENGTH"), fits.ImageHDU(np.ones((2, w.size)), name=f"{cam}_FLUX"),
+                   fits.ImageHDU(np.ones((2, w.size)), name=f"{cam}_IVAR"), fits.ImageHDU(np.zeros((2, w.size), np.int32), name=f"{cam}_MASK"),
+                   fits.ImageHDU(R, name=f"{cam}_RESOLUTION")]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "coadd.fits"
+            fits.HDUList(hd).writeto(p)
+            t = H.read_desi(p, 9)
+        self.assertAlmostEqual(np.nanmedian(t["fwhm"]), H.FWHM * 0.8, 2)
+        self.assertEqual(t["ivar"].max(), 2.0)                                    # overlap of two arms: ivar adds
+
+
+def test_dn4000_ignores_nan_outside_the_bands():
+    """read_desi leaves NaN flux where ivar = 0; an empty pixel outside the two bands must not change the index."""
+    import numpy as np
+    from sncandler import hostspec as hs
+    lam = np.arange(3800.0, 4150.0, 1.0)
+    flux, var = 1.0 + 0.001 * (lam - 3800.0), np.full(lam.size, 1e-4)
+    bad = lam == 3820.0
+    out = hs.dn4000(lam, np.where(bad, np.nan, flux), np.where(bad, np.nan, var))
+    assert out["reason"] == "" and abs(out["value"] - hs.dn4000(lam, flux, var)["value"]) < 1e-12
+
+
+if __name__ == "__main__":
+    unittest.main()

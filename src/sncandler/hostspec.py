@@ -1,0 +1,1021 @@
+"""Host-galaxy spectra: read them into one table, measure emission lines and absorption indices, derive dust,
+metallicity, star-formation rate and class, and handle fibre and IFU apertures.
+
+Frames and units.  Reader tables hold OBSERVED VACUUM wavelengths (A), flux density in the release's unit
+(attrs['flux_unit'] in erg/s/cm2/A: SDSS, DESI, MaNGA 1e-17; MUSE 1e-20; CALIFA 1e-16; OzDES and many slit spectra
+relative, None), ivar (0 = do not use) and the instrumental FWHM (A, observed; nan where not released); attrs['frame_in']
+says whether the file was air or vacuum.  Measurement runs in the REST AIR frame (every line and band here is defined in
+air) at the HELIOCENTRIC redshift; distances use z_cmb.  Line fluxes equal observed line fluxes; EWs are rest-frame A,
+emission positive (MPA-JHU EQW has the opposite sign).
+
+Choices.  Lines: linear continuum x fixed Balmer troughs + Gaussians with one velocity and width per complex, (dv, sigma) grid then
+least squares, errors = Jacobian covariance x max(1, chi2_nu), negative fluxes kept; weak
+complexes (combined S/N < 5) get fixed kinematics; [S II] is a third complex.  Indices: written as a linear operator, so
+errors are exact.  Stellar continuum (optional): a two-step pPXF fit.  Dust: Case B 2.86 with CCM89 R_V 3.1.
+
+Checked (docs/VALIDATION.md, same photons as the released values): 40 SDSS DR17 spectra against MPA-JHU DR8:
+Dn4000 -0.002 (NMAD 0.0015), Lick indices within 0.002 A; with the pPXF continuum log Ha/Hb +0.008 (NMAD 0.021),
+[N II]/Ha +0.010, [N II]/[S II] -0.002, EW(Ha) +0.07 A.  164 DESI DR1 hosts against the DR1 emfit VAC (pPXF continuum):
+Ha -0.002 dex, Hb -0.013 dex, log Ha/Hb +0.003 (NMAD 0.034).
+SYNTHETIC: flux pull SD 0.95-0.98, no false 3-sigma detection in 900 empty lines.
+
+Lessons
+  * A fibre spectrum is not the supernova site: the 3" SDSS fibre holds about a fifth of a typical host's r light,
+    the smaller BOSS and DESI fibres a tenth or less.
+  * The local continuum under-corrects Hbeta absorption: log Ha/Hb +0.145 above MPA-JHU.  Use stellar_continuum before a
+    Balmer decrement or SFR; the local fit is fine for [N II]/[S II] (+0.02) and detections.
+  * Quantities that share a line share its noise: N2 metallicity and Balmer E(B-V) anti-correlate through Halpha; a
+    dust-corrected SFR scales as Ha^3.36 Hb^-2.36 (CCM89).  Propagate with log_combo and the line covariance.
+  * SDSS DR17 spectra are 0.105-0.125 dex brighter than the spectra MPA-JHU DR8 measured (two random sets of 40 and 70
+    galaxies): compare ratios and EWs, not fluxes.
+  * Raw HdeltaA holds Hdelta emission (-0.73 A in star-forming hosts): add hdelta_infill.  Free line kinematics on noise
+    chase noise peaks (pulls 1.6 on empty spectra): hence the S/N rule.  An additive "+2 A x continuum" absorption
+    correction over-corrects narrow lines; detections are decided without the assumed trough.
+  * SPARCL moved to https://astrosparcl.datalab.noirlab.edu/api and its DESI-DR1 records now carry wave_sigma (per-pixel
+    LSF sigma, A): read_desi uses it.  On one real target it is 3.7 % sharper than the coadd's resolution matrix (median;
+    1.6 vs 1.7 A FWHM near 4000 A), flux and ivar identical.  The older lesson "SPARCL has no LSF, nominal R 3000 is
+    1.15-1.26 x too sharp" holds for records without wave_sigma only.  OzDES DR2 combined spectra are relative flux
+    without variance; MUSE archive WCS was off by 0.4-2.9": register a cube before choosing a site.
+  * The pPXF data repository's FSPS npz is in VACUUM wavelengths (E-MILES and GALAXEV in air).  Read as air it shifts
+    the stellar velocity by -83 km/s and leaves Balmer residuals; template_air_lam detects the frame from the Balmer
+    minima and stellar_continuum / starpop.Templates / ssp_continuum convert (fixed 2026-12-17).
+  * LAMOST DR10 FITS come gzipped from its server; Data Central (6dFGS, OzDES, GAMA) datalink FITS URLs hold a session id
+    that expires: refetch the datalink, not the stale URL.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.ndimage import median_filter
+from scipy.optimize import least_squares, lsq_linear
+from scipy.sparse import csr_matrix
+from scipy.special import erf, ndtri
+from scipy.stats import ncx2
+
+from . import dustlaw
+from .frames import air_to_vac, refractive_index, vac_to_air
+from .sky import C_KMS, COSMO
+
+FWHM = 2.3548200450309493
+MPC_CM = 3.0856775814913673e24
+LAM = dict(Hdelta=4101.73, Hgamma=4340.46, Hbeta=4861.33, OIII4959=4958.91, OIII5007=5006.84, NII6548=6548.05,
+           Halpha=6562.80, NII6584=6583.45, SII6716=6716.44, SII6731=6730.82)          # rest AIR, A
+R_NII, R_OIII = 2.96, 2.98                                                            # 6584/6548, 5007/4959
+CASE_B = dict(Halpha=2.86, Hgamma=0.468, Hdelta=0.259)                                # relative to Hbeta
+COMPLEXES = {"red": ((6490.0, 6640.0), {"Halpha": [("Halpha", 1.0)], "NII6584": [("NII6584", 1.0), ("NII6548", 1 / R_NII)]}),
+             "blue": ((4810.0, 5040.0), {"Hbeta": [("Hbeta", 1.0)], "OIII5007": [("OIII5007", 1.0), ("OIII4959", 1 / R_OIII)]}),
+             "sii": ((6680.0, 6770.0), {"SII6716": [("SII6716", 1.0)], "SII6731": [("SII6731", 1.0)]})}
+EW_SIDEBANDS = {"Halpha": ((6480.0, 6510.0), (6620.0, 6650.0)), "NII6584": ((6480.0, 6510.0), (6620.0, 6650.0)),
+                "Hbeta": ((4801.33, 4831.33), (4891.33, 4921.33)), "OIII5007": ((4970.0, 4990.0), (5025.0, 5045.0)),
+                "SII6716": ((6680.0, 6700.0), (6750.0, 6770.0)), "SII6731": ((6680.0, 6700.0), (6750.0, 6770.0))}
+GAS_MASK_AIR = (3726.03, 3728.82, 3797.90, 3835.38, 3868.76, 3889.05, 3967.47, 4068.60, 4076.35, 4101.73, 4340.46,
+                4363.21, 4471.50, 4685.68, 4861.32, 4958.91, 5006.84, 5875.62, 6300.30, 6363.80, 6548.05, 6562.80,
+                6583.45, 6678.15, 6716.44, 6730.82)                                  # masked in stellar fits
+FIBRE_RADIUS = {"sdss": 1.5, "boss": 1.0, "desi": 0.75, "ozdes": 1.05}               # arcsec
+BRIGHTSKY = 1 << 23
+
+
+# ------------------------------------------------------------------ wavelength frames
+def rest_frame(table, z, *extra):
+    """(lam_rest_air, flux, var, good, *extra) for z_hel; densities per rest-air A, var nan where not good."""
+    w = table["wave_vac"].to_numpy(float)
+    lam = vac_to_air(w / (1 + z))
+    jac = np.gradient(w) / np.gradient(lam)
+    f, iv = table["flux"].to_numpy(float), table["ivar"].to_numpy(float)
+    good = np.isfinite(f) & np.isfinite(iv) & (iv > 0)
+    var = np.where(good, jac ** 2 / np.where(good, iv, 1.0), np.nan)
+    return (lam, f * jac, var, good) + tuple(np.asarray(e, float) * jac for e in extra)
+
+
+# ------------------------------------------------------------------ readers -> one table
+def _table(wave_vac, flux, ivar, fwhm, **attrs):
+    t = pd.DataFrame(dict(wave_vac=wave_vac, flux=flux, ivar=np.where(np.isfinite(ivar), ivar, 0.0), fwhm=fwhm))
+    t.attrs.update(attrs)
+    return t
+
+
+def read_sdss(path):
+    """SDSS / BOSS spec(-lite) file.  ivar is set to 0 where ivar <= 0 or BRIGHTSKY (and_mask bit 23) is set: the
+    SDSS rule.  FWHM = 2.3548 wdisp lambda ln10 1e-4 (wdisp in 1e-4 dex pixels); lambda/2000 where wdisp is missing."""
+    from astropy.io import fits
+    with fits.open(path) as h:
+        d, s = h[1].data, (h[2].data if len(h) > 2 else None)
+        w = 10 ** d["loglam"].astype(float)
+        iv = np.where((d["and_mask"].astype(np.int64) & BRIGHTSKY) == 0, d["ivar"].astype(float), 0.0)
+        fw = FWHM * d["wdisp"].astype(float) * w * np.log(10) * 1e-4
+        fw = np.where(np.isfinite(fw) & (fw > 0), fw, w / 2000.0)
+        meta = {k: s[k][0] for k in ("Z", "PLUG_RA", "PLUG_DEC", "RUN2D") if s is not None and k in s.names}
+    boss = str(meta.get("RUN2D", "26")).startswith("v")
+    return _table(w, d["flux"].astype(float), iv, fw, frame_in="vacuum", flux_unit=1e-17, source="BOSS" if boss else "SDSS",
+                  fibre_radius=FIBRE_RADIUS["boss" if boss else "sdss"], **{k.lower(): v for k, v in meta.items()})
+
+
+def read_desi(path, targetid=None, resolution=None):
+    """DESI public (EDR / DR1) spectrum: a healpix coadd FITS (give targetid; B, R, Z arms merged by inverse variance
+    on their common grid, FWHM from the second moment of each resolution-matrix row) or a SPARCL record (a JSON file or
+    the record dict: wavelength, flux, ivar, mask, and wave_sigma when it was asked for).  FWHM = 2.3548 wave_sigma
+    (SPARCL's per-pixel Gaussian sigma in A); without it, from `resolution` R (lambda / R), else nan.  ivar = 0 where MASK != 0."""
+    p = path if isinstance(path, dict) else Path(path)
+    if isinstance(p, dict) or p.suffix == ".json":
+        d = p if isinstance(p, dict) else json.loads(p.read_text())
+        w = np.asarray(d["wavelength"], float)
+        iv = np.where(np.asarray(d["mask"]) == 0, np.asarray(d["ivar"], float), 0.0)
+        if d.get("wave_sigma") is not None:
+            fw = FWHM * np.asarray(d["wave_sigma"], float)
+        else:
+            fw = w / resolution if resolution else np.full(w.size, np.nan)
+        return _table(w, np.asarray(d["flux"], float), iv, fw, frame_in="vacuum", flux_unit=1e-17, source="DESI",
+                      fibre_radius=FIBRE_RADIUS["desi"], targetid=d.get("targetid", d.get("specid")), z=d.get("redshift"),
+                      lsf="wave_sigma" if d.get("wave_sigma") is not None else ("nominal R" if resolution else "none"))
+    from astropy.io import fits
+    with fits.open(p, memmap=True) as h:
+        r = np.flatnonzero(np.asarray(h["FIBERMAP"].data["TARGETID"], np.int64) == int(targetid))
+        if r.size != 1:
+            raise KeyError(f"targetid {targetid} found {r.size} times")
+        arms = []
+        for cam in "BRZ":
+            w = np.asarray(h[f"{cam}_WAVELENGTH"].data, float)
+            R = np.clip(np.asarray(h[f"{cam}_RESOLUTION"].data[r[0]], float), 0, None)
+            off = np.arange(R.shape[0] // 2, -(R.shape[0] // 2) - 1, -1.0)[:, None]
+            s0 = R.sum(0)
+            m1, m2 = (R * off).sum(0) / np.where(s0 > 0, s0, np.nan), (R * off ** 2).sum(0) / np.where(s0 > 0, s0, np.nan)
+            arms.append((w, np.asarray(h[f"{cam}_FLUX"].data[r[0]], float), np.asarray(h[f"{cam}_IVAR"].data[r[0]], float)
+                         * (np.asarray(h[f"{cam}_MASK"].data[r[0]]) == 0), np.sqrt(np.clip(m2 - m1 ** 2, 0, None)) * np.median(np.diff(w))))
+    grid = np.unique(np.round(np.concatenate([a[0] for a in arms]), 3))
+    num, den, sg = np.zeros(grid.size), np.zeros(grid.size), np.zeros(grid.size)
+    for w, f, iv, s in arms:
+        j, ok = np.searchsorted(grid, np.round(w, 3)), np.isfinite(f) & (iv > 0)
+        np.add.at(num, j[ok], f[ok] * iv[ok]), np.add.at(den, j[ok], iv[ok]), np.add.at(sg, j[ok], s[ok] * iv[ok])
+    v = den > 0
+    return _table(grid, np.where(v, num / np.where(v, den, 1), np.nan), den, np.where(v, FWHM * sg / np.where(v, den, 1), np.nan),
+                  frame_in="vacuum", flux_unit=1e-17, source="DESI", fibre_radius=FIBRE_RADIUS["desi"], targetid=int(targetid))
+
+
+def read_lamost(path):
+    """LAMOST low-resolution spectrum (DR5 and later, 'v2.0' layout: binary table with FLUX, IVAR, WAVELENGTH, ANDMASK; or the
+    older 1-D image with rows flux, ivar, wavelength, andmask, ormask).  Vacuum wavelengths; flux is RELATIVE (the
+    pipeline's calibration fixes the shape, not the scale: flux_unit None).  ivar = 0 where ANDMASK != 0.  FWHM from R 1800."""
+    from astropy.io import fits
+    with fits.open(path) as h:
+        hd = h[0].header
+        if len(h) > 1 and isinstance(h[1], fits.BinTableHDU):
+            d = h[1].data
+            w, f, iv, am = (np.asarray(d[k][0], float) for k in ("WAVELENGTH", "FLUX", "IVAR", "ANDMASK"))
+        else:
+            a = np.asarray(h[0].data, float)
+            f, iv, w, am = a[0], a[1], a[2], a[3]
+        meta = {k.lower(): hd[k] for k in ("OBSID", "RA", "DEC", "Z", "Z_ERR", "CLASS", "SNRG", "SNRR") if k in hd}
+    return _table(w, f, np.where(am == 0, iv, 0.0), w / 1800.0, frame_in="vacuum", flux_unit=None, source="LAMOST", **meta)
+
+
+def noise_from_scatter(flux, half=100, rho=(0.318, -0.064, -0.035, -0.021, -0.029)):
+    """Per-pixel sigma for a spectrum without variance: 1.4826 MAD of (flux - 41-pixel running median) in +-half pixels,
+    times sqrt(1 + 2 sum rho) for correlated noise (rho = OzDES DR2 epoch-pair differences).
+    Conservative at high S/N, where spectral structure leaks into the residual."""
+    f = np.asarray(flux, float)
+    ok = np.isfinite(f)
+    res = np.where(ok, f - median_filter(np.interp(np.arange(f.size), np.flatnonzero(ok), f[ok]), 41, mode="nearest"), np.nan)
+    cen = np.arange(0, f.size, 10)
+    s = np.array([1.4826 * np.nanmedian(np.abs(res[max(0, i - half):i + half + 1] - np.nanmedian(res[max(0, i - half):i + half + 1]))) for i in cen])
+    return np.where(ok, np.interp(np.arange(f.size), cen[np.isfinite(s)], s[np.isfinite(s)]) * np.sqrt(max(1.0, 1 + 2 * sum(rho))), np.nan)
+
+
+def read_slit(path, frame, error="unknown", wave_unit=1.0, fwhm=np.nan, flux_unit=None):
+    """1-D slit / fibre spectrum: ASCII (2 or 3 numeric columns, '#' comments, wavelength strictly increasing) or FITS
+    (1-D primary with CRVAL1, CDELT1 or CD1_1, CRPIX1; optional VARIANCE / ERROR HDU; OzDES DR2 files read this way).
+    frame ('air' | 'vacuum') must be stated: no default.  error: meaning of the third column or the error HDU
+    ('sigma' | 'variance' | 'unknown'); with 'unknown' or none, ivar comes from noise_from_scatter (attrs['noise'])."""
+    if frame not in ("air", "vacuum") or error not in ("sigma", "variance", "unknown"):
+        raise ValueError("state frame = 'air' | 'vacuum' and error = 'sigma' | 'variance' | 'unknown'")
+    p, e = Path(path), None
+    if p.suffix.lower() in (".fits", ".fit", ".fz") or p.name.endswith(".fits.gz"):
+        from astropy.io import fits
+        with fits.open(p) as h:
+            hd, f = h[0].header, np.asarray(h[0].data, float).ravel()
+            w = float(hd["CRVAL1"]) + float(hd.get("CDELT1", hd.get("CD1_1"))) * (np.arange(f.size) + 1 - float(hd.get("CRPIX1", 1)))
+            for name in ("VARIANCE", "ERROR", "SIGMA"):
+                if name in h and error != "unknown":
+                    e = np.asarray(h[name].data, float).ravel()
+    else:
+        a = np.loadtxt(p, comments="#", ndmin=2)
+        if a.shape[1] not in (2, 3) or np.any(np.diff(a[:, 0]) <= 0):
+            raise ValueError("need 2 or 3 columns with strictly increasing wavelength")
+        w, f, e = a[:, 0], a[:, 1], (a[:, 2] if a.shape[1] == 3 and error != "unknown" else None)
+    w = w * wave_unit
+    noise = "file" if e is not None else "noise_from_scatter"
+    iv = (1 / e if error == "variance" else 1 / e ** 2) if e is not None else 1 / noise_from_scatter(f) ** 2
+    if frame == "air":
+        wv = air_to_vac(w)
+        jac = np.gradient(wv) / np.gradient(w)
+        w, f, iv = wv, f / jac, iv * jac ** 2
+    return _table(w, f, np.where(np.isfinite(iv) & (iv > 0), iv, 0.0), np.broadcast_to(fwhm, w.shape).astype(float),
+                  frame_in=frame, flux_unit=flux_unit, source=p.name, noise=noise)
+
+
+def deredden_mw(table, ebv, rv=3.1):
+    """Remove Milky Way dust with CCM89 (R_V 3.1) at the observed wavelength.  Pass E(B-V) on the scale your law
+    assumes (SF11 = 0.86 SFD).  MPA-JHU used O'Donnell (1994), which differs from CCM89 by < 1 % for line ratios."""
+    t = table.copy()
+    fac = 10 ** (0.4 * k_lambda(np.clip(vac_to_air(t["wave_vac"].to_numpy(float)), 3030, 9090), "ccm89", rv) * ebv)
+    t["flux"], t["ivar"] = t["flux"] * fac, t["ivar"] / fac ** 2
+    return t
+
+
+# ------------------------------------------------------------------ emission lines
+def _edges(lam):
+    mid = 0.5 * (lam[1:] + lam[:-1])
+    return np.r_[lam[0] - (mid[0] - lam[0]), mid], np.r_[mid, lam[-1] + (lam[-1] - mid[-1])]
+
+
+def _gauss_pix(lo, hi, mu, sig):
+    s = np.sqrt(2.0) * sig
+    return 0.5 * (erf((hi - mu) / s) - erf((lo - mu) / s)) / (hi - lo)
+
+
+def _columns(lo, hi, lines, dv, sig_kms):
+    return np.array([sum(wt * _gauss_pix(lo, hi, LAM[n] * (1 + dv / C_KMS), LAM[n] * (1 + dv / C_KMS) * sig_kms / C_KMS)
+                         for n, wt in comps) for comps in lines])
+
+
+def fit_complex(lam, flux, var, lines, window, dv=(-600.0, 600.0), sig=(30.0, 600.0), troughs=(), n_sig=24, min_cov=0.7):
+    """Linear continuum x fixed absorption troughs [(lambda0, EW, sigma_A)] + Gaussian lines with one velocity offset dv
+    (km/s, about the given z) and one TOTAL width sigma (km/s, instrument included) inside `window` (rest A).
+    lines: list of free lines, each [(name, weight), ...] with tied companions.  Returns a dict: flux, cov (flux covariance),
+    cont / econt (unabsorbed continuum at each line), dv, sig, chi2nu, flags; ok False with a reason otherwise."""
+    out = dict(ok=False, flags=[])
+    m = (lam >= window[0]) & (lam <= window[1]) & np.isfinite(flux) & (var > 0)
+    if m.sum() < 10:
+        return out | dict(flags=["no_coverage"])
+    x0, f, v = lam[m], flux[m], var[m]
+    dl = np.median(np.diff(x0))
+    cen = [LAM[c[0][0]] for c in lines]
+    out["coverage"] = float(m.sum() * dl / (window[1] - window[0]))
+    if out["coverage"] < min_cov or any(not (x0[0] + 5 * dl < c < x0[-1] - 5 * dl) or (np.abs(x0 - c) < max(3.0, 2 * dl)).sum() < 3 for c in cen):
+        return out | dict(flags=["no_coverage"])
+    lo, hi = _edges(x0)
+    x, sw, nl = (x0 - np.mean(window)) / 100.0, 1 / np.sqrt(v), len(lines)
+
+    def trough(d):
+        return 1 - sum(ew * _gauss_pix(lo, hi, l0 * (1 + d / C_KMS), s) for l0, ew, s in troughs) if troughs else np.ones_like(x)
+
+    dvs, best = np.linspace(dv[0], dv[1], max(3, int(round((dv[1] - dv[0]) / 10)) + 1)), (np.inf, None)
+    for sg in np.geomspace(sig[0], sig[1], n_sig):
+        A = np.array([np.vstack([trough(d), x * trough(d), _columns(lo, hi, lines, d, sg)]) for d in dvs]) * sw
+        try:
+            beta = np.linalg.solve(np.einsum("gpn,gqn->gpq", A, A), np.einsum("gpn,n->gp", A, f * sw)[..., None])[..., 0]
+        except np.linalg.LinAlgError:
+            continue
+        chi = np.sum((f * sw - np.einsum("gpn,gp->gn", A, beta)) ** 2, axis=1)
+        if chi.min() < best[0]:
+            best = (chi.min(), np.r_[beta[chi.argmin()], dvs[chi.argmin()], sg])
+    if best[1] is None:
+        return out | dict(flags=["fit_failed"])
+    g = np.array([[1.0, (c * (1 + best[1][-2] / C_KMS) - np.mean(window)) / 100.0] for c in cen])
+    if dv[0] == dv[1] and sig[0] == sig[1]:            # fixed kinematics: a linear fit, exact errors
+        A = np.vstack([trough(dv[0]), x * trough(dv[0]), _columns(lo, hi, lines, dv[0], sig[0])]) * sw
+        chi2nu = float(best[0] / max(1, x.size - 2 - nl))
+        cov = np.linalg.inv(A @ A.T) * max(1.0, chi2nu)
+        return out | dict(ok=True, flux=best[1][2:2 + nl], cov=cov[2:, 2:], cont=g @ best[1][:2], econt=np.sqrt(np.einsum("ij,jk,ik->i", g, cov[:2, :2], g)),
+                          dv=float(dv[0]), sig=float(sig[0]), chi2nu=chi2nu, npix=int(x.size), flags=["fixed_kinematics"])
+    lb, ub = np.r_[[-np.inf] * (2 + nl), dv[0], sig[0]], np.r_[[np.inf] * (2 + nl), dv[1], sig[1]]
+    p0, eps = best[1].copy(), 1e-6 * (ub[-2:] - lb[-2:])
+    p0[-2:] = np.clip(p0[-2:], lb[-2:] + eps, ub[-2:] - eps)
+
+    def res(p):
+        return (f - (p[0] + p[1] * x) * trough(p[-2]) - p[2:2 + nl] @ _columns(lo, hi, lines, p[-2], p[-1])) * sw
+    r = least_squares(res, p0, bounds=(lb, ub), x_scale="jac", method="trf", max_nfev=400)
+    p, chi2nu = r.x, float(np.sum(r.fun ** 2) / max(1, x.size - r.x.size))
+    free = np.ones(p.size, bool)
+    for k in (-2, -1):                                  # a kinematic parameter at its bound is held fixed for the errors
+        if min(abs(p[k] - lb[k]), abs(p[k] - ub[k])) < 1e-6 * max(1.0, abs(lb[k]), abs(ub[k])):
+            free[k], out["flags"] = False, out["flags"] + [["dv", "sig"][k] + "_at_bound"]
+    cov = np.full((p.size, p.size), np.nan)
+    try:
+        cov[np.ix_(free, free)] = np.linalg.inv(r.jac[:, free].T @ r.jac[:, free]) * max(1.0, chi2nu)
+    except np.linalg.LinAlgError:
+        out["flags"].append("singular_covariance")
+    g = np.array([[1.0, (c * (1 + p[-2] / C_KMS) - np.mean(window)) / 100.0] for c in cen])
+    return out | dict(ok=True, flux=p[2:2 + nl], cov=cov[2:2 + nl, 2:2 + nl], cont=g @ p[:2], econt=np.sqrt(np.einsum("ij,jk,ik->i", g, cov[:2, :2], g)),
+                      dv=float(p[-2]), sig=float(p[-1]), chi2nu=chi2nu, npix=int(x.size))
+
+
+def fit_lines(table, z, complexes=("red", "blue", "sii"), trough_ew=2.0, trough_sigma=10.0, continuum=None, snr=3.0,
+              det_free=5.0, sig_default=60.0, limit_conf=0.95):
+    """Emission lines of one spectrum at heliocentric z.  Returns (lines, cov): one row per line with flux (table flux unit x A),
+    err, snr, det, ew, ew_err (rest A, emission positive), cont, upper, dv, sigma_kms, chi2nu, flags; and the flux
+    covariance (block diagonal over complexes).
+
+    Kinematics are free only where a complex's combined S/N (hypot over its lines) reaches det_free; otherwise they are
+    fixed: at the red complex's values, or at dv = 0 and sigma_default (km/s) with the table's FWHM added.
+    Free kinematics on noise chase noise peaks and give pulls of 1.6 on empty spectra (SYNTHETIC test).
+    Hbeta and [S II] take their velocity within +-100 km/s and width within x1.5 of a free red complex.
+    trough_ew: fixed stellar Balmer absorption (rest A EW, Gaussian sigma trough_sigma A) under Halpha and Hbeta; the
+      emission fluxes are corrected for it.  det is decided on the fit WITHOUT troughs, so the assumption cannot create a
+      line.  Use 0 when `continuum` (a stellar model on the table grid, e.g. stellar_continuum) is subtracted first.
+    upper = max(flux, 0) + z err at one-sided confidence limit_conf (floored at zero flux).
+    EW: flux over the unabsorbed local continuum, or with `continuum` over the model's side-band pseudo-continuum.
+    err is the photon error.  Two pipelines' continuum models on the SAME spectra differ by 0.03-0.05 dex (NMAD) in
+    strong lines, 2-3 x the photon error of high-S/N DESI hosts: add a continuum-model term for bright galaxies."""
+    lam, f, var, good, *c = rest_frame(table, z, *([continuum] if continuum is not None else []))
+    complexes = sorted(complexes, key=lambda k: k != "red")          # the red complex sets the kinematic tie
+    if continuum is not None:
+        f, trough_ew = f - c[0], 0.0
+        var = np.where(np.isfinite(c[0]), var, np.nan)
+
+    fw = table["fwhm"].to_numpy(float)
+
+    def sig_fixed(name):                                 # sig_default (km/s) with the instrument added in quadrature
+        l0 = LAM[next(iter(COMPLEXES[name][1]))]
+        inst = np.interp(l0, lam, np.where(np.isfinite(fw), fw, 0.0)) / (1 + z) / FWHM * C_KMS / l0
+        return float(np.hypot(sig_default, inst))
+
+    def run(tr):
+        fits, kin, fix = {}, {}, None
+        for name in complexes:
+            win, lines = COMPLEXES[name]
+            ab = tuple((LAM[n], tr, trough_sigma) for n in lines if n in ("Halpha", "Hbeta")) if tr > 0 else ()
+            r = fit_complex(lam, f, var, list(lines.values()), win, troughs=ab, **kin)
+            if r.get("ok") and not np.hypot.reduce(r["flux"] / np.sqrt(np.diag(r["cov"]))) >= det_free:
+                d, s = fix or (0.0, sig_fixed(name))         # weak complexes get fixed kinematics
+                r = fit_complex(lam, f, var, list(lines.values()), win, dv=(d, d), sig=(s, s), troughs=ab, n_sig=1)
+            fits[name] = r
+            if name == "red" and r.get("ok") and "fixed_kinematics" not in r["flags"]:
+                kin = dict(dv=(max(-600, r["dv"] - 100), min(600, r["dv"] + 100)), sig=(max(30, r["sig"] / 1.5), min(600, r["sig"] * 1.5)))
+                fix = (r["dv"], r["sig"])
+        return fits
+    raw = run(0.0)
+    fits = run(trough_ew) if trough_ew > 0 else raw
+    rows, blocks, z1 = [], [], ndtri(limit_conf)
+    for name in complexes:
+        r, r0, names = fits[name], raw[name], list(COMPLEXES[name][1])
+        for i, n in enumerate(names):
+            if not r.get("ok"):
+                rows.append(dict(line=n, complex=name, flags=";".join(r["flags"])))
+                continue
+            F, e = r["flux"][i], np.sqrt(r["cov"][i, i])
+            s0 = r0["flux"][i] / np.sqrt(r0["cov"][i, i]) if r0.get("ok") else np.nan
+            C = r["cont"][i]
+            if continuum is not None:                     # stellar model: side-band pseudo-continuum, not the model's own trough
+                sb = [np.nanmean(c[0][(lam >= a) & (lam <= b)]) for a, b in EW_SIDEBANDS[n]]
+                C = C + np.interp(LAM[n], [np.mean(EW_SIDEBANDS[n][0]), np.mean(EW_SIDEBANDS[n][1])], sb)
+            rows.append(dict(line=n, complex=name, flux=F, err=e, snr=F / e, det=bool(s0 >= snr), ew=F / C, ew_err=e / C, cont=C,
+                             upper=max(F, 0.0) + z1 * e, dv=r["dv"], sigma_kms=r["sig"], chi2nu=r["chi2nu"], flags=";".join(r["flags"])))
+        blocks.append(fits[name]["cov"] if r.get("ok") else np.full((len(names), len(names)), np.nan))
+    L = pd.DataFrame(rows).set_index("line")
+    n = [len(b) for b in blocks]
+    cov = np.full((sum(n), sum(n)), 0.0)
+    for k, b in enumerate(blocks):
+        cov[sum(n[:k]):sum(n[:k + 1]), sum(n[:k]):sum(n[:k + 1])] = b
+    return L, pd.DataFrame(cov, index=L.index, columns=L.index)
+
+
+def stellar_continuum(table, z, templates_npz, rest_range=(3700.0, 7150.0), mask_kms=700.0, mdeg_per_A=300.0, regul=100.0):
+    """Optional stellar continuum by pPXF (Cappellari 2017), emission lines masked +-mask_kms (GAS_MASK_AIR), Na I D +-600
+    km/s, O2 A/B bands and sky lines 5577/6300/6364 in the observed frame.  Checked on
+    SYNTHETIC spectra (Halpha bias +0.006, pull SD 0.98).  Needs `ppxf` importable and an SPS npz from the pPXF data repository
+    (keys lam, templates, ages, metals).  Returns (continuum on the table grid in table units, nan outside; info)."""
+    from ppxf.ppxf import ppxf
+    from ppxf.ppxf_util import log_rebin
+    lam, f, var, good = rest_frame(table, z)
+    lo, hi = max(rest_range[0], lam[good].min() + 5), min(rest_range[1], lam[good].max() - 5)
+    s = (lam >= lo) & (lam <= hi)
+    ok = good[s]
+    lr, fs, vs = lam[s], np.interp(lam[s], lam[s][ok], f[s][ok]), np.interp(lam[s], lam[s][ok], var[s][ok])
+    gal, ln_lam, velscale = log_rebin(lr, fs, velscale=float(C_KMS * np.median(np.diff(np.log(lr)))))
+    vr = log_rebin(lr, vs, velscale=velscale)[0]
+    lg = np.exp(ln_lam)
+    use = np.interp(ln_lam, np.log(lr), ok.astype(float)) > 0.999
+    for c in GAS_MASK_AIR:
+        use &= np.abs(lg - c) > c * mask_kms / C_KMS + 3.0
+    for c in (5889.95, 5895.92):
+        use &= np.abs(lg - c) > c * 600.0 / C_KMS
+    lo_obs = air_to_vac(lg) * (1 + z)
+    use &= ~(((lo_obs > 6865) & (lo_obs < 6935)) | ((lo_obs > 7590) & (lo_obs < 7700)))
+    for c in (5577.34, 6300.30, 6363.78):
+        use &= np.abs(lo_obs - c) > 4.0
+    a = np.load(templates_npz, allow_pickle=False)
+    tl = template_air_lam(a["lam"], a["templates"], a["ages"])[0]
+    k = (tl >= lo / 1.03 - 50) & (tl <= hi * 1.03 + 50)
+    T = np.column_stack([log_rebin(tl[k], t, velscale=velscale)[0] for t in a["templates"][k].reshape(k.sum(), -1).T])
+    ln_t = log_rebin(tl[k], a["templates"][k].reshape(k.sum(), -1)[:, 0], velscale=velscale)[1]
+    T /= np.median(T, axis=0)
+    scale = float(np.median(np.abs(gal[use])))
+    noise = np.sqrt(np.clip(vr, 0, None)) / scale
+    noise[~(noise > 0)] = np.nanmedian(noise[noise > 0])
+    pp = ppxf(T, gal / scale, noise, velscale, [0.0, 150.0], moments=2, degree=-1, mdegree=int(max(2, round((hi - lo) / mdeg_per_A))),
+              lam=lg, lam_temp=np.exp(ln_t), goodpixels=np.flatnonzero(use), quiet=True, regul=regul,
+              reg_dim=a["templates"].shape[1:], bounds=[[-800.0, 800.0], [5.0, 1000.0]])
+    out = np.full(len(table), np.nan)
+    jac = np.gradient(table["wave_vac"].to_numpy(float)) / np.gradient(lam)
+    out[s] = np.interp(lr, lg, pp.bestfit * scale) / jac[s]
+    return out, dict(v_star_kms=float(pp.sol[0]), sigma_star_kms=float(pp.sol[1]), chi2=float(pp.chi2), rest_range=(lo, hi), method="ppxf")
+
+
+def template_air_lam(lam, templates, ages):
+    """(air wavelengths, frame) of an SSP grid.  The pPXF data repository's E-MILES and GALAXEV sets are in air, its FSPS set
+    in VACUUM (Balmer and Ca K minima 1.3-1.8 A redder): taken as air it shifts every stellar velocity by about -83 km/s.
+    Decided from the Hgamma, Hbeta and Halpha minima of the template nearest 0.5 Gyr, solar."""
+    lam, T = np.asarray(lam, float), np.asarray(templates)
+    t = T.reshape(T.shape[0], -1)[:, int(np.argmin(np.abs(np.asarray(ages) - 0.5))) * (T.shape[2] if T.ndim == 3 else 1) + (T.shape[2] // 2 if T.ndim == 3 else 0)]
+    d = []
+    for c in (LAM["Hgamma"], LAM["Hbeta"], LAM["Halpha"]):
+        m = (lam > c - 6) & (lam < c + 6)
+        if m.sum() > 5:
+            d.append(lam[m][np.argmin(t[m])] - c)
+    vac = len(d) >= 2 and np.median(d) > 0.9
+    return (vac_to_air(lam) if vac else lam), ("vacuum" if vac else "air")
+
+
+SSP_MINI_NAME = "fsps_mini.npz"
+SSP_MINI_AGES = (0.003, 0.006, 0.0126, 0.025, 0.05, 0.1, 0.2, 0.398, 0.794, 1.585, 3.162, 6.31, 12.589)     # Gyr
+SSP_MINI_METALS = (-1.25, -0.5, 0.0, 0.25)                                                                   # [M/H]
+_BASIS = {}
+
+
+def ssp_mini(download=True):
+    """Path of the built-in fit's SSP grid: 13 ages x 4 [M/H] of the pPXF data repository's FSPS set (FSPS, MIST, MILES stars,
+    2.51 A FWHM), converted to air, 3300-7600 A, 0.8 MB.  It is NOT shipped with sncandler: that repository distributes the
+    templates with their authors' permission and names no licence for passing them on.  Looked for as $SNCANDLER_SSP_MINI (a
+    file), sncandler/data/ssp/fsps_mini.npz (if you put one there) and <cache>/templates/fsps_mini.npz; else it is built once
+    into the cache from spectra_fsps_9.0.npz (hostspectra.templates('fsps'): $SNCANDLER_TEMPLATES or the cache, fetched once,
+    15 MB, when download is True).  Raises FileNotFoundError (or query.SourceDown) saying what is missing."""
+    from . import _env, query
+    env = _env("SSP_MINI")
+    if env:
+        if Path(env).is_file():
+            return Path(env)
+        raise FileNotFoundError(f"$SNCANDLER_SSP_MINI = {env} is not a file")
+    out = query.cache_dir() / "templates" / SSP_MINI_NAME
+    for q in (Path(__file__).parent / "data" / "ssp" / SSP_MINI_NAME, out):
+        if q.is_file():
+            return q
+    from . import hostspectra
+    a = np.load(hostspectra.templates("fsps", download=download), allow_pickle=False)
+    lam = vac_to_air(np.asarray(a["lam"], float))                    # this file is in vacuum (template_air_lam says so too)
+    m = (lam >= 3300) & (lam <= 7600)
+    ia = [int(np.argmin(np.abs(a["ages"] - x))) for x in SSP_MINI_AGES]
+    im = [int(np.argmin(np.abs(a["metals"] - x))) for x in SSP_MINI_METALS]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.stem}.tmp{os.getpid()}.npz")
+    np.savez_compressed(tmp, lam=lam[m], templates=a["templates"][m][:, ia][:, :, im].astype(np.float32), ages=a["ages"][ia], metals=a["metals"][im],
+                        masses=a["masses"][ia][:, im], fwhm=np.full(int(m.sum()), 2.51, np.float32),
+                        source=np.array("pPXF data repository spectra_fsps_9.0.npz (FSPS, Conroy+09/10; MIST isochrones; MILES stars; Salpeter IMF); "
+                                        "vacuum converted to air; 13 ages x 4 [M/H]; 3300-7600 A air"))
+    tmp.replace(out)
+    return out
+
+
+def _basis(path=None):
+    """SSP grid for ssp_continuum: (lam_air, T (npix, n), ages, metals, masses, fwhm, name).  Default: ssp_mini() (13 ages x 4
+    [M/H] of the pPXF data repository's FSPS set, MILES stars, 2.51 A FWHM, 3300-7600 A air; built in the cache on first use)."""
+    p = str(path or ssp_mini())
+    if p not in _BASIS:
+        a = np.load(p, allow_pickle=False)
+        lam, _ = template_air_lam(a["lam"], a["templates"], a["ages"])
+        m = (lam >= 3200) & (lam <= 7800)
+        T = np.asarray(a["templates"], float)[m]
+        fw = np.broadcast_to(np.asarray(a["fwhm"], float), a["lam"].shape)[m] if "fwhm" in a.files else np.full(m.sum(), 2.51)
+        A, M = np.meshgrid(np.log10(np.asarray(a["ages"], float) * 1e9), np.asarray(a["metals"], float), indexing="ij")
+        _BASIS[p] = (lam[m], T.reshape(T.shape[0], -1), A.ravel(), M.ravel(), np.asarray(a["masses"], float).reshape(-1),
+                     float(np.median(fw[(lam[m] > 4000) & (lam[m] < 7000)])), Path(p).stem)
+    return _BASIS[p]
+
+
+def _legendre(x, deg):
+    return np.polynomial.legendre.legvander(x, deg)
+
+
+def ssp_continuum(table, z, basis=None, rest_range=(3600.0, 7200.0), mask_kms=700.0, mdeg_per_A=300.0, v_range=(-600.0, 600.0),
+                  sigma_range=(20.0, 450.0), n_draws=0, seed=0, n_iter=3, kinematics=None):
+    """Built-in stellar continuum without pPXF: non-negative least squares on an SSP grid (default ssp_mini()'s 52-template
+    FSPS set), Gaussian line-of-sight velocity distribution, multiplicative Legendre polynomial of degree range / mdeg_per_A,
+    emission lines masked +-mask_kms (GAS_MASK_AIR), Na I D +-600 km/s, telluric bands and strong sky lines.  The templates are
+    first broadened to the data's median instrumental FWHM over the range (where the data are sharper than 2.51 A the
+    dispersion is biased high: info['lsf_note']).  Velocity: coarse scan then refinement; dispersion: grid then parabola.
+
+    Returns (continuum on the table grid in table units, nan outside the fitted range; info: method, v_star, sigma_star
+    (km/s), chi2nu, weights (light fractions over the fitted range), zh_lw, lage_lw, zh_mw, lage_mw, rest_range, mdegree,
+    snr_per_A; with n_draws > 0 err_* from refits of noise draws at fixed kinematics).  A coarse grid: use it to subtract
+    starlight and to rank populations, not for precise ages; prefer pPXF (stellar_continuum, starpop.population)."""
+    from scipy.optimize import nnls
+    lamT, T0, lage, zh, mass, fwT, name = _basis(basis)
+    lam, f, var, good = rest_frame(table, z)
+    info = dict(method="nnls", basis=name, ok=False)
+    if good.sum() < 200:
+        return np.full(len(table), np.nan), info | dict(reason="fewer than 200 valid pixels")
+    lo, hi = max(rest_range[0], lam[good].min() + 5, lamT[0] * (1 + v_range[1] / C_KMS) + 30), min(rest_range[1], lam[good].max() - 5, lamT[-1] * (1 + v_range[0] / C_KMS) - 30)
+    s = (lam >= lo) & (lam <= hi)
+    if hi - lo < 600 or (good & s).sum() < 200:
+        return np.full(len(table), np.nan), info | dict(reason=f"fitted range too short ({lo:.0f}-{hi:.0f} A rest)")
+    x, fs, vs, ok = lam[s], f[s], var[s], good[s]
+    use = ok.copy()
+    for c in GAS_MASK_AIR:
+        use &= np.abs(x - c) > c * mask_kms / C_KMS + 3.0
+    for c in (5889.95, 5895.92):
+        use &= np.abs(x - c) > c * 600.0 / C_KMS
+    xo = air_to_vac(x) * (1 + z)
+    use &= ~(((xo > 6865) & (xo < 6935)) | ((xo > 7590) & (xo < 7700)))
+    for c in (5577.34, 6300.30, 6363.78):
+        use &= np.abs(xo - c) > 4.0
+    if use.sum() < 150:
+        return np.full(len(table), np.nan), info | dict(reason="too few continuum pixels after masking")
+    sd = np.sqrt(np.where(ok, vs, np.inf))
+    fw = table["fwhm"].to_numpy(float)[s] / (1 + z)
+    fwd = float(np.nanmedian(fw)) if np.isfinite(fw).any() else np.nan
+    sig_inst = np.sqrt(max(fwd ** 2 - fwT ** 2, 0.0)) / FWHM / np.median(x) * C_KMS if np.isfinite(fwd) else 0.0
+    # templates on a log grid (dv km/s per pixel) over the fitted range plus room for the velocity, normalised over the range
+    from scipy.ndimage import gaussian_filter1d
+    dv = 25.0
+    pad = 1 + (max(abs(v_range[0]), abs(v_range[1])) + 5 * sigma_range[1]) / C_KMS
+    lnT = np.arange(np.log(max(lamT[0], lo / pad)), np.log(min(lamT[-1], hi * pad)), dv / C_KMS)
+    Tl = np.column_stack([np.interp(lnT, np.log(lamT), t) for t in T0.T])
+    norm = np.median(Tl[(lnT > np.log(lo)) & (lnT < np.log(hi))], axis=0)
+    Tl /= norm
+    mdeg = int(max(2, round((hi - lo) / mdeg_per_A)))
+    L = _legendre(2 * (x - lo) / (hi - lo) - 1, mdeg)
+    thin = np.flatnonzero(use)[::2]                                  # every second usable pixel while searching
+    cache = {}
+
+    def broadened(sig):
+        key = round(sig, 1)
+        if key not in cache:
+            cache[key] = gaussian_filter1d(Tl, np.hypot(sig, sig_inst) / dv, axis=0, mode="nearest", truncate=4.0)
+        return cache[key]
+
+    def solve(v, sig, data=None, poly=None, rows=None, n_it=3, polish=False):
+        B = broadened(sig)
+        u = (np.log(x / (1 + v / C_KMS)) - lnT[0]) / (dv / C_KMS)
+        j = np.clip(u.astype(int), 0, lnT.size - 2)
+        fr = np.clip(u - j, 0.0, 1.0)[:, None]
+        Tm = B[j] * (1 - fr) + B[j + 1] * fr
+        y = (fs if data is None else data)
+        r = np.flatnonzero(use) if rows is None else rows
+        wr = 1 / sd[r]
+        P = np.ones(x.size) if poly is None else poly
+        for _ in range(n_it if poly is None else 0):
+            wt, _ = nnls(Tm[r] * (P[r] * wr)[:, None], y[r] * wr)
+            C = Tm @ wt
+            if not np.any(C > 0):
+                return np.inf, None, None, None
+            P = L @ np.linalg.lstsq(L[r] * (C[r] * wr)[:, None], y[r] * wr, rcond=None)[0]
+        wt, _ = nnls(Tm[r] * (P[r] * wr)[:, None], y[r] * wr)
+        if polish and poly is None and wt.any():                     # alternating converges slowly: Gauss-Newton steps on (w >= 0, P) jointly
+            A, Lr, yr = Tm[r] * wr[:, None], L[r], y[r] * wr
+            c = np.linalg.lstsq(Lr, P[r], rcond=None)[0]
+            wt, c = wt * c[0], c / c[0]
+            lb = np.r_[np.zeros(wt.size), np.full(L.shape[1] - 1, -np.inf)]
+            last = np.inf
+            for _ in range(25):
+                Pr, Cr = Lr @ c, A @ wt
+                J = np.hstack([A * Pr[:, None], Lr[:, 1:] * Cr[:, None]])
+                q = lsq_linear(J, yr + Lr[:, 1:] @ c[1:] * Cr, bounds=(lb, np.inf), method="bvls").x
+                wt, c = q[:wt.size], np.r_[1.0, q[wt.size:]]
+                chi_ = float(np.sum((A @ wt * (Lr @ c) - yr) ** 2))
+                if last - chi_ < 1e-6 * last:
+                    break
+                last = chi_
+            P = L @ c
+        M = P * (Tm @ wt)
+        return float(np.sum(((y - M)[r] * wr) ** 2)), wt, P, M
+
+    def best(grid, f):
+        c2 = np.array([f(g) for g in grid])
+        i = int(np.argmin(c2))
+        if 0 < i < len(grid) - 1:
+            a, b, _c = np.polyfit(grid[i - 1:i + 2], c2[i - 1:i + 2], 2)
+            if a > 0:
+                return float(np.clip(-b / (2 * a), grid[i - 1], grid[i + 1]))
+        return float(grid[i])
+    if kinematics is not None:                                       # (v, sigma) km/s held fixed
+        v0, s0 = (float(k) for k in kinematics)
+    else:
+        v0 = best(np.arange(v_range[0], v_range[1] + 1, 60.0), lambda v: solve(v, 150.0, rows=thin, n_it=2)[0])
+        s0 = float(np.exp(best(np.log(np.geomspace(sigma_range[0], sigma_range[1], 9)), lambda g: solve(v0, np.exp(g), rows=thin, n_it=2)[0])))
+        v0 = best(np.arange(v0 - 40, v0 + 41, 10.0), lambda v: solve(v, s0, rows=thin)[0])
+        s0 = float(np.exp(best(np.log(np.geomspace(max(sigma_range[0], s0 / 1.5), min(sigma_range[1], s0 * 1.5), 7)), lambda g: solve(v0, np.exp(g), rows=thin)[0])))
+    chi, wt, P, M = solve(v0, s0, n_it=n_iter, polish=True)
+    if wt is None:
+        return np.full(len(table), np.nan), info | dict(reason="no positive model")
+    dof = max(1, use.sum() - wt.size - mdeg - 3)
+
+    def summary(w):
+        w = np.clip(w, 0, None)
+        if not w.sum() > 0:
+            return dict(zh_lw=np.nan, lage_lw=np.nan, zh_mw=np.nan, lage_mw=np.nan)
+        wl, ms = w / w.sum(), w / norm * mass
+        ms = ms / ms.sum()
+        return dict(zh_lw=float(wl @ zh), lage_lw=float(wl @ lage), zh_mw=float(ms @ zh), lage_mw=float(ms @ lage))
+    s_lsf = np.sqrt(max(fwT ** 2 - fwd ** 2, 0.0)) / FWHM / np.median(x) * C_KMS if np.isfinite(fwd) else 0.0
+    info.update(ok=True, v_star=v0, sigma_star=float(np.hypot(s0, s_lsf)), sigma_star_fit=s0, sigma_lsf_kms=s_lsf, chi2nu=float(chi / dof), mdegree=mdeg, rest_range=(float(lo), float(hi)),
+                weights=np.clip(wt, 0, None) / max(wt.sum(), 1e-300), n_templates=int(wt.size), n_used=int(use.sum()),
+                snr_per_A=float(np.nanmedian((fs / sd / np.sqrt(np.gradient(x)))[use & (x > 5400) & (x < 5800)])) if (use & (x > 5400) & (x < 5800)).sum() > 10 else np.nan,
+                lsf_note="" if not np.isfinite(fwd) or fwd >= fwT else
+                f"data FWHM {fwd:.2f} A sharper than the templates' {fwT:.2f} A: sigma_star corrected in quadrature by {s_lsf:.0f} km/s",
+                **summary(wt))
+    if n_draws:
+        rng, D = np.random.default_rng(seed), []
+        eta = max(1.0, np.sqrt(chi / dof))
+        for _ in range(int(n_draws)):
+            r = solve(v0, s0, data=M + eta * sd * rng.standard_normal(x.size), poly=P)
+            if r[1] is not None:
+                q = summary(r[1])
+                D.append([q["zh_lw"], q["lage_lw"], q["zh_mw"], q["lage_mw"]])
+        D = np.asarray(D, float).reshape(-1, 4)
+        for j, kq in enumerate(("zh_lw", "lage_lw", "zh_mw", "lage_mw")):
+            info[f"err_{kq}"] = float(np.std(D[:, j], ddof=1)) if len(D) > 2 else np.nan
+    out = np.full(len(table), np.nan)
+    jac = np.gradient(table["wave_vac"].to_numpy(float)) / np.gradient(lam)
+    out[s] = M / jac[s]
+    return out, info
+
+
+# ------------------------------------------------------------------ derived quantities
+def log_combo(lines, cov, coef, const=0.0):
+    """const + sum_k coef[k] log10 F_k with its 1-sigma from the full line covariance.  'SII' = SII6716 + SII6731.
+    Returns (value, err, grad): grad is d value / d flux per line, so several derived quantities have joint covariance
+    G cov G^T (e.g. N2 metallicity against Balmer E(B-V), which share Halpha noise).  nan if a flux used is not > 0."""
+    F, C = lines["flux"].reindex(cov.index).to_numpy(float), cov.to_numpy(float)
+    val, grad = float(const), np.zeros(F.size)
+    for key, c in coef.items():
+        e = cov.index.isin(["SII6716", "SII6731"] if key == "SII" else [key]).astype(float)
+        fk = e @ F
+        if not (np.isfinite(fk) and fk > 0) or not e.any():
+            return np.nan, np.nan, pd.Series(np.nan, cov.index)
+        val, grad = val + c * np.log10(fk), grad + c / (fk * np.log(10)) * e
+    u = grad != 0                                    # failed complexes hold nan covariance; they must not leak in
+    return val, float(np.sqrt(grad[u] @ C[np.ix_(u, u)] @ grad[u])), pd.Series(grad, cov.index)
+
+
+def _detected(lines, keys, snr):
+    for k in keys:
+        if k == "SII":
+            s = lines.loc[["SII6716", "SII6731"]]
+            if not (s["flux"].sum() / np.sqrt((s["err"] ** 2).sum()) >= snr):
+                return False
+        elif not (k in lines.index and lines.at[k, "flux"] / lines.at[k, "err"] >= snr):
+            return False
+    return True
+
+
+def k_lambda(lam_A, law="ccm89", rv=None):
+    """A_lambda / E(B-V) of a law in dustlaw.LAWS.  R_V is 3.1 by default, 4.05 for calzetti00 (a starburst attenuation law)."""
+    rv = (4.05 if law == "calzetti00" else 3.1) if rv is None else rv
+    return np.reshape(dustlaw.LAWS[law](lam_A, rv) * rv, np.shape(lam_A))[()]
+
+
+def balmer_ebv(lines, cov, law="ccm89", rv=None, intrinsic=CASE_B["Halpha"], snr=3.0):
+    """Gas E(B-V) from Halpha/Hbeta: 2.5 / (k_Hb - k_Ha) log10(ratio / intrinsic).  Not clipped: a value below 0 is
+    returned and flagged (noise or a wrong absorption correction, not negative dust).  Case B 2.86 assumes T_e = 1e4 K,
+    n_e = 1e2 cm^-3; 3.1 is the usual choice for AGN-like gas.  Returns dict(ebv, err, grad, reason)."""
+    if not _detected(lines, ("Halpha", "Hbeta"), snr):
+        return dict(ebv=np.nan, err=np.nan, grad=None, reason=f"Halpha or Hbeta below S/N {snr}")
+    a = 2.5 / (k_lambda(LAM["Hbeta"], law, rv) - k_lambda(LAM["Halpha"], law, rv))
+    v, e, g = log_combo(lines, cov, {"Halpha": a, "Hbeta": -a}, -a * np.log10(intrinsic))
+    return dict(ebv=v, err=e, grad=g, reason="negative: Halpha/Hbeta below Case B" if v < 0 else "")
+
+
+# (index coefficients on log10 flux, polynomial a + b x or 'd16', calibrated index range, scatter dex, reference)
+CALIB = {"PP04_N2": ({"NII6584": 1, "Halpha": -1}, (8.90, 0.57), (-2.5, -0.3), 0.18, "Pettini & Pagel 2004 eq. 1; 68 % scatter"),
+         "PP04_O3N2": ({"OIII5007": 1, "Hbeta": -1, "NII6584": -1, "Halpha": 1}, (8.73, -0.32), (-1.0, 1.9), 0.14, "Pettini & Pagel 2004 eq. 3"),
+         "M13_N2": ({"NII6584": 1, "Halpha": -1}, (8.743, 0.462), (-1.6, -0.2), 0.16, "Marino et al. 2013, T_e based"),
+         "M13_O3N2": ({"OIII5007": 1, "Hbeta": -1, "NII6584": -1, "Halpha": 1}, (8.533, -0.214), (-1.1, 1.7), 0.18, "Marino et al. 2013, T_e based"),
+         "D16": ({"NII6584": 1.264, "SII": -1, "Halpha": -0.264}, "d16", (-np.inf, np.inf), None,
+                 "Dopita et al. 2016: y = log [N II]/[S II] + 0.264 log [N II]/Ha; 8.77 + y + 0.45 (y + 0.3)^5")}
+
+
+def metallicity(lines, cov, name="PP04_O3N2", snr=3.0, star_forming=True):
+    """12 + log(O/H) by a named strong-line calibration (CALIB) with its error from the full line covariance (for D16 this
+    includes the [N II] shared by both ratios).  Each calibration is
+    only for star-forming gas: pass star_forming = (classify(...)['bpt'] == 'SF').  Published calibrations disagree by up
+    to 0.7 dex (Kewley & Ellison 2008): compare galaxies on one calibration only.  err excludes the calibration's own
+    scatter (returned separately).  Returns dict(oh, err, index, grad, scatter, reason)."""
+    c, poly, rng, scatter, ref = CALIB[name]
+    nan = dict(oh=np.nan, err=np.nan, index=np.nan, grad=None, scatter=scatter, ref=ref)
+    if not star_forming:
+        return nan | dict(reason="not star-forming gas")
+    if not _detected(lines, c, snr):
+        return nan | dict(reason=f"a line below S/N {snr}")
+    x, ex, g = log_combo(lines, cov, c)
+    oh, d = (8.77 + x + 0.45 * (x + 0.3) ** 5, 1 + 2.25 * (x + 0.3) ** 4) if poly == "d16" else (poly[0] + poly[1] * x, poly[1])
+    return dict(oh=oh, err=abs(d) * ex, index=x, grad=d * g, scatter=scatter, ref=ref,
+                reason="" if rng[0] < x < rng[1] else "index outside the calibrated range")
+
+
+def sfr_halpha(lines, cov, z_cmb, z_hel=None, dust=True, law="ccm89", rv=None, flux_unit=1e-17, log_c=41.27):
+    """log10 SFR (Msun/yr, Kroupa IMF) = log10 L(Halpha) - 41.27 (Kennicutt & Evans 2012, Table 1; the
+    constant 5.45e-42 of Calzetti 2013 is 1.5 % higher).  dust=True corrects with this spectrum's Balmer decrement and
+    propagates both lines (with CCM89 log L = 3.36 log Ha - 2.36 log Hb + const: the Hbeta error usually dominates); a
+    ratio below Case B gets no correction (E(B-V) clipped at 0).  It is the SFR INSIDE the fibre or
+    aperture.  Distance: flat LCDM H0 70, Om 0.3 (sky.COSMO).  Returns dict(log_sfr, err, grad, reason)."""
+    if not _detected(lines, ("Halpha",) + (("Hbeta",) if dust else ()), 3.0):
+        return dict(log_sfr=np.nan, err=np.nan, grad=None, reason="Halpha (or Hbeta) below S/N 3")
+    const = np.log10(4 * np.pi * (COSMO.luminosity_mpc(z_cmb, z_hel) * MPC_CM) ** 2 * flux_unit) - log_c
+    coef, reason = {"Halpha": 1.0}, ""
+    if dust and balmer_ebv(lines, cov, law, rv)["ebv"] > 0:
+        a = k_lambda(LAM["Halpha"], law, rv) / (k_lambda(LAM["Hbeta"], law, rv) - k_lambda(LAM["Halpha"], law, rv))
+        coef, const = {"Halpha": 1 + a, "Hbeta": -a}, const - a * np.log10(CASE_B["Halpha"])
+    elif dust:
+        reason = "Halpha/Hbeta below Case B: no dust correction"
+    v, e, g = log_combo(lines, cov, coef, const)
+    return dict(log_sfr=v, err=e, grad=g, reason=reason)
+
+
+def bpt_class(n2ha, o3hb, four_lines_ok, ha_sn):
+    """BPT: SF / COMP / SEY / LINER where all four lines have S/N >= 3 (Kauffmann+03, Kewley+01, Schawinski+07);
+    WEAK (Ha only), NOEM (Ha S/N < 3), UNK (no data)."""
+    x, y, s = np.asarray(n2ha, float), np.asarray(o3hb, float), np.asarray(ha_sn, float)
+    c = np.full(x.shape, "UNK", dtype=object)
+    c[np.isfinite(s)] = "NOEM"
+    c[np.isfinite(s) & (s >= 3)] = "WEAK"
+    m = np.asarray(four_lines_ok, bool) & np.isfinite(x) & np.isfinite(y)
+    sf = m & (x < 0.05) & (y < 0.61 / (np.where(x < 0.05, x, 0.0) - 0.05) + 1.30)
+    agn = m & ((x >= 0.47) | (y > 0.61 / (np.where(x < 0.47, x, 0.0) - 0.47) + 1.19))
+    c[m], c[sf], c[agn] = "COMP", "SF", "LINER"
+    c[agn & (y > 1.05 * x + 0.45)] = "SEY"
+    return c
+
+
+def whan_class(ha_ew, n2ha):
+    """WHAN (Cid Fernandes+11): emission EW(Ha) in A (positive), log [N II]/Ha."""
+    e, x = np.asarray(ha_ew, float), np.asarray(n2ha, float)
+    c = np.full(e.shape, "UNK", dtype=object)
+    c[np.isfinite(e)] = "RETIRED_OR_PASSIVE"
+    c[np.isfinite(e) & (e >= 3) & np.isfinite(x) & (x < -0.4)] = "SF"
+    c[np.isfinite(e) & (e >= 3) & (e < 6) & np.isfinite(x) & (x >= -0.4)] = "WAGN"
+    c[np.isfinite(e) & (e >= 6) & np.isfinite(x) & (x >= -0.4)] = "SAGN"
+    return c
+
+
+def fibre_passive(whan, ha_ew, d4000):
+    """Does a central spectrum support a passive label?  +1 supported, -1 contradicted, 0 neither, -9 no spectrum.
+    Supported: WHAN retired or EW(Ha) < 3, unless Dn4000 < 1.5.  Contradicted: WHAN SF, EW >= 6 (not AGN), or Dn4000 < 1.3.
+    Spectra are a check, not a truth label."""
+    w = np.char.lower(np.asarray(whan, dtype=str))
+    e, d = np.asarray(ha_ew, float), np.asarray(d4000, float)
+    pas = np.isin(w, ["retired", "passive", "retired_or_passive"])
+    has = np.isfinite(e) | np.isfinite(d) | np.isin(w, ["sf", "wagn", "sagn"]) | pas
+    sup = (pas | (np.isfinite(e) & (e < 3))) & ~(np.isfinite(d) & (d < 1.5))
+    con = (w == "sf") | (np.isfinite(e) & (e >= 6) & ~np.isin(w, ["wagn", "sagn"])) | (np.isfinite(d) & (d < 1.3))
+    return np.where(~has, -9, np.where(con, -1, np.where(sup, 1, 0)))
+
+
+def classify(lines, snr=3.0):
+    """BPT ([N II]) and WHAN class.  BPT with all four lines at S/N >= snr: SF below Kauffmann+03, AGN above Kewley+01
+    split SEY / LINER by Schawinski+07 (y = 1.05 x + 0.45), COMP between; N2SF / N2UNK with only Halpha and [N II]
+    (x < -0.4, Brinchmann+04); WEAK / NOEM otherwise.  WHAN (Cid Fernandes+11): SF, SAGN, WAGN, RETIRED_OR_PASSIVE."""
+    d = {k: _detected(lines, (k,), snr) for k in ("Halpha", "NII6584", "Hbeta", "OIII5007")}
+    pos = lines["flux"].reindex(list(d)).fillna(-1) > 0
+    x = np.log10(lines.at["NII6584", "flux"] / lines.at["Halpha", "flux"]) if pos[["Halpha", "NII6584"]].all() else np.nan
+    y = np.log10(lines.at["OIII5007", "flux"] / lines.at["Hbeta", "flux"]) if pos[["Hbeta", "OIII5007"]].all() else np.nan
+    bpt = "N2SF" if x < -0.4 else "N2UNK"
+    if all(d.values()) or not (d["Halpha"] and d["NII6584"]):
+        bpt = str(bpt_class([x], [y], [all(d.values())], [9.0 if d["Halpha"] else 0.0])[0])
+    ew = lines.at["Halpha", "ew"] if "Halpha" in lines.index else np.nan
+    whan = str(whan_class([ew], [x])[0])
+    return dict(bpt=bpt, whan=whan, log_n2ha=x, log_o3hb=y)
+
+
+# ------------------------------------------------------------------ absorption indices
+DN4000 = ((3850.0, 3950.0), (4000.0, 4100.0))                    # Balogh+99, F_nu, rest air
+INDEX = {"HdA": ((4083.500, 4122.250), (4041.600, 4079.750), (4128.500, 4161.000)),    # Worthey & Ottaviani 1997
+         "HgA": ((4319.750, 4363.500), (4283.500, 4319.750), (4367.250, 4419.750)),    # (feature, blue, red)
+         "Hb": ((4847.875, 4876.625), (4827.875, 4847.875), (4876.625, 4891.625)),     # Worthey+94 / Trager+98
+         "Mgb": ((5160.125, 5192.625), (5142.625, 5161.375), (5191.375, 5206.375)),
+         "Fe5270": ((5245.650, 5285.650), (5233.150, 5248.150), (5285.650, 5318.150)),
+         "Fe5335": ((5312.125, 5352.125), (5304.625, 5315.875), (5353.375, 5363.375))}
+SIGMA_RESPONSE = {"HdA": (-0.12753796368401438, 0.020975428093019777), "Dn4000": (-0.004557595980746966, 0.004212522149884772)}
+
+
+def _band(lam, good, lo, hi, npts=101):
+    """Band rule: (grid, pixel j0, j1, weight t) for 101-point linear interpolation over good pixels; None when an edge
+    is not bracketed or two good pixels inside the band are > 1.5 nominal steps apart."""
+    w, idx = lam[good], np.flatnonzero(good)
+    i0, i1 = np.searchsorted(w, lo, "right") - 1, np.searchsorted(w, hi, "left")
+    if w.size < 3 or i0 < 0 or i1 >= w.size or np.any(np.diff(w[i0:i1 + 1]) > 1.5 * np.interp(w[i0:i1], lam[:-1], np.diff(lam))):
+        return None
+    g = np.linspace(lo, hi, npts)
+    j = np.clip(np.searchsorted(w, g, "right") - 1, 0, w.size - 2)
+    return g, idx[j], idx[j + 1], (g - w[j]) / (w[j + 1] - w[j])
+
+
+def _mean_op(lam, good, lo, hi, fnu=False):
+    b = _band(lam, good, lo, hi)
+    if b is None:
+        return None
+    g, j0, j1, t = b
+    q = np.full(g.size, 1.0 / (g.size - 1))
+    q[[0, -1]] *= 0.5
+    q = q * g ** 2 if fnu else q
+    a = np.zeros(lam.size)
+    np.add.at(a, j0, q * (1 - t)), np.add.at(a, j1, q * t)
+    return a
+
+
+def smoothing_operator(lam, fwhm_in, fwhm_out):
+    """Sparse matrix S taking a spectrum from FWHM fwhm_in (A, per pixel, same frame as lam) to fwhm_out with a Gaussian
+    truncated at 4 sigma.  Give S as `op` to the index functions so errors stay exact; rows where fwhm_in > fwhm_out
+    are dropped (identity row, marked False in the returned ok)."""
+    s = np.sqrt(np.clip(np.asarray(fwhm_out, float) ** 2 - np.broadcast_to(fwhm_in, lam.shape) ** 2, 0, None)) / FWHM
+    ok, rows, cols, vals = s > 0, [], [], []
+    for i in range(lam.size):
+        j = np.flatnonzero(np.abs(lam - lam[i]) <= 4 * s[i]) if ok[i] else np.array([i])
+        w = np.exp(-0.5 * ((lam[j] - lam[i]) / s[i]) ** 2) if ok[i] else np.ones(1)
+        rows += [i] * j.size
+        cols += list(j)
+        vals += list(w / w.sum())
+    return csr_matrix((vals, (rows, cols)), shape=(lam.size, lam.size)), ok
+
+
+def _prep(flux, var, good, op):
+    if op is None:
+        return np.where(good, np.asarray(flux, float), 0.0), good, (lambda g: g)            # NaN flux in empty pixels must not enter the band means
+    S, ok = op
+    f = S @ np.where(good, flux, 0.0)
+    return f, ok & (S @ (~good).astype(float) == 0), (lambda g: S.T @ g)
+
+
+def dn4000(lam, flux, var, good=None, op=None):
+    """Balogh+99 narrow 4000 A break <F_nu>(4000-4100) / <F_nu>(3850-3950) on rest-air arrays (rest_frame output).
+    F_nu is essential (F_lambda lowers it by about 0.09).  Returns dict(value, err, reason)."""
+    good = np.isfinite(var) & (var > 0) if good is None else good
+    f, gd, back = _prep(flux, var, good, op)
+    ab, ar = _mean_op(lam, gd, *DN4000[0], fnu=True), _mean_op(lam, gd, *DN4000[1], fnu=True)
+    if ab is None or ar is None:
+        return dict(value=np.nan, err=np.nan, reason="band gap or edge")
+    B, R = ab @ f, ar @ f
+    if not (B > 0 and R > 0):
+        return dict(value=np.nan, err=np.nan, reason="non-positive band mean")
+    g = back(ar / B - R * ab / B ** 2)
+    return dict(value=R / B, err=float(np.sqrt(np.nansum(g ** 2 * np.where(good, var, 0)))), reason="")
+
+
+def lick(lam, flux, var, name="HdA", good=None, op=None):
+    """Atomic index (A, absorption positive) at the spectrum's own resolution, as MPA-JHU measures them (no broadening to
+    Lick/IDS): integral of 1 - F/C over the feature, C a straight line through the side-band means at their midpoints.
+    Error by first-order propagation of the pixel variance.  Returns dict(value, err, cont (C at the feature centre), reason)."""
+    good = np.isfinite(var) & (var > 0) if good is None else good
+    f, gd, back = _prep(flux, var, good, op)
+    feat, blue, red = INDEX[name]
+    ab, ar, fb = _mean_op(lam, gd, *blue), _mean_op(lam, gd, *red), _band(lam, gd, *feat)
+    if ab is None or ar is None or fb is None:
+        return dict(value=np.nan, err=np.nan, cont=np.nan, reason="band gap or edge")
+    g, j0, j1, t = fb
+    mb, mr, tt = ab @ f, ar @ f, (g - np.mean(blue)) / (np.mean(red) - np.mean(blue))
+    C, F = mb * (1 - tt) + mr * tt, f[j0] * (1 - t) + f[j1] * t
+    if not np.all(C > 0):
+        return dict(value=np.nan, err=np.nan, cont=np.nan, reason="non-positive pseudo-continuum")
+    h = np.full(g.size, (feat[1] - feat[0]) / (g.size - 1))
+    h[[0, -1]] *= 0.5
+    grad = (np.sum(h * F * (1 - tt) / C ** 2)) * ab + (np.sum(h * F * tt / C ** 2)) * ar
+    np.add.at(grad, j0, -h * (1 - t) / C), np.add.at(grad, j1, -h * t / C)
+    gn = back(grad)
+    return dict(value=float(np.sum(h * (1 - F / C))), err=float(np.sqrt(np.nansum(gn ** 2 * np.where(good, var, 0)))),
+                cont=float(np.interp(np.mean(feat), g, C)), reason="")
+
+
+def hdelta_infill(f_hbeta, ebv, cont_hdelta, law="ccm89"):
+    """Amount (A) to ADD to a raw HdeltaA for Hdelta emission predicted from Hbeta (flux, same unit as cont x A) by Case B
+    0.259 reddened by gas E(B-V) (clipped at 0).  cont_hdelta = lick(...)['cont'] for HdA."""
+    r = CASE_B["Hdelta"] * 10 ** (-0.4 * max(ebv, 0.0) * (k_lambda(LAM["Hdelta"], law) - k_lambda(LAM["Hbeta"], law)))
+    return r * f_hbeta / cont_hdelta
+
+
+def sigma_correct(value, sigma_kms, name="HdA"):
+    """Index at zero stellar dispersion for an index measured at 6 A rest FWHM (smooth with smoothing_operator first):
+    I0 = (I + w A) / (1 - w B), w = (sigma/200)^2, sigma clipped to 0-350 km/s.  A, B fitted on 40 BC03-MILES templates
+    (HdA residual rms 0.036 A).  Not for indices at native resolution."""
+    A, B = SIGMA_RESPONSE[name]
+    w = (np.clip(sigma_kms, 0, 350) / 200.0) ** 2
+    return (np.asarray(value, float) + w * A) / (1 - w * B)
+
+
+def sigma_aperture(sigma, r_ap, r_e, to="re"):
+    """Velocity dispersion from a circular aperture of radius r_ap to R_e (Cappellari+06, sigma ~ R^-0.066 +- 0.035) or to
+    R_e/8 (to='re8', Jorgensen+95 exponent -0.04 as quoted by Cappellari+06).  r_ap, r_e in the same unit."""
+    s, r = (0.066, r_e) if to == "re" else (0.04, np.asarray(r_e, float) / 8)
+    return np.asarray(sigma, float) * (np.asarray(r_ap, float) / r) ** s
+
+
+def sigma_intrinsic(sigma_obs_kms, fwhm_inst_A, lam_A):
+    """Remove the instrument in quadrature: sqrt(sigma_obs^2 - (c FWHM / 2.3548 lambda)^2); nan where it would be imaginary."""
+    s2 = np.asarray(sigma_obs_kms, float) ** 2 - (C_KMS * np.asarray(fwhm_inst_A, float) / (FWHM * np.asarray(lam_A, float))) ** 2
+    return np.sqrt(np.where(s2 >= 0, s2, np.nan))
+
+
+# ------------------------------------------------------------------ fibre apertures
+def fibre_capture(r_arcsec, a=1.5, fwhm=1.5):
+    """Fraction of a point source's light, r arcsec from the fibre centre, that a fibre of radius a collects after a
+    Gaussian PSF (Rice CDF).  With r = the supernova's offset from the fibre this says how
+    much the fibre sees of the site itself, which is usually little: a fibre spectrum describes the host's centre."""
+    s = fwhm / FWHM
+    return ncx2.cdf((a / s) ** 2, 2, (np.asarray(r_arcsec, float) / s) ** 2)
+
+
+def fibre_fraction(r_e, n=1.0, a=1.5, fwhm=1.5, ngrid=4000):
+    """Fraction of a circular Sersic galaxy's light (half-light radius r_e arcsec, index n) in a centred fibre of radius a
+    after a Gaussian PSF.  b_n as in measure.escape_speed.  Elliptical or off-centre hosts need an image instead."""
+    b = 2 * n - 1 / 3 + 0.009876 / n
+    r = np.linspace(0.0, max(30 * r_e, a + 6 * fwhm), ngrid)
+    w = np.exp(-b * (r / r_e) ** (1 / n)) * r
+    return float(np.sum(w * fibre_capture(r, a, fwhm)) / np.sum(w))
+
+
+def fibre_fraction_mag(fibre_mag, total_mag):
+    """From catalogue magnitudes, e.g. SDSS fiberMag (or fiber2Mag for BOSS) against cModelMag; DESI uses
+    FIBERFLUX_R / FLUX_R directly.  Never 1 / APERCORR from FastSpecFit: it also holds fibre losses (0.29 dex off)."""
+    return 10 ** (-0.4 * (np.asarray(fibre_mag, float) - np.asarray(total_mag, float)))
+
+
+def fibre_fraction_apflux(apflux, flux, r_fib, aprad=(0.5, 0.75, 1.0, 1.5, 2.0, 3.5, 5.0, 7.0)):
+    """Legacy Surveys APFLUX at the 8 aperture radii, log-radius interpolated to r_fib, over the total FLUX.
+    Values above 1.25 x FLUX at 7" mark a shredded total; below 0.2, little coverage."""
+    ap = np.asarray(apflux, float)
+    ok = np.isfinite(ap) & (ap > 0)
+    return float(np.exp(np.interp(np.log(r_fib), np.log(np.asarray(aprad)[ok]), np.log(ap[ok]))) / flux) if ok.sum() >= 2 else np.nan
+
+
+def aperture_scale(fraction):
+    """Hopkins+03-style factor from a fibre quantity to the whole galaxy: 1 / fraction.  It assumes the fibre's
+    SFR-to-light (or line-to-light) ratio holds everywhere, which radial gradients break; treat as an order of magnitude."""
+    return 1.0 / np.asarray(fraction, float)
+
+
+# ------------------------------------------------------------------ IFU cubes
+def read_cube(path, instrument):
+    """MUSE (ESO Phase 3 DATA / STAT, air, 1e-20), MaNGA LOGCUBE (FLUX / IVAR / MASK bit 10 DONOTUSE, vacuum, 1e-17 per
+    spaxel, LSF from SPECRES) or CALIFA (primary, ERROR, BADPIX, air, 1e-16, FWHM 6 A for V500).
+    Returns dict(wave_vac, data, var (nl, ny, nx, memory-mapped), unit, fwhm, wcs, instrument, frame_in, header)."""
+    import re
+    import astropy.units as u
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    h = fits.open(path, memmap=True)
+    if instrument == "MUSE":
+        hd, data, var, frame, unit = h["DATA"].header, h["DATA"].data, h["STAT"].data, "air", 1e-20
+        lam = (np.arange(hd["NAXIS3"]) + 1 - hd["CRPIX3"]) * hd.get("CD3_3", hd.get("CDELT3")) + hd["CRVAL3"]
+        lam = lam * u.Unit(str(hd.get("CUNIT3", "Angstrom")).strip() or "Angstrom").to(u.AA)
+        fw = 5.835e-8 * lam ** 2 - 9.080e-4 * lam + 5.983                          # Bacon+17 eq. 8
+    elif instrument == "MaNGA":
+        hd, data, frame, unit, lam = h["FLUX"].header, h["FLUX"].data, "vacuum", 1e-17, np.asarray(h["WAVE"].data, float)
+        iv = h["IVAR"].data
+        var = np.where((iv > 0) & ((h["MASK"].data & (1 << 10)) == 0), 1 / np.where(iv > 0, iv, 1), np.nan)
+        fw = lam / (np.asarray(h["SPECRES"].data, float) if "SPECRES" in h else 2000.0)
+    elif instrument == "CALIFA":
+        hd, data, frame, unit = h[0].header, h[0].data, "air", 1e-16
+        lam = (np.arange(hd["NAXIS3"]) + 1 - hd["CRPIX3"]) * hd["CDELT3"] + hd["CRVAL3"]
+        var = h["ERROR"].data.astype(float) ** 2
+        var = np.where(h["BADPIX"].data == 0, var, np.nan) if "BADPIX" in h else var
+        fw = np.full(lam.size, 6.0)
+    else:
+        raise ValueError("instrument must be MUSE, MaNGA or CALIFA")
+    m = re.search(r"10\*\*\(?\s*(-?\d+)", str(hd.get("BUNIT", ""))) or re.search(r"1[eE]\s*(-?\d+)", str(hd.get("BUNIT", "")))
+    n = refractive_index(lam) if frame == "air" else 1.0
+    return dict(wave_vac=lam * n, data=data, var=var, unit=10.0 ** int(m.group(1)) if m else unit,
+                fwhm=fw * n, wcs=WCS(hd).celestial, instrument=instrument, frame_in=frame, header=hd, hdul=h)
+
+
+def circle_weights(ny, nx, xc, yc, r_pix, ss=None):
+    """Fractional-area weights of a circle (0-based pixel centre xc, yc; pixel i spans i-0.5..i+0.5) by supersampling.
+    Returns (W, geometric coverage = sum W / pi r^2)."""
+    ss = ss or (10 if r_pix < 15 else 6 if r_pix < 40 else 4)
+    W = np.zeros((ny, nx))
+    x0, x1 = max(int(np.floor(xc - r_pix - 1)), 0), min(int(np.ceil(xc + r_pix + 1)) + 1, nx)
+    y0, y1 = max(int(np.floor(yc - r_pix - 1)), 0), min(int(np.ceil(yc + r_pix + 1)) + 1, ny)
+    if x1 <= x0 or y1 <= y0:
+        return W, 0.0
+    o = (np.arange(ss) + 0.5) / ss - 0.5
+    X, Y = np.meshgrid((np.arange(x0, x1)[:, None] + o).ravel(), (np.arange(y0, y1)[:, None] + o).ravel())
+    W[y0:y1, x0:x1] = (((X - xc) ** 2 + (Y - yc) ** 2) <= r_pix ** 2).reshape(y1 - y0, ss, x1 - x0, ss).mean(axis=(1, 3))
+    return W, float(W.sum() / (np.pi * r_pix ** 2))
+
+
+def extract_aperture(cube, ra, dec, radius_arcsec, psf_sigma_arcsec=0.0):
+    """Spectrum in a circle at a sky position: sum w D, variance sum w^2 V; spaxels with bad data or variance drop out per
+    wavelength (no filling; attrs['completeness'] per pixel).  MaNGA variance is raised by the Law+16 factor
+    (1 + 1.62 log10 n_eff)^2, n_eff = (sum w)^2 / sum w^2 capped at 100, for correlated spaxels.  For MUSE / CALIFA
+    scale errors by max(1, sqrt(chi2_nu)) of the line fit instead, as fit_complex does.
+    Accept a site only with coverage >= 0.99 and completeness >= 0.95 near the lines.  Check the WCS first."""
+    from scipy.ndimage import gaussian_filter
+    x, y = cube["wcs"].all_world2pix(ra, dec, 0)
+    ps = float(np.sqrt(abs(np.linalg.det(cube["wcs"].pixel_scale_matrix))) * 3600)
+    W, cov = circle_weights(cube["data"].shape[1], cube["data"].shape[2], float(x), float(y), radius_arcsec / ps)
+    W = gaussian_filter(W, psf_sigma_arcsec / ps, mode="constant", truncate=5.0) if psf_sigma_arcsec / ps > 0.05 else W
+    ys, xs = np.nonzero(W)
+    if ys.size == 0:
+        raise ValueError("position outside the cube")
+    sel = W[ys.min():ys.max() + 1, xs.min():xs.max() + 1] > 0
+    w = W[ys.min():ys.max() + 1, xs.min():xs.max() + 1][sel]
+    D = np.asarray(cube["data"][:, ys.min():ys.max() + 1, xs.min():xs.max() + 1], float)[:, sel]
+    V = np.asarray(cube["var"][:, ys.min():ys.max() + 1, xs.min():xs.max() + 1], float)[:, sel]
+    ok = np.isfinite(D) & np.isfinite(V) & (V > 0)
+    flux, var, comp = np.where(ok, D, 0) @ w, np.where(ok, V, 0) @ w ** 2, ok @ w / w.sum()
+    n_eff = w.sum() ** 2 / (w ** 2).sum()
+    fcov = 1 + 1.62 * np.log10(min(n_eff, 100.0)) if cube["instrument"] == "MaNGA" and n_eff > 1 else 1.0
+    t = _table(cube["wave_vac"], flux, np.where(var > 0, 1 / (var * fcov ** 2), 0.0), cube["fwhm"], frame_in=cube["frame_in"], flux_unit=cube["unit"], source=cube["instrument"], ra=ra, dec=dec, radius_arcsec=radius_arcsec,
+               x_pix=float(x), y_pix=float(y), coverage=cov, n_eff=float(n_eff), cov_factor=float(fcov))
+    t["completeness"] = comp
+    return t

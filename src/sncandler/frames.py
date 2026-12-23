@@ -1,0 +1,134 @@
+"""Redshift frames, distances and Milky Way dust: the small conversions that are easy to get silently wrong.
+
+Conventions
+    z_hel   as measured; use it for rest wavelengths, time dilation and the (1 + z) in D_L
+    z_cmb   CMB frame; use it, or z_cosmo after a flow correction, for the distance
+    E(B-V)  say which scale: 'sfd' is the SFD98 map value, 'sf11' is 0.86 times it
+Never swap the two redshifts, and apply a dust correction once.
+"""
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+
+import numpy as np
+
+from .sky import C_KMS, unit_vectors
+
+V_SUN, L_APEX, B_APEX = 369.82, 264.021, 48.253      # Planck 2018 solar dipole
+SF11_SCALE = 0.86
+_R_GAL = np.array([[-0.0548755604162154, -0.8734370902348850, -0.4838350155487132],
+                   [+0.4941094278755837, -0.4448296299600112, +0.7469822444972189],
+                   [-0.8676661490190047, -0.1980763734312015, +0.4559837761750669]])
+
+
+def galactic(ra, dec):
+    """(l, b) in degrees from ICRS."""
+    v = unit_vectors(ra, dec) @ _R_GAL.T
+    return np.degrees(np.arctan2(v[:, 1], v[:, 0])) % 360, np.degrees(np.arcsin(np.clip(v[:, 2], -1, 1)))
+
+
+def _beta_apex(ra, dec):
+    l, b = np.radians(L_APEX), np.radians(B_APEX)
+    apex = np.array([np.cos(b) * np.cos(l), np.cos(b) * np.sin(l), np.sin(b)])
+    return V_SUN / C_KMS * (unit_vectors(ra, dec) @ _R_GAL.T @ apex)
+
+
+def zcmb(z_hel, ra, dec):
+    """Heliocentric to CMB frame.  Toward the apex (ra 168, dec -7) z_cmb is LARGER than z_hel by 0.00123.
+
+    Check that sign in any other code you use: reversed, it shifts every distance and host mass.
+    """
+    r = (1 + np.asarray(z_hel, float)) / (1 - _beta_apex(ra, dec)) - 1
+    return r if np.ndim(z_hel) else float(r[0])
+
+
+def zhel(z_cmb, ra, dec):
+    r = (1 + np.asarray(z_cmb, float)) * (1 - _beta_apex(ra, dec)) - 1
+    return r if np.ndim(z_cmb) else float(r[0])
+
+
+def zcosmo(z_cmb, v_pec_kms):
+    """Remove a line-of-sight peculiar velocity (positive = receding), multiplicatively."""
+    return (1 + np.asarray(z_cmb, float)) / (1 + np.asarray(v_pec_kms, float) / C_KMS) - 1
+
+
+def sigma_mu_from_velocity(z, sigma_v_kms=250.0):
+    """Distance-modulus scatter from peculiar velocities (low-z form)."""
+    return 5 / np.log(10) * sigma_v_kms / (C_KMS * np.asarray(z, float))
+
+
+# ------------------------------------------------------------------ SFD98 maps
+@lru_cache(maxsize=4)
+def _sfd(hemi, d):
+    from astropy.io import fits
+    with fits.open(os.path.join(d, f"SFD_dust_4096_{hemi}.fits"), memmap=False) as h:
+        hd = h[0].header
+        return np.asarray(h[0].data, float), float(hd.get("LAM_SCAL", 2048)), float(hd.get("CRPIX1", 2048.5)), float(hd.get("CRPIX2", 2048.5))
+
+
+def lambert_pixel(l_deg, b_deg, north, scale=2048.0, crpix1=2048.5, crpix2=2048.5):
+    """0-based (x, y) pixel of galactic (l, b) in an SFD polar map (SFD98 Appendix C)."""
+    n = 1.0 if north else -1.0
+    l, b = np.radians(np.asarray(l_deg, float)), np.radians(np.asarray(b_deg, float))
+    r = np.sqrt(1.0 - n * np.sin(b))
+    return crpix1 - 1 + scale * r * np.cos(l), crpix2 - 1 - n * scale * r * np.sin(l)
+
+
+def ebv(ra, dec, scale="sf11", sfd_dir=None):
+    """Milky Way E(B-V) from the two 4096-pixel SFD98 maps, bilinear.
+
+    Uses the direct Lambert formula.  Do NOT read these files through astropy WCS: their LAMBERT--X header is
+    misread and every position returns a near-polar value of .01 to .04, which looks plausible and is wrong.
+    Maps: sfd_dir or $SNCANDLER_SFD (legacy $SNIAKIT_SFD).  Without maps use query.irsa_ebv.
+    """
+    from . import _env
+    d = sfd_dir or _env("SFD")
+    if not d:
+        raise FileNotFoundError("set SNCANDLER_SFD to the folder with SFD_dust_4096_{ngp,sgp}.fits, or use query.irsa_ebv")
+    l, b = galactic(ra, dec)
+    out = np.full(len(l), np.nan)
+    for hemi, sel in (("ngp", b >= 0), ("sgp", b < 0)):
+        if sel.any():
+            img, s, c1, c2 = _sfd(hemi, str(d))
+            x, y = lambert_pixel(l[sel], b[sel], hemi == "ngp", s, c1, c2)
+            x, y = np.clip(x, 0, img.shape[1] - 1.000001), np.clip(y, 0, img.shape[0] - 1.000001)
+            i, j = np.floor(x).astype(int), np.floor(y).astype(int)
+            fx, fy = x - i, y - j
+            out[sel] = img[j, i] * (1 - fx) * (1 - fy) + img[j, i + 1] * fx * (1 - fy) + img[j + 1, i] * (1 - fx) * fy + img[j + 1, i + 1] * fx * fy
+    out *= {"sfd": 1.0, "sf11": SF11_SCALE}[scale]
+    return out if np.ndim(ra) else float(out[0])
+
+
+# A_b / E(B-V)_SFD98 for R_V = 3.1, Fitzpatrick 1999 (Schlafly & Finkbeiner 2011, Table 6; Legacy Surveys DR9/DR10 for decam and WISE).
+# They already contain the 0.86: multiply by the 'sfd' value, not the 'sf11' one.
+A_PER_EBV_SFD = {"sdss_u": 4.239, "sdss_g": 3.303, "sdss_r": 2.285, "sdss_i": 1.698, "sdss_z": 1.263,
+                 "ps1_g": 3.172, "ps1_r": 2.271, "ps1_i": 1.682, "ps1_z": 1.322, "ps1_y": 1.087,
+                 "decam_g": 3.214, "decam_r": 2.165, "decam_i": 1.592, "decam_z": 1.211, "decam_y": 1.064,
+                 "wise_w1": 0.184, "wise_w2": 0.113, "wise_w3": 0.0241, "wise_w4": 0.00910,
+                 "2mass_j": 0.723, "2mass_h": 0.460, "2mass_k": 0.310}
+
+
+def mw_extinction(band, ebv_sfd):
+    """A_band in magnitudes from the SFD98-scale E(B-V).  Galaxy-like spectra only; a supernova needs its own spectrum folded in."""
+    return A_PER_EBV_SFD[band] * np.asarray(ebv_sfd, float)
+
+
+# ------------------------------------------------------------------ air and vacuum wavelengths
+def refractive_index(lam_A):
+    """Air index (Edlen 1966 / Morton 1991 form used by SDSS); good for either frame to 1e-8."""
+    s2 = (1e4 / np.asarray(lam_A, float)) ** 2
+    return 1 + 1e-8 * (8342.13 + 2406030 / (130 - s2) + 15997 / (38.9 - s2))
+
+
+def air_to_vac(lam_air):
+    """Angstrom in, Angstrom out, valid above 2000 A."""
+    return np.asarray(lam_air, float) * refractive_index(lam_air)
+
+
+def vac_to_air(lam_vac):
+    """Inverse of air_to_vac (better than 1e-6 A)."""
+    vac, air = np.asarray(lam_vac, float), np.asarray(lam_vac, float) / 1.00028
+    for _ in range(4):
+        air = vac / refractive_index(air)
+    return air

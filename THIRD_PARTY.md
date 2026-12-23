@@ -1,0 +1,22 @@
+# Data and models from others
+
+The MIT licence of sncandler covers its own code and text. Checked on 2026-12-23.
+
+## In the package
+
+| Files | Origin | Terms |
+|---|---|---|
+| `data/sed/filters_speclite_0.20/*.ecsv`; GALEX, SDSS u z and 2MASS curves in `data/sed/hostsed_v1/filters.npz` | [speclite](https://github.com/desihub/speclite) 0.20. The curves in `filters.npz` are trimmed and scaled to peak 1. | BSD 3-Clause, © 2015–2025 Speclite Developers; text in `data/sed/filters_speclite_0.20/LICENSE.rst` |
+| Pan-STARRS1 curves in `filters.npz` | Tonry et al. 2012, ApJ 750, 99, via sncosmo; trimmed and scaled to peak 1 | Published measurement; cite Tonry et al. |
+| `data/cf4_distances.csv.gz` | Cosmicflows-4, Tully et al. 2023, [ApJ 944, 94](https://doi.org/10.3847/1538-4357/ac94d8), from VizieR J/ApJ/944/94. Columns selected and renamed, distance-ladder and group values joined. | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `data/sed/hostsed_v1/population_prior_gswlc_x2.npz` | Our histogram of 650,153 galaxies in [GSWLC-X2](https://salims.pages.iu.edu/gswlc/). No single galaxy is in it. | Cite Salim et al. 2016, 2018 |
+
+## Fetched on first use, never passed on
+
+| Set | Origin | Why it is not in the package |
+|---|---|---|
+| Star populations and nebular light for `hostsed` | Bruzual & Charlot 2003, 2016 version, from [bruzual.org](https://www.bruzual.org/bc03/); nebular grid by Carnall et al. 2018 with Cloudy (Ferland et al. 2017). Both read from the Bagpipes 1.3.6 package on PyPI. | The models are "distributed freely" by their authors, whose code says "All Rights Reserved" and names no licence. Bagpipes is GPL-3. |
+| Galaxy templates for `measure` | EAZY `fsps_QSF_12_v3`, Brammer et al. 2008, from [eazy-photoz](https://github.com/gbrammer/eazy-photoz); made with FSPS (Conroy et al. 2009) | The repository states no licence. |
+| pPXF template sets (E-MILES, FSPS, GALAXEV) | [ppxf_data](https://github.com/micappe/ppxf_data), Cappellari 2023 and the authors named there | Given there with the authors' permission, which does not extend to us. |
+
+If you publish results made with one of these sets, cite its authors.

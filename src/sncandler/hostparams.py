@@ -1,0 +1,299 @@
+"""Host-galaxy parameters beyond stellar mass: star-forming / passive class, star-formation rates, spectral indices,
+disc inclination, size and density, and where the supernova sits inside its host.
+
+Units: masses log10 Msun; radii kpc unless named _arcsec; surface densities log10 Msun kpc^-2; angles degrees; fluxes
+nanomaggies (AB, zero point 22.5) ALREADY corrected for Milky Way dust; SFR log10 Msun/yr (Kroupa/Chabrier calibrations).
+Distances use sky.COSMO (flat LCDM, H0 70, Om 0.3) at the redshift you pass: give the distance (CMB/flow) redshift for
+luminosities and sizes, and keep the heliocentric one for wavelengths.
+
+Lessons (read before using a number):
+- Tractor sizes hold at z < 0.1: against Euclid VIS the median offset is 0.001 dex, 68 % half-width 0.075 dex, slope 0.89.
+  Tractor's formal size errors are ~0.0004 dex against 0.07 dex true scatter: never propagate the ivar error alone.
+  REX hosts are round by construction; R_e/PSF < 0.5 reads 0.06 dex small; 31 radii stuck at 13.4-14" were 0.25 dex too large.
+- d_DLR divides by R_e, so a size error enters d_DLR and any size term with opposite signs and can fake a relation between the two.
+  r_SN = d_DLR * R_e does not carry that shared error.
+  ZTF DR2's released d_dlr is NOT this one: ours is 0.18 dex larger (0.25 dex below r_half 2", 0.06 above
+  8"; NMAD 0.17, 2,459 hosts).  Never mix the two.  Tractor R_e against Simard+11 Sersic: -0.014 dex, NMAD 0.09 (28 hosts).
+- The SED p_passive is a ranking, not a calibrated probability below 0.85; without WISE the passive calls collapse.  The
+  massive passive label was never absolutely calibrated: the reference rulers (MPA-JHU, FastSpecFit, GSWLC) disagree.
+- Sersic n from ground images is not robust (massive passive hosts: Tractor 4.1, space 2.1).  Tractor's own concentration
+  class was dropped (AUC .63-.66 against Galaxy Zoo); nothing here measures concentration.
+- Nothing here corrects for dust by inclination; tilt and sec i are covariates.
+- W3 carries PAH, AGB dust and blends as well as star formation: sfr_w3 is an upper bound.  NUV is inside the SED fit, so
+  an NUV - r class is not independent of p_passive.  A UV non-detection is never a passive vote.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+from scipy.special import gamma, gammainc, gammaincinv
+
+from .measure import escape_speed
+from .sky import COSMO, ellipse_radius, offsets, tractor_ellipse
+
+H0, OM0 = 70.0, 0.3
+C_CGS, LSUN_W, JY_CGS = 2.99792458e10, 3.828e26, 1e-23
+NMGY_JY = 3.631e-6
+
+
+# ------------------------------------------------------------------ star-forming or passive
+def age_universe_gyr(z):
+    """Age of a flat LCDM universe (H0 70, Om 0.3) at z, Gyr."""
+    ol, a = 1 - OM0, 1 / (1 + np.asarray(z, float))
+    return 977.792 / H0 * 2 / (3 * np.sqrt(ol)) * np.arcsinh(np.sqrt(ol / OM0) * a ** 1.5)
+
+
+def passive_threshold(z, frac=0.2):
+    """log10 sSFR (1/yr) below which a host counts as passive: frac / t_U(z) (Pacifici+2016)."""
+    return np.log10(frac / (age_universe_gyr(np.maximum(z, 1e-4)) * 1e9))
+
+
+def p_passive(lssfr_draws, z, uv_detected=None):
+    """P(passive) = share of posterior draws of log sSFR (100 Myr average) below passive_threshold(z).
+
+    lssfr_draws  array (..., n_draws).  uv_detected: FUV or NUV at S/N >= 3; without it p is
+    flagged 'prior_limited', because the SED's sSFR floor then comes from the prior (floors -9.83 griz, -10.32 with WISE, -11.5 with UV).
+    Returns (p, flag).  Use host_class for the label; p is a ranking (see the module lessons), not odds.
+    """
+    d = np.asarray(lssfr_draws, float)
+    thr = np.asarray(passive_threshold(z), float)[..., None]
+    ok = np.isfinite(d)
+    p = np.where(ok.sum(-1) > 0, ((d < thr) & ok).sum(-1) / np.maximum(ok.sum(-1), 1), np.nan)
+    flag = None if uv_detected is None else np.where(np.asarray(uv_detected, bool), "ok", "prior_limited")
+    return p, flag
+
+
+def host_class(p, lo=1 / 3, hi=2 / 3):
+    """'passive' if p >= 2/3, 'star-forming' if p < 1/3, else 'unclear'; '' where p is nan."""
+    p = np.asarray(p, float)
+    return np.where(~np.isfinite(p), "", np.where(p >= hi, "passive", np.where(p < lo, "star-forming", "unclear")))
+
+
+# Logistic colour rule for massive hosts without an SED fit.  Features
+# [1, g-r, z, z^2, (g-r) z, north]: observed Tractor g - r (Milky-Way corrected, NO K correction), z = distance redshift,
+# north = 1 for BASS/MzLS (DR9 north).  Trained on 211 spectroscopic SDSS-II / PS1-MDS hosts with SED log M >= 10.05,
+# labels = SED class (15.5 % passive), median z 0.20 / 0.29; 10-fold CV agreement 0.891, AUC 0.906 (all star-forming:
+# 0.844); 84 % agreement with the released SDSS sSFR class.
+COLOUR_RULE = np.array([-13.339276757316972, 9.612486444195046, 20.623894184663023, -60.23111893720653, -1.0581187841481878, 0.8228954154934094])
+
+
+def p_passive_colour(g_r, z, north=False):
+    """P(passive) for a MASSIVE host (log M >= 10) from observed g - r and redshift.  Its training redshifts had medians
+    0.20 (SDSS) and 0.29 (PS1).  Weak: in cross-validation it agrees with the spectral class for 0.89 of 211 hosts, where
+    calling every host star-forming gives 0.84.  Below z 0.1 it fails: it called none of 19 massive hosts passive, GSWLC
+    called 53 % passive."""
+    g, z = np.broadcast_arrays(np.asarray(g_r, float), np.asarray(z, float))
+    F = np.stack([np.ones_like(g), g, z, z ** 2, g * z, np.broadcast_to(np.asarray(north, float), g.shape)], -1)
+    return 1 / (1 + np.exp(-F @ COLOUR_RULE))
+
+
+def nuv_r_class(nuv_r, detected, nuv_r_lower=np.nan, covered=True):
+    """GALEX NUV - r (observed, AB) categories: < 4 star-forming-like, 4-5 between, > 5 passive-like; an undetected
+    host counts as passive-like only if its lower limit exceeds 5.
+    Diagnostic only: NUV already enters the SED fit."""
+    c, det, lim = np.asarray(nuv_r, float), np.asarray(detected, bool), np.asarray(nuv_r_lower, float)
+    cov = np.broadcast_to(np.asarray(covered, bool), c.shape)
+    out = np.full(c.shape, "nodata", dtype=object)
+    out[cov & ~det] = "undecided_limit"
+    out[cov & ~det & np.isfinite(lim) & (lim > 5.0)] = "passive_like_limit"
+    out[det & (c < 4.0)] = "sf_like"
+    out[det & (c >= 4.0) & (c <= 5.0)] = "between"
+    out[det & (c > 5.0)] = "passive_like"
+    return out
+
+
+# ------------------------------------------------------------------ star-formation rates
+def nu_l_nu(flux_nmgy, z_dist, wavelength_um):
+    """nu L_nu (erg/s) at the OBSERVED wavelength: 4 pi D_L^2 (c / lambda) f_nu, no K correction, no dust correction."""
+    dl_cm = COSMO.luminosity_mpc(np.asarray(z_dist, float)) * 3.0857e24
+    return 4 * np.pi * dl_cm ** 2 * (C_CGS / (wavelength_um * 1e-4)) * np.asarray(flux_nmgy, float) * NMGY_JY * JY_CGS
+
+
+def _log(x):
+    x = np.asarray(x, float)
+    return np.where(x > 0, np.log10(np.where(x > 0, x, 1.0)), np.nan)
+
+
+def sfr_fuv(flux_nmgy, z_dist, allowance_dex=0.0):
+    """log SFR from GALEX FUV: 4.42e-44 nu L_nu (Murphy+2011 = Kennicutt & Evans 2012)."""
+    return _log(4.42e-44 * nu_l_nu(flux_nmgy, z_dist, 0.1528)) - allowance_dex
+
+
+def sfr_nuv(flux_nmgy, z_dist):
+    """log SFR from GALEX NUV: log nu L_nu(2271 A) - 43.17 (Kennicutt & Evans 2012), no dust correction: a lower bound
+    for dusty hosts, an upper bound where old stars light the NUV."""
+    return _log(nu_l_nu(flux_nmgy, z_dist, 0.2271)) - 43.17
+
+
+VEGA_TO_AB_WISE = {"w1": 2.699, "w2": 3.339, "w3": 5.174, "w4": 6.620}   # WISE docs; Legacy Surveys WISE IMAGES are Vega, its catalogue fluxes AB
+OLD_W3_PER_W1 = 0.2213     # median W3/W1 (AB flux ratio) of dust-free massive passive hosts
+
+
+def sfr_w3(flux_w3, z_dist, flux_w1=None, old_w3_per_w1=OLD_W3_PER_W1):
+    """log SFR from WISE W3 (AB nanomaggies): 0.889 log(nu L_nu(12.08 um) / L_sun) - 7.76 (Cluver+2017).
+
+    With flux_w1 the old-star W3 (old_w3_per_w1 x W1) is removed first; it is still an upper bound.
+    """
+    f = np.asarray(flux_w3, float)
+    if flux_w1 is not None:
+        f = np.clip(f - old_w3_per_w1 * np.asarray(flux_w1, float), 0, None)
+    return 0.889 * _log(nu_l_nu(f, z_dist, 12.08) * 1e-7 / LSUN_W) - 7.76
+
+
+def sfr_halpha(flux_1e17, z_dist, balmer=None):
+    """log SFR from H-alpha flux (1e-17 erg/s/cm^2): log L - 41.27 (Kennicutt & Evans 2012).  balmer = Ha/Hb ratio corrects
+    with Case B 2.86 and CCM89 k(Ha) 2.535, k(Hb) 3.609, E(B-V) clipped at 0; a missing ratio
+    then gives nan.  Only for BPT star-forming spectra.  A fibre sees only the fibre.
+    From a fitted spectrum use hostspec.sfr_halpha, which also propagates the error."""
+    L = 4 * np.pi * (COSMO.luminosity_mpc(np.asarray(z_dist, float)) * 3.0857e24) ** 2 * np.asarray(flux_1e17, float) * 1e-17
+    if balmer is not None:
+        ebv = 2.5 / (3.609 - 2.535) * _log(np.asarray(balmer, float) / 2.86)
+        L = L * 10 ** (0.4 * 2.535 * np.clip(ebv, 0, None))
+    return _log(L) - 41.27
+
+
+# ------------------------------------------------------------------ discs
+def is_disc(type_, sersic, q, shape_r, min_r_arcsec=0.5):
+    """Disc host: Tractor EXP, or SER with n < 2.5, and 0.15 <= b/a <= 1; require
+    shape_r > 0.5" yourself where the seeing matters."""
+    t = np.char.strip(np.asarray(type_, dtype=str))
+    n, q, r = (np.asarray(v, float) for v in (sersic, q, shape_r))
+    res = np.isfinite(q) & (q >= 0.15) & (q <= 1.0) & np.isfinite(r) & (r > min_r_arcsec)
+    return res & ((t == "EXP") | ((t == "SER") & (n < 2.5)))
+
+
+def tilt(q):
+    """Inclination term ln(0.8 / q) / ln(0.8 / 0.3): 0 at b/a 0.8, 1 at 0.3."""
+    return np.log(0.8 / np.asarray(q, float)) / np.log(0.8 / 0.3)
+
+
+def inclination(q, q0=0.2):
+    """(i in degrees, sec i) for a thin disc of intrinsic axis ratio q0 (Hubble 1926); sec i capped at 5.  Meaningful for discs
+    only: a round elliptical is not face-on."""
+    q = np.asarray(q, float)
+    cosi = np.sqrt(np.clip((np.clip(q, q0, 1.0) ** 2 - q0 ** 2) / (1 - q0 ** 2), 0.04, 1.0))
+    return np.where(np.isfinite(q), np.degrees(np.arccos(cosi)), np.nan), np.where(np.isfinite(q), 1 / cosi, np.nan)
+
+
+# ------------------------------------------------------------------ size and density
+def size_kpc(shape_r_arcsec, z):
+    """Tractor half-light semi-major axis in kpc at the redshift you give.  Recompute it whenever the redshift changes:
+    a stored kpc column went stale by up to 98 % once."""
+    return np.asarray(shape_r_arcsec, float) * COSMO.kpc_per_arcsec(z)
+
+
+def density(logm, re_kpc, q=None):
+    """Compactness terms: X = log M - log R_e, Xc = log M - log(R_e sqrt q) (circularised),
+    logS = log M - 2 log R_e - log 2 pi (mean surface density inside R_e, Msun/kpc^2)."""
+    m, lr = np.asarray(logm, float), np.log10(np.asarray(re_kpc, float))
+    out = {"X": m - lr, "logS": m - 2 * lr - np.log10(2 * np.pi)}
+    if q is not None:
+        qq = np.asarray(q, float)
+        out["Xc"] = m - np.log10(np.asarray(re_kpc, float) * np.sqrt(np.where((qq > 0) & (qq <= 1), qq, np.nan)))
+    return out
+
+
+def sigma1(logm, re_kpc, n, q):
+    """log Sigma_1 (Msun/kpc^2): stellar mass inside 1 kpc / (pi kpc^2) for a Sersic profile with constant M/L and the
+    circularised R_e; n clipped to [0.3, 6.5], exact b_n."""
+    n = np.clip(np.asarray(n, float), 0.3, 6.5)
+    qq = np.asarray(q, float)
+    rc = np.asarray(re_kpc, float) * np.sqrt(np.where((qq > 0) & (qq <= 1), qq, np.nan))
+    f1 = gammainc(2 * n, gammaincinv(2 * n, 0.5) * (1.0 / rc) ** (1.0 / n))
+    return np.asarray(logm, float) + _log(f1) - np.log10(np.pi)
+
+
+def sersic_density(logm, re_kpc, n, r_kpc):
+    """log projected stellar surface density Sigma(r) (Msun/kpc^2) of a Sersic profile at radius r, constant M/L,
+    b_n = 2n - 1/3 + 0.009876/n, n in [0.6, 8].  At the supernova's radius
+    it measures the stars under the supernova."""
+    M, Re, r = 10 ** np.asarray(logm, float), np.asarray(re_kpc, float), np.asarray(r_kpc, float)
+    n = np.clip(np.asarray(n, float), 0.6, 8.0)
+    b = 2 * n - 1 / 3 + 0.009876 / n
+    return np.log10(M * b ** (2 * n) / (2 * np.pi * n * Re ** 2 * gamma(2 * n))) - b * (r / Re) ** (1 / n) / np.log(10)
+
+
+def mass_trend_residual(y, logm, degree=2, weights=None, pivot=10.0):
+    """Residual of y about a polynomial in (log M - pivot): degree 2 and pivot 10 make a quadratic mass control.
+    Returns (residual, coef).
+    A residual at fixed mass is only as good as the mass: propagate the mass error before reading a slope."""
+    y, x = np.asarray(y, float), np.asarray(logm, float) - pivot
+    ok = np.isfinite(y) & np.isfinite(x)
+    w = None if weights is None else np.sqrt(np.asarray(weights, float)[ok])
+    c = np.polyfit(x[ok], y[ok], degree, w=w)
+    return y - np.polyval(c, x), c
+
+
+# ------------------------------------------------------------------ the supernova inside its host
+def light_fraction(d, n):
+    """Share of a Sersic-n profile's projected light inside d half-light radii (elliptical), exact b_n, n in [0.5, 6]."""
+    n = np.clip(np.asarray(n, float), 0.5, 6.0)
+    return gammainc(2 * n, gammaincinv(2 * n, 0.5) * np.clip(np.asarray(d, float), 0, None) ** (1 / n))
+
+
+def escape_terms(logm, re_kpc, n, d_dlr):
+    """(v_SN, v_Re, dv) in km/s: stellar escape speed at r_SN = d_DLR R_e, at R_e, and their difference (a split
+    into compactness and position; dv > 0 inside R_e)."""
+    v = escape_speed(logm, re_kpc, n, d_dlr)
+    h = escape_speed(logm, re_kpc, n, np.ones_like(np.asarray(d_dlr, float)))
+    return v, h, v - h
+
+
+def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic, z, logm=None,
+                sigma_pos_arcsec=0.0, sigma_logre=0.0, sigma_e=0.0, n_mc=0, seed=0):
+    """Where the supernova sits in its host, from the Tractor ellipse (PA north through east, sky.tractor_ellipse).
+
+    Returns a DataFrame: sep_arcsec, sep_kpc, d_dlr (separation over the half-light ellipse radius toward the SN; a is
+    floored at 0.5"), re_kpc, r_sn_kpc = d_DLR R_e (in-plane radius, no 3-D deprojection), q, measured (ellipse
+    fitted), angle_major (0 = along the major axis, 90 = minor; nan unless measured), angle_plane (in the
+    disc plane, tan = tan(angle)/q; meaningful for discs), n, light_inside (light_fraction at d_DLR) and, with logm,
+    v_sn, v_re, dv.  With n_mc > 0 adds *_err columns (SD over draws of SN position, log R_e and e1/e2).  Defaults for the
+    errors are zero; sigma(log R_e) is 0.075 dex against Euclid at z < 0.1, and Tractor's ivar is
+    ~100 times too small.  The same z sets kpc for every row: use the distance redshift.  When the position error is
+    comparable to the DLR, d_DLR near the centre is biased high (it is a length) and its SD error under-covers (tests).
+    PSF and DUP hosts get nan here; hosts.dlr_vote floors them at 0.5" instead.
+    """
+    dx, dy = offsets(np.asarray(sn_ra, float), np.asarray(sn_dec, float), host_ra, host_dec)
+    t = np.char.strip(np.atleast_1d(np.asarray(type_, dtype=str)))
+    num = [np.atleast_1d(np.asarray(v, float)) for v in (dx, dy, z, shape_r, e1, e2, sersic)]
+    shape = np.broadcast_shapes(t.shape, *(v.shape for v in num))
+    dx, dy, z, r, a1, a2, s = (np.array(np.broadcast_to(v, shape), float) for v in num)
+    t = np.broadcast_to(t, shape)
+    n = np.where(t == "DEV", 4.0, np.where(np.isin(t, ["EXP", "REX", "PSF"]) | ~(s > 0), 1.0, s))     # = measure.sersic_index
+    kpa = COSMO.kpc_per_arcsec(z)
+
+    def one(dx, dy, r, a1, a2):
+        a, q, pa, meas = tractor_ellipse(t, r, a1, a2)
+        good = np.isfinite(r) & (r > 0) & ~np.isin(t, ["PSF", "DUP", ""])
+        d = np.where(good, ellipse_radius(dx, dy, a, q, pa), np.nan)
+        ux, uy = np.sin(pa), np.cos(pa)
+        u, v = dx * ux + dy * uy, -dx * uy + dy * ux
+        ang = np.where(meas, np.degrees(np.arctan2(np.abs(v), np.abs(u))), np.nan)
+        plane = np.degrees(np.arctan(np.tan(np.radians(ang)) / np.where(meas, q, np.nan)))
+        return d, q, meas, ang, plane
+    d, q, meas, ang, plane = one(dx, dy, r, a1, a2)
+    re = np.where(np.isfinite(d), r * kpa, np.nan)
+    with np.errstate(all="ignore"):
+        out = pd.DataFrame({"sep_arcsec": np.hypot(dx, dy), "sep_kpc": np.hypot(dx, dy) * kpa, "d_dlr": d, "re_kpc": re,
+                            "r_sn_kpc": d * re, "q": q, "measured": meas, "angle_major": ang, "angle_plane": plane, "n": n,
+                            "light_inside": light_fraction(d, n)})
+        if logm is not None:
+            out["v_sn"], out["v_re"], out["dv"] = escape_terms(logm, re, n, d)
+    if n_mc > 0:
+        _mc_errors(out, rng=np.random.default_rng(seed), one=one, dx=dx, dy=dy, r=r, a1=a1, a2=a2, kpa=kpa, n=n, logm=logm,
+                   sp=sigma_pos_arcsec, sr=sigma_logre, se=sigma_e, n_mc=n_mc)
+    return out
+
+
+def _mc_errors(out, rng, one, dx, dy, r, a1, a2, kpa, n, logm, sp, sr, se, n_mc):
+    with np.errstate(all="ignore"):
+        sh = (n_mc,) + dx.shape
+        D, _, _, A, _ = one(dx + rng.normal(0, sp, sh), dy + rng.normal(0, sp, sh), r * 10 ** (dr := rng.normal(0, sr, sh)),
+                            a1 + rng.normal(0, se, sh) * (a1 != 0), a2 + rng.normal(0, se, sh) * (a2 != 0))
+        R = r * 10 ** dr * kpa
+        cols = [("d_dlr", D), ("r_sn_kpc", D * R), ("angle_major", A), ("light_inside", light_fraction(D, n))]
+        if logm is not None:
+            V = escape_speed(logm, R, n, D)
+            cols += [("v_sn", V), ("dv", V - escape_speed(logm, R, n, np.ones_like(D)))]
+        for k, v in cols:
+            out[k + "_err"] = np.where(np.isfinite(out[k]), np.nanstd(np.where(np.isfinite(v), v, np.nan), 0), np.nan)

@@ -1,0 +1,229 @@
+"""Offline tests of imphot on SYNTHETIC images of known answer (no network: the fetchers are fed in-memory FITS).
+Run: python -m unittest discover -s tests"""
+import io, sys, unittest
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import numpy as np
+import pandas as pd
+from scipy.ndimage import gaussian_filter
+from scipy.signal import fftconvolve
+from scipy.special import gammaincinv
+from sncandler import imphot as I, query as Q
+
+
+def sersic(shape, x0, y0, flux, re, n, q=1.0, th=0.0, sub=5):
+    """SYNTHETIC Sersic galaxy integrated over pixels, unit total on an infinite grid times flux."""
+    off = (np.arange(sub) + 0.5) / sub - 0.5
+    yy, xx = np.mgrid[0:shape[0], 0:shape[1]]
+    b, img = gammaincinv(2 * n, 0.5), np.zeros(shape)
+    for dy in off:
+        for dx in off:
+            u = (xx + dx - x0) * np.cos(th) + (yy + dy - y0) * np.sin(th)
+            v = -(xx + dx - x0) * np.sin(th) + (yy + dy - y0) * np.cos(th)
+            img += np.exp(-b * (np.hypot(u, v / q) / re) ** (1 / n))
+    from scipy.special import gamma
+    norm = 2 * np.pi * re ** 2 * q * n * np.exp(0) * gamma(2 * n) / b ** (2 * n) * sub ** 2
+    return flux * img / norm
+
+
+def moffat(n_half, fwhm, beta=2.5):
+    y, x = np.mgrid[-n_half:n_half + 1, -n_half:n_half + 1]
+    a = fwhm / (2 * np.sqrt(2 ** (1 / beta) - 1))
+    p = (1 + (x * x + y * y) / a ** 2) ** -beta
+    return p / p.sum()
+
+
+class Apertures(unittest.TestCase):
+    def test_area_and_growth_agree(self):
+        w = I.ellipse_weights((101, 101), 50.2, 49.7, 20.0, 0.5, 0.4)
+        self.assertAlmostEqual(w.sum() / (np.pi * 20 * 10), 1.0, 2)
+        img = sersic((201, 201), 100.3, 99.6, 1000.0, 8.0, 1.0, 0.6, 0.5)
+        cg = I.curve_of_growth(img, 100.3, 99.6, 8.0, 0.6, 0.5, [8.0, 30.0])
+        for R, f in zip((8.0, 30.0), cg):
+            self.assertAlmostEqual(f, np.sum(I.ellipse_weights(img.shape, 100.3, 99.6, R, 0.6, 0.5) * img), 6)
+        self.assertAlmostEqual(cg[0] / 1000.0, 0.5, 2)                       # half the light inside R_e
+
+    def test_sky_angle(self):
+        from astropy.wcs import WCS
+        w = WCS(naxis=2)
+        w.wcs.ctype, w.wcs.crval, w.wcs.crpix = ["RA---TAN", "DEC--TAN"], [150.0, 2.0], [50, 50]
+        w.wcs.cd = np.array([[-0.262 / 3600, 0], [0, 0.262 / 3600]])          # north up, east left
+        self.assertAlmostEqual(I.sky_angle(0.0, w), np.pi / 2, 10)            # PA 0: along +y
+        self.assertAlmostEqual(abs(I.sky_angle(np.pi / 2, w)), np.pi, 10)     # PA 90 (east): along -x
+
+    def test_flux_bias_and_error_coverage(self):
+        """White noise: unbiased flux and pulls of unit width; low S/N (about 3 sigma) and a null (no galaxy) included."""
+        rng = np.random.default_rng(5)
+        sh, sig = (121, 121), 0.05
+        w = I.ellipse_weights(sh, 60.0, 60.0, 24.0, 0.7, 0.3)
+        for flux in (0.0, 3 * sig * np.sqrt(w.sum()), 200.0):
+            g = sersic(sh, 60.0, 60.0, flux, 6.0, 1.0, 0.7, 0.3)
+            m = [I.aperture_flux(g + rng.normal(0, sig, sh), np.full(sh, sig ** -2), w) for _ in range(400)]
+            f, e = np.array([x["flux"] for x in m]), np.array([x["err"] for x in m])
+            truth = np.sum(w * g)
+            self.assertLess(abs(f.mean() - truth), 4 * e[0] / 20)
+            self.assertAlmostEqual(np.std((f - truth) / e), 1.0, delta=0.1)
+
+    def test_correlated_noise_needs_the_factor(self):
+        """Smoothed noise: the ivar error is too small; noise_factor restores unit-width pulls on blank apertures."""
+        rng = np.random.default_rng(6)
+        sh = (400, 400)
+        raw = gaussian_filter(rng.normal(0, 1, sh), 1.0)
+        var = np.full(sh, raw.var())
+        e, n = I.noise_factor(raw, var, 4.0)
+        self.assertGreater(n, 100)
+        W = I.ellipse_weights((41, 41), 20, 20, 4.0)
+        pulls = []
+        for _ in range(300):
+            x, y = rng.integers(25, 375, 2)
+            m = I.aperture_flux(raw[y - 20:y + 21, x - 20:x + 21], 1 / var[:41, :41], W)
+            pulls.append(m["flux"] / m["err"])
+        self.assertGreater(np.std(pulls), 1.5)                                # ivar alone under-states the error
+        self.assertAlmostEqual(np.std(pulls) / e, 1.0, delta=0.12)
+
+    def test_grow(self):
+        img = sersic((301, 301), 150.0, 150.0, 1000.0, 6.0, 1.0, 0.8, 0.0)
+        A, flag = I.grow(img, 150.0, 150.0, 6.0, 0.8, 0.0, floor_a=24.0)
+        self.assertEqual(flag, 0)
+        self.assertGreaterEqual(A, 24.0)
+        self.assertGreater(I.curve_of_growth(img, 150, 150, 6.0, 0.8, 0.0, [A])[0] / 1000.0, 0.985)
+        self.assertEqual(I.grow(img[100:200, 100:200], 50.0, 50.0, 6.0, 0.8, 0.0, floor_a=60.0)[1], 2)   # galaxy larger than the cutout
+
+    def test_model_subtraction_removes_the_neighbour(self):
+        rng = np.random.default_rng(7)
+        sh = (161, 161)
+        host, nbr = sersic(sh, 80, 80, 500.0, 5.0, 1.0), sersic(sh, 98, 82, 300.0, 3.0, 1.0)
+        halo = sersic(sh, 80, 80, 40.0, 25.0, 1.0)                             # light the catalogue model missed
+        img = host + nbr + halo + rng.normal(0, 0.02, sh)
+        w = I.ellipse_weights(sh, 80, 80, 30.0)
+        m = I.model_subtracted_flux(img, host + nbr, np.full(sh, 0.02 ** -2), w, 500.0)
+        self.assertAlmostEqual(m["flux"], 500.0 + np.sum(w * halo), delta=3 * m["err"])
+        self.assertGreater(I.aperture_flux(img, np.full(sh, 0.02 ** -2), w)["flux"] - m["flux"], 250.0)
+
+    def test_fill_masked_keeps_the_profile(self):
+        img = sersic((121, 121), 60, 60, 1000.0, 8.0, 1.0)
+        bad = I.disc_mask(img.shape, [70.0], [62.0], 5.0)
+        f = I.fill_masked(np.where(bad, 1e6, img), bad, 60, 60)
+        w = I.ellipse_weights(img.shape, 60, 60, 40.0)
+        self.assertAlmostEqual(np.sum(w * f) / np.sum(w * img), 1.0, 2)
+
+
+class PSF(unittest.TestCase):
+    def test_colour_of_a_star_after_matching(self):
+        """Moffat PSFs: the Gaussian kernel leaves a colour error at 1.5"; the Fourier kernel from the true PSFs removes it."""
+        ps, h = 0.262, 40
+        Pg, Pr = moffat(h, 1.3 / ps), moffat(h, 1.6 / ps)
+        T = I.gaussian_psf(h, 2.0 / ps)
+        w = I.ellipse_weights((2 * h + 1, 2 * h + 1), h, h, 1.5 / ps)
+        frac = {}
+        for name, kg, kr in (("gauss", I.gaussian_kernel(1.3, 2.0, ps)[0], I.gaussian_kernel(1.6, 2.0, ps)[0]),
+                             ("fourier", I.fourier_kernel(Pg, T), I.fourier_kernel(Pr, T))):
+            frac[name] = -2.5 * np.log10(np.sum(w * I.psf_match(Pg, kg)) / np.sum(w * I.psf_match(Pr, kr)))
+        self.assertLess(abs(frac["fourier"]), 0.005)
+        self.assertGreater(abs(frac["gauss"]), abs(frac["fourier"]))
+        self.assertFalse(I.gaussian_kernel(2.1, 2.0, ps)[2])                   # already broader than the target
+
+    def test_matched_error_weights(self):
+        """The error through W = A * K matches the scatter of the convolved-image sum."""
+        rng = np.random.default_rng(8)
+        k = I.gaussian_kernel(1.0, 2.0, 0.262)[0]
+        w = I.ellipse_weights((81, 81), 40, 40, 6.0)
+        s = [np.sum(w * I.psf_match(rng.normal(0, 1, (81, 81)), k)) for _ in range(2000)]
+        self.assertAlmostEqual(np.std(s) / I.aperture_flux(np.zeros((81, 81)), np.ones((81, 81)), w, kernel=k)["err"], 1.0, delta=0.06)
+
+
+class Masks(unittest.TestCase):
+    def test_star_rules(self):
+        np.testing.assert_allclose(I.star_radius_arcsec([18.0, 21.0, 10.0, np.nan]), [2.0, 2.0, 12.0, 2.0])
+        cat = pd.DataFrame(dict(ra=[150.0, 150.0 + 5 / 3600, 150.0 + 0.5 / 3600], dec=[2.0, 2.0, 2.0], type=["PSF", "PSF", "PSF"], ref_cat=["G3", "G3", "G3"],
+                                parallax=[0.1, 2.0, 0.0], parallax_ivar=[1.0, 100.0, 1.0], pmra=[0, 0, 0], pmra_ivar=[1, 1, 1], pmdec=[0, 0, 0], pmdec_ivar=[1, 1, 1],
+                                gaia_phot_g_mean_mag=[17.0, 15.0, 18.0]))
+        ra, dec, r = I.stars_to_mask(cat, 150.0, 2.0)
+        self.assertEqual(len(ra), 1)                                           # two nuclei kept, one moving star masked
+        self.assertAlmostEqual(ra[0], 150.0 + 5 / 3600)
+
+
+class Supernova(unittest.TestCase):
+    def test_sn_light_fraction(self):
+        mjd = np.array([58000.0, 58010.0, 58500.0, 59500.0])
+        f, n, k = I.sn_light_fraction(lambda t: np.full(len(t), 2.0), mjd, np.ones(4), 58005.0, 10.0)
+        self.assertEqual((n, k), (4, 2))
+        self.assertAlmostEqual(f, 2 * 2.0 / (10.0 * 4))
+        self.assertEqual(I.sn_light_fraction(lambda t: t * 0 + 1, mjd, np.ones(4), 50000.0, 10.0)[0], 0.0)
+        self.assertTrue(np.isnan(I.sn_light_fraction(lambda t: t, mjd, np.ones(4), np.nan, 10.0)[0]))
+        np.testing.assert_array_equal(I.sn_in_images([55197, 55197], [56990, 56990], [56000, 58000]), [True, False])
+
+    def test_background_and_empty_apertures(self):
+        rng = np.random.default_rng(21)
+        img = sersic((201, 201), 100, 100, 500.0, 6.0, 1.0) + 0.3 + rng.normal(0, 0.1, (201, 201))
+        lev, rms, n = I.local_background(img, 100, 100, 50)
+        self.assertAlmostEqual(lev, 0.3, delta=0.01); self.assertAlmostEqual(rms, 0.1, delta=0.01); self.assertGreater(n, 1000)
+        ok = np.ones(img.shape, bool)
+        r, k = I.empty_aperture_ratio(img - lev, np.full(img.shape, 100.0), ok, 100, 100, 50, 90, 4.0, n=60)
+        self.assertEqual(k, 60); self.assertAlmostEqual(r, 1.0, delta=0.25)        # white noise: ratio 1
+        cn = gaussian_filter(rng.normal(0, 1, (201, 201)), 1.0)
+        r2, _ = I.empty_aperture_ratio(cn, np.full(img.shape, 1 / cn.var()), ok, 100, 100, 50, 90, 4.0, n=60)
+        self.assertGreater(r2, 2.0)                                                  # correlated noise: ivar alone too small
+        self.assertTrue(np.isnan(I.empty_aperture_ratio(cn, np.ones(img.shape), np.zeros(img.shape, bool), 100, 100, 50, 90, 4.0)[0]))
+
+
+class Fetchers(unittest.TestCase):
+    """Parsing only: query.fetch is replaced by in-memory SYNTHETIC FITS, so nothing goes on the network."""
+
+    def setUp(self):
+        self.keep = Q.fetch
+
+    def tearDown(self):
+        Q.fetch = self.keep
+
+    @staticmethod
+    def cube(data, kind, bands="griz", ra=150.0, dec=2.0):
+        from astropy.io import fits
+        h = fits.Header()
+        h.update(CTYPE1="RA---TAN", CTYPE2="DEC--TAN", CRVAL1=ra, CRVAL2=dec, CRPIX1=data.shape[-1] / 2 + 0.5, CRPIX2=data.shape[-2] / 2 + 0.5,
+                 CD1_1=-0.262 / 3600, CD1_2=0.0, CD2_1=0.0, CD2_2=0.262 / 3600, BANDS=bands, IMAGETYP=kind)
+        return h
+
+    def test_legacy_cutout_falls_back_to_the_north(self):
+        from astropy.io import fits
+        asked = []
+
+        def fake(url, params=None, check=None, **kw):
+            asked.append(params["layer"])
+            nb = len(params["bands"])
+            img = np.ones((nb, 64, 64), np.float32)
+            iv = np.zeros_like(img) if params["layer"] == "ls-dr10" else np.full_like(img, 4.0)
+            b = io.BytesIO()
+            fits.HDUList([fits.PrimaryHDU(img, self.cube(img, "IMAGE", params["bands"])), fits.ImageHDU(iv, self.cube(iv, "INVVAR", params["bands"]))]).writeto(b)
+            return b.getvalue()
+        Q.fetch = fake
+        c = I.legacy_cutout(150.0, 2.0, 64 * 0.262)
+        self.assertEqual(asked, ["ls-dr10", "ls-dr9-north"])
+        self.assertEqual(c["bands"], list("grz"))
+        self.assertEqual(c["image"].shape, (3, 64, 64))
+        np.testing.assert_allclose(c["xy"], (31.5, 31.5), atol=1e-6)
+
+    def test_ps1_units_and_masks(self):
+        from astropy.io import fits
+        img = np.full((40, 40), 100.0)
+        mask = np.zeros((40, 40))
+        mask[0, 0] = 4
+
+        def fake(url, params=None, check=None, **kw):
+            if url.endswith("ps1filenames.py"):
+                return b"projcell subcell ra dec filter mjd type filename shortname badflag\n2381 33 150 2 r 0 stack a.fits a 0\n2381 33 150 2 r 0 stack.wt b.fits b 0\n2381 33 150 2 r 0 stack.mask c.fits c 0\n"
+            h = self.cube(img, "x")
+            h["EXPTIME"] = 200.0
+            data = {"a.fits": img, "b.fits": np.full((40, 40), 25.0), "c.fits": mask}[params["red"]]
+            b = io.BytesIO()
+            fits.PrimaryHDU(data, h).writeto(b)
+            return b.getvalue()
+        Q.fetch = fake
+        c = I.ps1_cutout(150.0, 2.0, 10.0, "r")
+        self.assertAlmostEqual(c["image"][5, 5], 100.0 / 200.0 / 10.0)        # counts / EXPTIME / 10 = nanomaggies
+        self.assertAlmostEqual(1 / c["ivar"][5, 5], 25.0 / (200.0 * 10.0) ** 2)
+        self.assertEqual(c["ivar"][0, 0], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

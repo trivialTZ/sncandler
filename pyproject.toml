@@ -1,0 +1,91 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sncandler"
+dynamic = ["version"]
+description = "Type Ia supernova and host-galaxy analysis, held up to the light"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY.md"]
+authors = [
+    { name = 'Xianzhe "TZ" Tang', email = "txz273.15@gmail.com" },
+]
+requires-python = ">=3.10"
+keywords = [
+    "astronomy",
+    "astrophysics",
+    "cosmology",
+    "supernova",
+    "type-ia",
+    "host-galaxy",
+    "photometry",
+    "spectroscopy",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Astronomy",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=2.0",
+    "scipy",
+    "pandas",
+    "astropy",
+]
+
+[project.optional-dependencies]
+salt = ["sncosmo", "iminuit"]
+plots = ["matplotlib", "pillow"]
+spectra = ["ppxf"]
+archive = ["zstandard"]
+bounds = ["clarabel"]
+dev = ["pytest", "pytest-timeout", "pytest-xdist", "ruff"]
+all = ["sncosmo", "iminuit", "matplotlib", "pillow", "ppxf", "zstandard", "clarabel"]
+
+[project.scripts]
+sncandler = "sncandler.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/trivialTZ/sncandler"
+Repository = "https://github.com/trivialTZ/sncandler"
+Issues = "https://github.com/trivialTZ/sncandler/issues"
+Changelog = "https://github.com/trivialTZ/sncandler/blob/main/CHANGELOG.md"
+
+[tool.setuptools.dynamic]
+version = { attr = "sncandler.__version__" }
+
+[tool.setuptools]
+include-package-data = false      # only what is listed below may be in a wheel (THIRD_PARTY.md)
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.setuptools.package-data]
+sncandler = [
+    "data/*.tsv",
+    "data/*.csv.gz",
+    "data/sed/filters_speclite_0.20/*",
+    "data/sed/hostsed_v1/filters.npz",
+    "data/sed/hostsed_v1/population_prior_gswlc_x2.npz",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 140
+
+[tool.ruff.lint]
+select = ["F", "E9"]

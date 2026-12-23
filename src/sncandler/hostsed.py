@@ -1,0 +1,1647 @@
+"""A host galaxy's photometry from the ultraviolet to the infrared on one system, and a fit of its stellar mass, star
+formation, dust and history.
+
+Part 1, assemble(ra, dec): GALEX FUV NUV, SDSS u (model colour carried to the Legacy Surveys total), Legacy Surveys g r (i) z
+and forced unWISE W1-W4 from one Tractor model, Pan-STARRS Kron grizy where Legacy Surveys has nothing, 2MASS XSC J H Ks.
+Every flux comes out in microjansky, AB, Milky Way dust removed; each conversion is applied ONCE and written in the ledger
+(Vega to AB, SDSS u to AB, transmission or coefficient x E(B-V)_SFD98, aperture or total).  Error floors are added in
+quadrature.  Negative fluxes are kept.  A band that could not be asked, is not covered or has no source is a row with a
+status, never a silent gap.  checks() says whether every band means the same galaxy and the same light.
+Part 2, fit(phot, z_hel, z_cmb): a grid of composite stellar populations (3,000 histories drawn from Bagpipes' continuity
+prior, or a delayed-tau grid) x 6 metallicities x A_V (x the UV slope of the attenuation curve when GALEX detects the
+galaxy) on Bagpipes' own BC03-MILES Kroupa SSPs with its Cloudy nebular emission (logU -3), amplitude marginalised
+analytically; ~1 s per galaxy with GALEX (kc13 dust), ~0.3 s without, numpy only.  Three optional extra data:
+  ir='auto' (default): the dust luminosity of every model (light absorbed = light emitted) against L_TIR from W4 or W3
+  (Cluver+17, K-corrected, stellar part removed; ir_luminosity) - a measurement, an upper limit, or off for AGN colours;
+  indices={...}: Dn4000, HdA, HgA, Hb, [MgFe]' with errors (spectral_indices() or MPA-JHU), modelled from band integrals of
+  the same SSPs (index_grid; composites add linearly in the band integrals) at the galaxy's velocity dispersion;
+  prior='population': GSWLC-X2's p(log sSFR | log M) replaces the history family's own sSFR prior.
+Every result carries flags, a grade per quantity ('ok', 'weak' = mostly prior, 'bad' = do not use) and, by default,
+statistical and systematic errors separately (<key>_sys, <key>_p16_tot ...).  fit_bagpipes() runs Bagpipes itself with the
+continuity settings checked here (optional dependency, ~7 min per galaxy on one core).
+fibre_photometry() gives SDSS fibre fluxes (3" or 2"), to fit the same light as a spectrum's indices.
+
+Units and conventions: fluxes microJy (1 nanomaggy = 3.631 microJy); masses log10 Msun, Kroupa (2001) IMF, mass in LIVING
+stars (Bagpipes' stellar_mass; remnants would add ~0.1 dex for an old population); SFR averaged over 100 Myr, Msun/yr;
+ages in Gyr: age_mw = formed-mass-weighted, age_lw = rest SDSS-r light-weighted (unattenuated); A_V in mag (Calzetti 2000,
+Bagpipes' extension); L_TIR and dust luminosities log10 Lsun (3-1100 micron).  Distances: D_L = (1 + z_hel) D_M(z_cmb),
+flat LCDM H0 70, Om 0.3 (sky.COSMO); z_hel maps wavelengths.  GSWLC-X2 is Chabrier: add ~+0.03 dex to compare with Kroupa
+(+0.034 in the numbers below); MPA-JHU DR8 is Kroupa.  Ages from fibre photometry + indices refer to the light in the fibre.
+
+Defaults: ir='auto' and systematics=True.  ir='off', systematics=False give a plain photometric fit.
+
+Lessons (checks on REAL galaxies; docs/VALIDATION.md; development half for every choice, the other half for the numbers below):
+- Masses from 446 REAL SDSS galaxies (z 0.01-0.30) found by position: -0.06 dex against GSWLC-X2 (+0.034 to Kroupa; -0.03
+  without GALEX, -0.08 without the infrared term), NMAD 0.09; +0.06 against MPA-JHU.  Where young stars dominate the light (sSFR > 1e-9 / yr)
+  masses are 0.25-0.45 dex low (flag young_light; extra 0.4 dex error).  Delayed-tau masses are 0.14 dex lower and scatter
+  twice as much: a delayed-tau history cannot hold an old population and a young one at once.
+- GALEX UV is fainter than a Calzetti curve extrapolates from the optical: dust='auto' frees the UV slope when GALEX
+  detects the galaxy (sSFR scatter 0.50 -> 0.28 dex).  A UV non-detection is a limit, not a passive vote.
+- The infrared term: star-forming SFR scatter against GSWLC 0.25 -> 0.22 dex with GALEX and 0.27 -> 0.22 without it;
+  against MPA-JHU 0.30 -> 0.26 and 0.26 -> 0.23; against extinction-corrected H-alpha sSFR inside MaNGA bundles (Pipe3D,
+  139 star-forming galaxies, no SED fit in the reference) 0.42 -> 0.22 and 0.45 -> 0.29, offset +0.19 dex (whole galaxy
+  against the bundle's 1.5-2.5 r_e, not corrected).  Cluver's L_TIR sits 0.3 dex above the Herschel-calibrated GSWLC-2 scale
+  of these galaxies (IR_ZERO_POINT -0.3, set on the development half; without it SFRs came out 0.2 dex high).  W4 is
+  rarely detected below z 0.1 and forced W4 fluxes are often not the galaxy's (W4/W1 of 50-200 with W3 undetected): W4 is
+  used only with a detected W3 and a dust-like W4/W3; W3 carries the term for most galaxies (PAH: 0.10 dex added).  Old
+  stars heat dust too: a passive galaxy's W3/W1 up to 0.8 is not counted as star formation (OLD_DUST_PER_W1).  Doubling
+  the dust around young stars (birth clouds) did not remove the offset and is not used.
+- The population prior narrows main-sequence sSFR (0.21 -> 0.19 dex without GALEX) but pulls unusual galaxies toward
+  common ones: starbursts down 0.15-0.2 dex, green-valley galaxies toward the passive peak; it is GSWLC's own
+  distribution, so agreement with GSWLC on passive galaxies is partly by construction.  Off by default.
+- Ages: the history family sets the age scale.  Fibre ugriz alone: continuity - delayed +0.34 dex (NMAD 0.29); with the
+  indices +0.25 (NMAD 0.10) and the statistical width halves (0.22 -> 0.11 dex).  Fibre ages with indices: +0.02 against
+  Gallazzi+05 (NMAD 0.12), 0.17 dex younger than Firefly; Gallazzi and Firefly differ by 0.16 (NMAD 0.29) themselves.  The
+  age error adds half the difference to a fit with the other family (family_age_dex) and 0.10 dex.  Total-light ages
+  without a spectrum remain a ranking within one family.
+- Large galaxies (SGA): Tractor totals were 0.20 mag fainter than curve-of-growth totals in r (0.27 g, 0.11 z) and their
+  colours centre-weighted.  Broken input gives numbers: M101 and NGC 1316 as assembled fitted log M 5.3 and log SFR +2.3;
+  both now grade 'bad' (chi2, colour-based mass check).  Grades on 446 good galaxies: 18 masses 'bad', 4 of them within
+  0.2 dex of GSWLC (false alarms ~1 %).
+- z 0.1-1 (COSMOS, Legacy Surveys g r i z + W1-W4, no UV): masses within the 0.23 dex disagreement of COSMOS2020's two
+  catalogues (EAZY -0.0 to -0.19, LePhare +0.10 to +0.16), NMAD 0.10-0.17; measure.stellar_mass (Taylor+11 g - i) agrees
+  with fit() to 0.06 NMAD below z 0.5 (0.1 dex lower below z 0.3) but scatters 0.2-0.26 dex above z 0.5, where rest i
+  lies beyond the z band; use fit() there.
+"""
+from __future__ import annotations
+
+import io
+import json
+import time
+import warnings
+from dataclasses import asdict, dataclass, field
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.special import log_ndtr
+
+from . import frames, query, sedgrids, sky
+from .hostparams import age_universe_gyr, passive_threshold
+from .measure import DATA, load_filter
+
+UJY_PER_NMGY = 3.631
+LSUN_CGS, C_AA, MPC_CM = 3.828e33, 2.99792458e18, 3.0856776e24
+FILTER_FILE = DATA / "hostsed_v1" / "filters.npz"      # GALEX, SDSS u z, 2MASS, Pan-STARRS1; the rest are in filters_speclite_0.20
+
+
+# ------------------------------------------------------------------ bands
+@dataclass(frozen=True)
+class Band:
+    filt: str          # filter curve (package speclite folder or the grid file)
+    mw: str            # key of the A_band / E(B-V)_SFD98 coefficient
+    floor: float       # fractional error floor added in quadrature (calibration + model)
+    fit: bool          # enters the stellar-population fit by default
+    lam_um: float      # nominal wavelength, micron
+
+
+# A / E(B-V)_SFD98 for GALEX in the Legacy Surveys convention.
+# Wyder+07 would give 8.24 / 8.20: the NUV sits on the 2175 A bump, so the coefficient depends on the law; the 10 % UV floor
+# covers E(B-V) 0.05.  Other bands: frames.A_PER_EBV_SFD.
+GALEX_A_PER_EBV = {"galex_fuv": 6.793, "galex_nuv": 6.620}
+TWOMASS_VEGA_TO_AB = {"2mass_j": 0.894, "2mass_h": 1.374, "2mass_ks": 1.840}      # Cohen+03 zero points 1594, 1024, 666.7 Jy
+SDSS_AB_OFFSET = {"u": -0.04, "g": 0.0, "r": 0.0, "i": 0.0, "z": 0.02}             # m_AB = m_SDSS + offset
+SDSS_SOFTENING = {"u": 1.4e-10, "g": 0.9e-10, "r": 1.2e-10, "i": 1.8e-10, "z": 7.4e-10}   # asinh b (Lupton+99), in units of 3631 Jy
+
+# Floors for calibration and model (5 % optical and W1/W2, 10 % UV and u, 15/20 % W3/W4).
+BANDS = {
+    "galex_fuv": Band("galex-fuv", "galex_fuv", 0.10, True, 0.1528), "galex_nuv": Band("galex-nuv", "galex_nuv", 0.10, True, 0.2271),
+    **{f"sdss_{b}": Band(f"sdss2010-{b}", f"sdss_{b}", 0.10 if b == "u" else 0.05, True, w) for b, w in zip("ugriz", (0.3551, 0.4686, 0.6166, 0.7480, 0.8932))},
+    **{f"decam_{b}": Band(f"decamDR1-{b}", f"decam_{b}", 0.05, True, w) for b, w in zip("griz", (0.4800, 0.6420, 0.7820, 0.9170))},
+    "bass_g": Band("BASS-g", "decam_g", 0.05, True, 0.4770), "bass_r": Band("BASS-r", "decam_r", 0.05, True, 0.6420),
+    "mzls_z": Band("MzLS-z", "decam_z", 0.05, True, 0.9170),
+    **{f"ps1_{b}": Band(f"ps1-{b}", f"ps1_{b}", 0.05, True, w) for b, w in zip("grizy", (0.4810, 0.6170, 0.7520, 0.8660, 0.9620))},
+    "2mass_j": Band("twomass-J", "2mass_j", 0.10, False, 1.235), "2mass_h": Band("twomass-H", "2mass_h", 0.10, False, 1.662),
+    "2mass_ks": Band("twomass-Ks", "2mass_k", 0.10, False, 2.159),
+    "wise_w1": Band("wise2010-W1", "wise_w1", 0.05, True, 3.40), "wise_w2": Band("wise2010-W2", "wise_w2", 0.05, True, 4.60),
+    "wise_w3": Band("wise2010-W3", "wise_w3", 0.15, False, 12.0), "wise_w4": Band("wise2010-W4", "wise_w4", 0.20, False, 22.0),
+}
+
+
+def mw_coefficient(band):
+    b = BANDS[band].mw
+    return GALEX_A_PER_EBV[b] if b in GALEX_A_PER_EBV else frames.A_PER_EBV_SFD[b]
+
+
+# ------------------------------------------------------------------ units
+def nmgy_to_ujy(flux, ivar=None):
+    """Nanomaggies (AB, zero point 22.5) to microJy; ivar (nmgy^-2) to a 1-sigma error (nan where ivar <= 0).  Negatives kept."""
+    f = np.asarray(flux, float) * UJY_PER_NMGY
+    if ivar is None:
+        return f
+    iv = np.asarray(ivar, float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return f, np.where(iv > 0, 1 / np.sqrt(np.where(iv > 0, iv, 1.0)), np.nan) * UJY_PER_NMGY
+
+
+def abmag_to_ujy(mag, err=None):
+    """AB magnitude to microJy (positive by construction); error linearised."""
+    f = 10 ** (-0.4 * (np.asarray(mag, float) - 23.9))
+    return f if err is None else (f, f * np.asarray(err, float) * np.log(10) / 2.5)
+
+
+def sdss_asinh_to_ujy(mag, err, band):
+    """SDSS asinh magnitude ('luptitude', Lupton+99) to microJy on the SDSS system (apply SDSS_AB_OFFSET separately).
+    f / f0 = 2 b sinh(-m ln10 / 2.5 - ln b); keeps faint and negative fluxes that a Pogson conversion would distort."""
+    b, k = SDSS_SOFTENING[band], np.log(10) / 2.5
+    x = -k * np.asarray(mag, float) - np.log(b)
+    return 3631e6 * 2 * b * np.sinh(x), 3631e6 * 2 * b * np.cosh(x) * k * np.asarray(err, float)
+
+
+def colour_transfer_total(flux_target_model, flux_anchor_model, flux_anchor_total, err_target_model=None, err_anchor_model=None,
+                          err_anchor_total=None):
+    """Total in a band measured only in a matched model aperture: F_t = F_anchor,total x f_t,model / f_anchor,model.
+    Errors of the three terms in quadrature (relative); the target may be negative.  Returns (F, err)."""
+    ft, fa, Fa = float(flux_target_model), float(flux_anchor_model), float(flux_anchor_total)
+    if not (np.isfinite(ft) and np.isfinite(fa) and np.isfinite(Fa)) or fa <= 0:
+        return np.nan, np.nan
+    F = Fa * ft / fa
+    if err_target_model is None:
+        return F, np.nan
+    rel2 = (float(err_anchor_model) / fa) ** 2 + (float(err_anchor_total) / Fa) ** 2
+    return F, float(np.sqrt((Fa / fa) ** 2 * float(err_target_model) ** 2 + F ** 2 * rel2))
+
+
+# ------------------------------------------------------------------ one band from one catalogue
+@dataclass
+class Measurement:
+    """One band from one catalogue, converted to microJy but NOT yet moved to AB or cleaned of Milky Way dust.
+    status: 'ok' (a flux, maybe negative), 'limit' (no detection where the survey looked: `limit` = 1-sigma flux),
+    'not_covered', 'no_match', 'no_data', 'source_down', 'rejected' (a rule said no; reason in flags)."""
+    band: str
+    flux: float
+    err: float
+    source: str
+    aperture: str
+    mw_transmission: float | None = None     # released transmission; None: coefficient x E(B-V)_SFD98
+    ab_offset: float = 0.0                    # m_AB - m_native
+    status: str = "ok"
+    limit: float = np.nan
+    flags: dict = field(default_factory=dict)
+
+
+def missing(bands, status, source, why=""):
+    return [Measurement(b, np.nan, np.nan, source, "", status=status, flags={"why": why} if why else {}) for b in bands]
+
+
+def combine(measurements, ebv_sfd, floors=None, fit=None):
+    """Measurements to one table: AB offset once, Milky Way once (released transmission, else coefficient x E(B-V)_SFD98,
+    never both), floors in quadrature after both.  Returns (table, ledger).
+
+    table columns: band, flux, err (statistical), err_total, limit (1-sigma, non-detections), status, fit, source, aperture,
+    floor, mw_mag, ab_offset, lam_um, flags.  A duplicate band raises; a non-finite 'ok' flux becomes 'dropped_nonfinite'.
+    """
+    floors, fit = floors or {}, fit or {}
+    rows, ledger, seen = [], [], set()
+    for m in measurements:
+        if m.band not in BANDS:
+            raise ValueError("unknown band " + m.band)
+        if m.band in seen:
+            raise ValueError("duplicate measurement for band " + m.band)
+        seen.add(m.band)
+        b = BANDS[m.band]
+        st = m.status if m.status != "ok" or (np.isfinite(m.flux) and np.isfinite(m.err) and m.err > 0) else "dropped_nonfinite"
+        step = dict(band=m.band, source=m.source, aperture=m.aperture, flux_in=m.flux, err_in=m.err, status=st)
+        f = e = lim = np.nan
+        mw = np.nan
+        if st in ("ok", "limit"):
+            s = 10 ** (-0.4 * m.ab_offset)
+            if m.mw_transmission is not None and np.isfinite(m.mw_transmission):
+                t = float(m.mw_transmission)
+                step["mw"] = dict(kind="released_transmission", transmission=t)
+            else:
+                c = mw_coefficient(m.band)
+                t = 10 ** (-0.4 * c * float(ebv_sfd))
+                step["mw"] = dict(kind="coefficient", a_per_ebv_sfd=c, ebv_sfd=float(ebv_sfd), transmission=t)
+            if not (0 < t <= 1):
+                raise ValueError(f"Milky Way transmission {t} for {m.band}")
+            mw = -2.5 * np.log10(t)
+            f, e, lim = m.flux * s / t, m.err * s / t, m.limit * s / t
+            step.update(ab_offset_mag=m.ab_offset, flux_out=f, err_out=e)
+        fl = floors.get(m.band, b.floor)
+        et = float(np.hypot(e, fl * abs(f))) if st == "ok" else (lim if st == "limit" else np.nan)
+        step.update(floor_frac=fl, err_total_out=et)
+        ledger.append(step)
+        rows.append(dict(band=m.band, flux=f, err=e, err_total=et, limit=lim, status=st, fit=bool(fit.get(m.band, b.fit)) and st in ("ok", "limit"),
+                         source=m.source, aperture=m.aperture, floor=fl, mw_mag=mw, ab_offset=m.ab_offset, lam_um=b.lam_um, flags=json.dumps(m.flags, default=str)))
+    return pd.DataFrame(rows), ledger
+
+
+@dataclass
+class Photometry:
+    """assemble()'s result: table (one row per band asked), ledger (every conversion), checks, host (the matched source)."""
+    table: pd.DataFrame
+    ledger: list
+    checks: dict
+    host: dict
+
+    def to_json(self):
+        return json.dumps(dict(table=self.table.to_dict("list"), ledger=self.ledger, checks=self.checks, host=self.host), default=_jsonable)
+
+    @classmethod
+    def from_json(cls, s):
+        d = json.loads(s)
+        return cls(pd.DataFrame(d["table"]), d["ledger"], d["checks"], d["host"])
+
+
+def _jsonable(x):
+    return x.item() if hasattr(x, "item") else str(x)
+
+
+# ------------------------------------------------------------------ catalogue readers (offline: rows in, measurements out)
+def _num(row, k):
+    try:
+        v = float(row[k])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return np.nan
+    return v
+
+
+def tractor_measurements(row, bands=("g", "r", "i", "z", "w1", "w2", "w3", "w4")):
+    """Legacy Surveys Tractor row (DR9/DR10/DR11 column names) to Measurements: one model total for every band, WISE forced
+    photometry included (catalogue WISE fluxes are already AB).  release 9010/9011 = BASS/MzLS (no i band)."""
+    north = int(_num(row, "release")) in (9010, 9011) if np.isfinite(_num(row, "release")) else False
+    names = {"g": "bass_g" if north else "decam_g", "r": "bass_r" if north else "decam_r", "i": None if north else "decam_i",
+             "z": "mzls_z" if north else "decam_z", "w1": "wise_w1", "w2": "wise_w2", "w3": "wise_w3", "w4": "wise_w4"}
+    src = f"LS_tractor_release_{int(_num(row, 'release')) if np.isfinite(_num(row, 'release')) else 'unknown'}"
+    out = []
+    for b in bands:
+        band = names[b]
+        if band is None:
+            continue
+        f, iv, t, n = (_num(row, k + b) for k in ("flux_", "flux_ivar_", "mw_transmission_", "nobs_"))
+        if not np.isfinite(_num(row, "flux_" + b)) or not iv > 0 or (np.isfinite(n) and n <= 0):
+            out += missing([band], "no_data", src, "no exposure or ivar <= 0")
+            continue
+        fl = {k: _num(row, f"{k}_{b}") for k in ("fracflux", "fracmasked", "fracin", "nobs", "rchisq") if np.isfinite(_num(row, f"{k}_{b}"))}
+        fu, eu = nmgy_to_ujy(f, iv)
+        out.append(Measurement(band, float(fu), float(eu), src, "tractor_model_total", t if np.isfinite(t) else None, 0.0, "ok", flags=fl))
+    return out
+
+
+def sga_measurements(ell, north, aperture="AP04", norm_band="R", bands=("FUV", "NUV", "G", "R", "I", "Z", "W1", "W2", "W3", "W4"),
+                     max_norm_err=0.3, min_aperture_fraction=0.5, fallback_norm_err=0.2):
+    """Siena Galaxy Atlas ellipse products (a dict with FLUX_AP04_<b>, FLUX_ERR_AP04_<b>, COG_MTOT_<b>, COG_MTOT_ERR_<b>,
+    MW_TRANSMISSION_<b>): matched-aperture colours scaled to the curve-of-growth total in one band.
+    The common normalisation error is NOT put on the bands (it would erase the colours): it is returned as norm_mag_err and
+    belongs to the mass only.  Fallback (failed or far COG): aperture = total, norm_mag_err 0.2 mag.  Returns (meas, info)."""
+    opt = {"G": "bass_g" if north else "decam_g", "R": "bass_r" if north else "decam_r", "I": None if north else "decam_i",
+           "Z": "mzls_z" if north else "decam_z", "FUV": "galex_fuv", "NUV": "galex_nuv", "W1": "wise_w1", "W2": "wise_w2", "W3": "wise_w3", "W4": "wise_w4"}
+    fap, mcog, ecog = (ell.get(k) for k in (f"FLUX_{aperture}_{norm_band}", f"COG_MTOT_{norm_band}", f"COG_MTOT_ERR_{norm_band}"))
+    if fap is None or not np.isfinite(fap) or fap <= 0:
+        return [], {}
+    cog_ok = mcog is not None and np.isfinite(mcog) and ecog is not None and np.isfinite(ecog) and ecog <= max_norm_err
+    scale = 10 ** (-0.4 * (mcog - 22.5)) / fap if cog_ok else np.nan
+    if cog_ok and 1 / scale >= min_aperture_fraction:
+        mode, nerr = "cog_" + norm_band.lower(), float(ecog)
+    else:
+        mode, nerr, scale = "aperture_fallback", float(fallback_norm_err), 1.0
+    out = []
+    for b in bands:
+        band = opt.get(b)
+        f, e = ell.get(f"FLUX_{aperture}_{b}"), ell.get(f"FLUX_ERR_{aperture}_{b}")
+        if band is None or f is None or e is None or not (np.isfinite(f) and np.isfinite(e) and e > 0):
+            continue
+        t = ell.get("MW_TRANSMISSION_" + b)
+        out.append(Measurement(band, float(nmgy_to_ujy(f * scale)), float(nmgy_to_ujy(e * scale)), "SGA_ap_colour_cog_norm",
+                               f"matched_{aperture}_scaled_to_COG_{norm_band}", None if t is None else float(t), 0.0, "ok",
+                               flags={"fmasked": ell.get(f"FMASKED_{aperture}_{b}")}))
+    return out, dict(norm_scale=float(scale), aperture_fraction=float(1 / scale), norm_mag_err=nerr, norm_mode=mode)
+
+
+# 5-sigma point-source depths of GALEX against exposure (Morrissey+07: AIS 100 s, MIS 1,500 s, DIS 30,000 s)
+GALEX_DEPTH = {"galex_fuv": (19.9, 22.6, 24.8), "galex_nuv": (20.8, 22.7, 24.4)}
+
+
+def galex_limit(band, exptime, size_arcsec=0.0, psf_arcsec=3.0):
+    """Approximate 1-sigma flux limit (microJy) of an undetected galaxy: Morrissey+07 depths interpolated in log exposure,
+    scaled by the aperture radius 2 r_half over the PSF radius.  Order-of-magnitude only; flagged 'limit_approx'."""
+    m5 = np.interp(np.log10(max(exptime, 1.0)), np.log10([100.0, 1500.0, 30000.0]), GALEX_DEPTH[band])
+    return float(10 ** (-0.4 * (m5 - 23.9)) / 5 * max(1.0, 2 * size_arcsec / psf_arcsec))
+
+
+def galex_measurements(tab, ra, dec, match_arcsec=3.0, max_fov=0.55, max_artifact=1, size_arcsec=0.0):
+    """GALEX GR6/7 (MAST Galex.Catalog rows: one per detection and visit, -999 = band not observed) to FUV and NUV.
+
+    Per band: detections within match_arcsec, fov_radius <= max_fov (deg), artifact flag <= max_artifact; the deepest visit
+    wins (nuv_mag is MAG_AUTO, a Kron-like total; fluxes in microJy).  Without a detection but with other sources of the
+    same band in the table (the field was observed), a 1-sigma limit from galex_limit; with none, 'not_covered'.
+    Flags: survey, exptime, sep, n_visits, and 'pieces': other detections within 2 r_half carrying > 10 % of the flux
+    (a shredded galaxy: the UV total is then too faint)."""
+    out = []
+    if tab is None or not len(tab):
+        return missing(["galex_fuv", "galex_nuv"], "not_covered", "GALEX_GR67", "no GALEX source within the search radius")
+    sep = sky.separation(ra, dec, tab.ra.to_numpy(float), tab.dec.to_numpy(float))
+    for band, p in (("galex_fuv", "fuv"), ("galex_nuv", "nuv")):
+        f, e = tab[f"{p}_flux"].to_numpy(float), tab[f"{p}_fluxerr"].to_numpy(float)
+        t, art, fov = tab[f"{p}_exptime"].to_numpy(float), tab[f"{p}_artifact"].to_numpy(float), tab.fov_radius.to_numpy(float)
+        seen = (t > 0) & (f > -900)
+        good = seen & (e > 0) & (fov <= max_fov) & (art <= max_artifact)
+        near = good & (sep <= max(match_arcsec, 0.5 * size_arcsec))
+        if near.any():
+            k = np.flatnonzero(near)[np.argmax(t[near])]
+            same = good & (np.abs(t - t[k]) < 1e-3) & (tab.survey.to_numpy() == tab.survey.iloc[k]) & (sep <= 2 * max(size_arcsec, 1.5)) & (sep > match_arcsec)
+            pieces = float(f[same].sum() / f[k]) if same.any() and f[k] > 0 else 0.0
+            out.append(Measurement(band, float(f[k]), float(e[k]), "GALEX_GR67_" + str(tab.survey.iloc[k]).strip(), "mag_auto", None, 0.0, "ok",
+                                   flags=dict(survey=str(tab.survey.iloc[k]).strip(), exptime=float(t[k]), sep=float(sep[k]), n_visits=int(near.sum()),
+                                              artifact=float(art[k]), pieces_flux_frac=pieces)))
+        elif (seen & (fov <= max_fov)).any():
+            texp = float(np.max(t[seen & (fov <= max_fov)]))
+            out.append(Measurement(band, np.nan, np.nan, "GALEX_GR67", "limit", None, 0.0, "limit", galex_limit(band, texp, size_arcsec),
+                                   flags=dict(exptime=texp, limit_approx=True)))
+        else:
+            out += missing([band], "not_covered", "GALEX_GR67", "no observed source of this band nearby")
+    return out
+
+
+def sdss_u_rule(phot_source, a_half_arcsec, sdss_sep_arcsec, max_sep=2.0, max_a_half=20.0):
+    """May the SDSS u model colour be carried to this host's total?  Only for a Tractor-model total of modest size: not for
+    SGA aperture photometry (median pull -1.5 sigma), not beyond a_half 20" (model fluxes shred), not when the
+    SDSS match is more than 2" away.  Returns (allowed, reason)."""
+    if not np.isfinite(_num({"x": sdss_sep_arcsec}, "x")):
+        return False, "no_sdss_match"
+    if str(phot_source).startswith("SGA"):
+        return False, "sga_aperture_photometry"
+    if np.isfinite(_num({"x": a_half_arcsec}, "x")) and float(a_half_arcsec) > max_a_half:
+        return False, "large_host"
+    if float(sdss_sep_arcsec) > max_sep:
+        return False, "sdss_sep"
+    return True, "ok"
+
+
+def sdss_measurements(row, anchor=None, bands="u", transfer_floor=0.05):
+    """SDSS PhotoObj row (modelFlux_*, modelFluxIvar_*, cModelFlux_*, nanomaggies on the SDSS system) to Measurements.
+
+    With an anchor (the Legacy Surveys r Measurement of the same host) each band is the SDSS model colour carried to the
+    anchor's total (colour_transfer_total, + transfer_floor in quadrature); without one, cModel fluxes (a total).  The AB
+    offsets (u -0.04, z +0.02) are applied in combine().  Linear flux columns need no asinh step; for magnitudes use
+    sdss_asinh_to_ujy."""
+    out, ar = [], None
+    if anchor is not None:
+        ar = (_num(row, "modelFlux_r"), _num(row, "modelFluxIvar_r"))
+    for b in bands:
+        if anchor is not None:
+            fu, eu = nmgy_to_ujy(_num(row, f"modelFlux_{b}"), _num(row, f"modelFluxIvar_{b}"))
+            fr, er = nmgy_to_ujy(*ar)
+            F, E = colour_transfer_total(fu, fr, anchor.flux, eu, er, anchor.err)
+            if not (np.isfinite(F) and np.isfinite(E) and E > 0):
+                out += missing([f"sdss_{b}"], "no_data", "SDSS_DR17_model", "non-finite colour transfer")
+                continue
+            out.append(Measurement(f"sdss_{b}", F, float(np.hypot(E, transfer_floor * abs(F))), "SDSS_DR17_model_x_" + anchor.band,
+                                   "sdss_model_colour_x_tractor_total", None, SDSS_AB_OFFSET[b], flags={"anchor": anchor.band}))
+        else:
+            f, e = nmgy_to_ujy(_num(row, f"cModelFlux_{b}"), _num(row, f"cModelFluxIvar_{b}"))
+            st = "ok" if np.isfinite(f) and np.isfinite(e) else "no_data"
+            out.append(Measurement(f"sdss_{b}", float(f), float(e), "SDSS_DR17_cmodel", "cmodel_total", None, SDSS_AB_OFFSET[b], st))
+    return out
+
+
+SDSS_EXT_PER_EBV_R = 2.751      # SDSS PhotoObj extinction_r / E(B-V)_SFD98 (Schlegel+98 coefficient the catalogue used)
+
+
+def sdss_fibre_measurements(row, kind="fiber", bands="ugriz"):
+    """SDSS PhotoObj fibre fluxes to Measurements: kind 'fiber' (fiberFlux_*, 3" diameter, the SDSS spectrograph's fibre) or
+    'fiber2' (fiber2Flux_*, 2", BOSS); both are measured after convolving the image to 2" seeing.  Linear nanomaggies on the SDSS
+    system (AB offsets u -0.04, z +0.02 in combine()).  This is the light the spectrum saw: fit it with the spectrum's indices."""
+    out = []
+    for b in bands:
+        f, e = nmgy_to_ujy(_num(row, f"{kind}Flux_{b}"), _num(row, f"{kind}FluxIvar_{b}"))
+        ok = np.isfinite(f) and np.isfinite(e) and e > 0
+        out.append(Measurement(f"sdss_{b}", float(f) if ok else np.nan, float(e) if ok else np.nan, f"SDSS_DR17_{kind}", f"sdss_{kind}_{3 if kind == 'fiber' else 2}arcsec",
+                               None, SDSS_AB_OFFSET[b], "ok" if ok else "no_data"))
+    return out
+
+
+def fibre_photometry(ra=None, dec=None, *, row=None, kind="fiber", ebv_sfd=None, radius=3.0):
+    """Photometry of the light inside the spectroscopic fibre (SDSS fiberFlux ugriz, or fiber2 for BOSS), for fit(...,
+    indices=...): a fit of the fibre describes the centre, not the galaxy.  Either a PhotoObj row with fiber[2]Flux_* (and
+    extinction_r) or a position (SkyServer, nearest galaxy within radius").  E(B-V)_SFD98 from extinction_r / 2.751, else ebv_sfd,
+    else IRSA.  Returns Photometry with every band fitted."""
+    if row is None:
+        cols = ",".join(f"p.{kind}Flux_{b},p.{kind}FluxIvar_{b}" for b in "ugriz")
+        sql = (f"SELECT n.distance*60 AS sep, p.objID, p.ra, p.dec, p.extinction_r, {cols} FROM dbo.fGetNearbyObjEq({ra:.6f},{dec:.6f},{radius / 60:.5f}) n "
+               f"JOIN PhotoObj p ON n.objID = p.objID WHERE p.type = 3 ORDER BY n.distance")
+        raw = query.fetch("https://skyserver.sdss.org/dr17/SkyServerWS/SearchTools/SqlSearch", {"format": "csv", "cmd": sql},
+                          lambda x: "" if x[:6] == b"#Table" else "not a table: " + x[:100].decode("utf-8", "replace"), suffix="csv")
+        t = pd.read_csv(io.BytesIO(raw), comment="#", dtype={"objID": "Int64"})
+        if not len(t):
+            raise ValueError(f"no SDSS galaxy within {radius}\"")
+        row = t.iloc[0]
+    if ebv_sfd is None:
+        ebv_sfd = _num(row, "extinction_r") / SDSS_EXT_PER_EBV_R if np.isfinite(_num(row, "extinction_r")) else query.irsa_ebv(ra, dec)["sfd"]
+    table, ledger = combine(sdss_fibre_measurements(row, kind), ebv_sfd, fit={f"sdss_{b}": True for b in "ugriz"})
+    return Photometry(table, ledger, {"warnings": [], "ebv_sfd": float(ebv_sfd), "aperture": kind}, {"ra": _num(row, "ra"), "dec": _num(row, "dec")})
+
+
+def ps1_measurements(row, bands="grizy"):
+    """Pan-STARRS DR2 stack row (<b>KronMag, <b>KronMagErr; AB, not dereddened) to Measurements.  Kron magnitudes hold ~90-95 %
+    of a galaxy's light (aperture 'kron'): use them where Legacy Surveys has no data, and say so."""
+    out = []
+    for b in bands:
+        m, e = _num(row, f"{b}KronMag"), _num(row, f"{b}KronMagErr")
+        if np.isfinite(m) and np.isfinite(e) and e > 0 and m > 0:
+            f, fe = abmag_to_ujy(m, e)
+            out.append(Measurement(f"ps1_{b}", float(f), float(fe), "PS1_DR2_stack", "kron", None, 0.0))
+        else:
+            out += missing([f"ps1_{b}"], "no_data", "PS1_DR2_stack", "no Kron magnitude")
+    return out
+
+
+def twomass_measurements(row):
+    """2MASS XSC row (VizieR VII/233: J.ext, e_J.ext, ... total extrapolated, Vega) to Measurements; Vega to AB in combine().
+    XSC totals are shallow (K < 13.5) and miss low-surface-brightness light: not fitted unless asked (see checks)."""
+    out = []
+    for b, k in (("j", "J"), ("h", "H"), ("ks", "K")):
+        m, e = _num(row, f"{k}.ext"), _num(row, f"e_{k}.ext")
+        if np.isfinite(m) and np.isfinite(e) and e > 0:
+            f, fe = abmag_to_ujy(m, e)        # Vega magnitudes read as AB here; combine() applies the Vega-to-AB offset once
+            out.append(Measurement(f"2mass_{b}", float(f), float(fe), "2MASS_XSC", "ext_total", None, TWOMASS_VEGA_TO_AB[f"2mass_{b}"]))
+        else:
+            out += missing([f"2mass_{b}"], "no_data", "2MASS_XSC", "no extrapolated total")
+    return out
+
+
+# ------------------------------------------------------------------ the archives (positions go to public services)
+def _ls_rows(ra, dec, radius):
+    """All columns of the Legacy Surveys sources around (ra, dec): query.legacy_surveys picks the layer and caches the reply;
+    the same cached file is read again with every column (W3/W4, fracin, ref_cat ...)."""
+    t = query.legacy_surveys(ra, dec, radius)
+    if not len(t):
+        return t
+    a, b, c, d = query._box(ra, dec, radius)
+    raw = query.fetch(f"https://www.legacysurvey.org/viewer/{t.layer.iloc[0]}/cat.fits", {"ralo": f"{a:.6f}", "rahi": f"{b:.6f}", "declo": f"{c:.6f}", "dechi": f"{d:.6f}"},
+                      lambda x: "" if x[:6] == b"SIMPLE" else "not FITS", suffix="fits")
+    full = query.fits_table(raw)
+    full = full[full.brick_primary.astype(bool)] if "brick_primary" in full else full
+    full = query._cone(full, ra, dec, radius)
+    full["layer"] = t.layer.iloc[0]
+    if len(full):
+        full["ls_id"] = pd.array([(int(x) << 40) | (int(y) << 16) | int(z) for x, y, z in zip(full.release, full.brickid, full.objid)], dtype="Int64")
+    return full
+
+
+def galex_catalog(ra, dec, radius=90.0):
+    """MAST GALEX GR6/7 catalogue (every survey and visit) within radius arcsec; None when the archive answers with nothing."""
+    req = json.dumps({"service": "Mast.Galex.Catalog", "params": {"ra": ra, "dec": dec, "radius": radius / 3600.0}, "format": "json", "pagesize": 2000, "page": 1})
+    b = query.fetch("https://mast.stsci.edu/api/v0/invoke", {"request": req},
+                    lambda x: "" if b'"status"' in x[:400] and b"COMPLETE" in x[:3000] else "MAST not complete: " + x[:150].decode("utf-8", "replace"), suffix="json", timeout=60)
+    d = json.loads(b)
+    t = pd.DataFrame(d.get("data", []))
+    return t if len(t) else None
+
+
+def sdss_photometry(ra, dec, radius=3.0):
+    """SDSS DR17 PhotoObj galaxies (type 3) within radius arcsec: model, cModel and Petrosian fluxes (nanomaggies) and r sizes."""
+    cols = ",".join(f"p.{k}_{b}" for k in ("modelFlux", "modelFluxIvar", "cModelFlux", "cModelFluxIvar") for b in "ugriz")
+    sql = (f"SELECT n.distance*60 AS sep, p.objID, p.ra, p.dec, p.type, p.clean, p.petroR50_r, p.petroR90_r, {cols} "
+           f"FROM dbo.fGetNearbyObjEq({ra:.6f},{dec:.6f},{radius / 60:.5f}) n JOIN PhotoObj p ON n.objID = p.objID WHERE p.type = 3 ORDER BY n.distance")
+    raw = query.fetch("https://skyserver.sdss.org/dr17/SkyServerWS/SearchTools/SqlSearch", {"format": "csv", "cmd": sql},
+                      lambda x: "" if x[:6] == b"#Table" else "not a table: " + x[:100].decode("utf-8", "replace"), suffix="csv")
+    t = pd.read_csv(io.BytesIO(raw), comment="#", dtype={"objID": "Int64"})
+    return t if "sep" in t else pd.DataFrame()
+
+
+def ps1_kron(ra, dec, radius=3.0):
+    """PS1 DR2 stack sources with Kron and PSF magnitudes and Kron errors within radius arcsec."""
+    cols = ["objID", "raStack", "decStack", "primaryDetection"] + [f"{b}{k}" for b in "grizy" for k in ("KronMag", "KronMagErr", "PSFMag")]
+    b = query.fetch("https://catalogs.mast.stsci.edu/api/v0.1/panstarrs/dr2/stack.csv",
+                    {"ra": f"{ra:.6f}", "dec": f"{dec:.6f}", "radius": f"{radius / 3600:.6f}", "columns": "[" + ",".join(cols) + "]", "pagesize": 500},
+                    lambda x: "" if (not x.strip() or x[:5] == b"objID") else "not a table", suffix="csv")
+    if not b.strip():
+        return pd.DataFrame()
+    t = pd.read_csv(io.BytesIO(b)).replace(-999.0, np.nan).rename(columns={"raStack": "ra", "decStack": "dec"})
+    t = t[(t.primaryDetection == 1) & t.ra.notna()]
+    return query._cone(t, ra, dec, radius)
+
+
+# ------------------------------------------------------------------ assembly
+def assemble(ra, dec, z=None, *, sources=("ls", "galex", "sdss", "ps1", "2mass"), match_arcsec=2.0, ebv_sfd=None, floors=None,
+             fit=None, sdss_bands="u", use_2mass=False, verbose=False, large="auto"):
+    """Collect, convert and check one galaxy's photometry from its position (the GALAXY's centre: identify the host first,
+    e.g. query.find_host).  Sends the position to Legacy Surveys, MAST and SkyServer (and VizieR for 2MASS).
+
+    One total-light definition for optical + WISE: the Legacy Surveys Tractor model of the nearest non-DUP source within
+    match_arcsec.  GALEX: MAG_AUTO of the deepest visit (or a limit).  SDSS u: model colour x Tractor r total when
+    sdss_u_rule allows.  PS1 Kron grizy enter the fit only where Legacy Surveys has no optical data (else they are a check).
+    2MASS XSC: measured, fitted only with use_2mass=True.  E(B-V)_SFD98 from the Tractor row, else ebv_sfd, else IRSA.
+    Returns Photometry; .checks lists warnings (point-like host, blend, large galaxy, aperture mismatch, UV pieces).
+
+    large: 'auto' measures the galaxy on images instead (bigphot.assemble: matched elliptical apertures, UV to W4, a distance
+    in host['distance']) when a catalogued galaxy of D25/2 >= bigphot.LARGE_A25 holds the position and z is unknown or below
+    bigphot.LARGE_Z_MAX: there the catalogue totals fail (M101 came out at log M 4.9, NGC 5584 at 8.8).  'never' keeps the
+    catalogue route, 'always' forces images.  If the size catalogues cannot be asked, the catalogue route runs with a warning.
+    The image route's result has checks['method'] = 'bigphot'; fit it at its distance with bigphot.fit(phot, z_hel, phot.host['distance']).
+    """
+    if large not in ("auto", "never", "always"):
+        raise ValueError("large: 'auto', 'never' or 'always'")
+    size_note = None
+    from . import bigphot                     # here, not at the top: bigphot imports hostsed
+    if large == "always" or (large == "auto" and (z is None or not np.isfinite(z) or z < bigphot.LARGE_Z_MAX)):
+        try:
+            g = bigphot.galaxy(ra, dec, deep=False)      # SGA-2020 lists only: fast; misses some dwarfs
+        except query.SourceDown as e:
+            g, size_note = None, f"galaxy size catalogues not reachable ({str(e)[:80]}): large galaxies are not detected"
+        if g is not None and (large == "always" or bigphot.is_large(g)):
+            return bigphot.assemble(ra, dec, z, g=g, ebv_sfd=ebv_sfd, verbose=verbose)
+    t0, meas, checks, host, warn = time.time(), [], {}, {}, []
+    if size_note:
+        warn.append(size_note)
+    fit = dict(fit or {})
+    ls = None
+    if "ls" in sources:
+        try:
+            cat = _ls_rows(ra, dec, max(30.0, 4 * match_arcsec))
+            cand = cat[(cat.sep <= match_arcsec) & (cat.type.astype(str).str.strip() != "DUP")] if len(cat) else cat
+            if not len(cat):
+                meas += missing(["decam_g", "decam_r", "decam_z", "wise_w1", "wise_w2"], "not_covered", "LS", "no Legacy Surveys source within 30\"")
+            elif not len(cand):
+                meas += missing(["decam_g", "decam_r", "decam_z", "wise_w1", "wise_w2"], "no_match", "LS", f"no Tractor source within {match_arcsec}\"")
+            else:
+                ls, folded = _fold(cand.iloc[0], cat)
+                if folded:
+                    warn.append(f"the source at the position is a piece (or nucleus) of a galaxy >= {query_rules().frag_ratio:g}x brighter that holds it within "
+                                f"{query_rules().frag_dlr:g} r_half: that galaxy is measured (hosts.Rules frag_ratio, frag_dlr)")
+                    checks["folded_from_sep_arcsec"] = float(cand.iloc[0].sep)
+                meas += tractor_measurements(ls)
+                host = {k: (ls[k].item() if hasattr(ls[k], "item") else ls[k]) for k in ("ra", "dec", "type", "shape_r", "shape_e1", "shape_e2", "sersic", "ref_cat", "release", "sep", "ebv", "layer") if k in ls}
+                host["ls_id"] = int(ls["ls_id"]) if "ls_id" in ls and pd.notna(ls["ls_id"]) else None
+                checks.update(_ls_checks(ls, cat, warn))
+        except query.SourceDown as e:
+            meas += missing(["decam_g", "decam_r", "decam_z", "wise_w1", "wise_w2"], "source_down", "LS", str(e)[:200])
+    r_half = float(host.get("shape_r", 0.0) or 0.0)
+    if host:                       # the other catalogues are matched to the measured galaxy's centre
+        ra, dec = float(host["ra"]), float(host["dec"])
+    if ebv_sfd is None:
+        ebv_sfd = _num(host, "ebv") if np.isfinite(_num(host, "ebv")) else query.irsa_ebv(ra, dec)["sfd"]
+    if "galex" in sources:
+        try:
+            g = galex_measurements(galex_catalog(ra, dec), ra, dec, size_arcsec=r_half)
+            meas += g
+            for m in g:
+                if m.status == "ok" and m.flags.get("pieces_flux_frac", 0) > 0.1:
+                    warn.append(f"{m.band}: other GALEX detections inside 2 r_half carry {m.flags['pieces_flux_frac']:.0%} of the flux (shredded UV total)")
+        except query.SourceDown as e:
+            meas += missing(["galex_fuv", "galex_nuv"], "source_down", "GALEX_GR67", str(e)[:200])
+    anchor = next((m for m in meas if m.band in ("decam_r", "bass_r") and m.status == "ok"), None)
+    if "sdss" in sources:
+        try:
+            s = sdss_photometry(ra, dec)
+            if not len(s):
+                meas += missing([f"sdss_{b}" for b in sdss_bands], "no_match", "SDSS_DR17", "no SDSS galaxy within 3\"")
+            else:
+                s0 = s.iloc[0]
+                ok, why = sdss_u_rule("LS_tractor" if anchor is not None else "none", r_half, s0.sep)
+                if anchor is not None and ok:
+                    meas += sdss_measurements(s0, anchor, sdss_bands)
+                elif anchor is None:
+                    meas += sdss_measurements(s0, None, sdss_bands)
+                    fit.update({f"sdss_{b}": fit.get(f"sdss_{b}", True) for b in sdss_bands})
+                else:
+                    meas += missing([f"sdss_{b}" for b in sdss_bands], "rejected", "SDSS_DR17", why)
+                cr = nmgy_to_ujy(_num(s0, "cModelFlux_r"))
+                if anchor is not None and cr > 0:
+                    checks["r_tractor_minus_sdss_cmodel_mag"] = float(-2.5 * np.log10(anchor.flux / cr))
+        except query.SourceDown as e:
+            meas += missing([f"sdss_{b}" for b in sdss_bands], "source_down", "SDSS_DR17", str(e)[:200])
+    if "ps1" in sources and dec > -31:
+        try:
+            p = ps1_kron(ra, dec)
+            if len(p):
+                pm = ps1_measurements(p.iloc[0])
+                if anchor is not None:
+                    fit.update({m.band: fit.get(m.band, False) for m in pm})
+                    pr = next((m for m in pm if m.band == "ps1_r" and m.status == "ok"), None)
+                    if pr is not None:
+                        checks["r_tractor_minus_ps1_kron_mag"] = float(-2.5 * np.log10(anchor.flux / pr.flux))
+                    kp = _num(p.iloc[0], "rPSFMag") - _num(p.iloc[0], "rKronMag")
+                    checks["ps1_psf_minus_kron_r"] = float(kp)
+                meas += pm
+            else:
+                meas += missing([f"ps1_{b}" for b in "grizy"], "no_match", "PS1_DR2_stack", "no PS1 source within 3\"")
+        except query.SourceDown as e:
+            meas += missing([f"ps1_{b}" for b in "grizy"], "source_down", "PS1_DR2_stack", str(e)[:200])
+    if "2mass" in sources:
+        try:
+            x = query.vizier("VII/233/xsc", ra, dec, max(5.0, 0.5 * r_half), ("**",))
+            meas += twomass_measurements(x.sort_values("_r").iloc[0]) if len(x) else missing(["2mass_j", "2mass_h", "2mass_ks"], "no_match", "2MASS_XSC", "not in the XSC (K > 13.5 or not extended)")
+            if use_2mass:
+                fit.update({b: True for b in ("2mass_j", "2mass_h", "2mass_ks")})
+        except query.SourceDown as e:
+            meas += missing(["2mass_j", "2mass_h", "2mass_ks"], "source_down", "2MASS_XSC", str(e)[:200])
+    w1, w2 = (next((m for m in meas if m.band == b and m.status == "ok"), None) for b in ("wise_w1", "wise_w2"))
+    if w1 is not None and w2 is not None and w1.flux > 5 * w1.err and w2.flux > 5 * w2.err:
+        checks["w1_minus_w2_vega"] = float(-2.5 * np.log10(w1.flux / w2.flux) + 0.64)
+        if checks["w1_minus_w2_vega"] > 0.8:
+            warn.append(f"W1 - W2 = {checks['w1_minus_w2_vega']:.2f} (Vega) > 0.8: an AGN may light W1/W2 (and the UV) (Stern+12)")
+    for k, v in (("r_tractor_minus_sdss_cmodel_mag", 0.3), ("r_tractor_minus_ps1_kron_mag", 0.4)):
+        if k in checks and abs(checks[k] - (0.0 if "sdss" in k else -0.1)) > v:
+            warn.append(f"{k} = {checks[k]:+.2f}: the catalogues do not see the same light (blend, shred or different aperture)")
+    meas = _dedupe(meas)
+    table, ledger = combine(meas, ebv_sfd, floors, fit)
+    checks.update(warnings=warn, ebv_sfd=float(ebv_sfd), z=z, seconds=round(time.time() - t0, 2))
+    if verbose:
+        print(table[["band", "flux", "err_total", "status", "fit", "source"]].to_string())
+    return Photometry(table, ledger, checks, host)
+
+
+def _dedupe(meas):
+    """Keep one Measurement per band: a real value beats a placeholder status."""
+    best = {}
+    for m in meas:
+        if m.band not in best or (best[m.band].status != "ok" and m.status == "ok"):
+            best[m.band] = m
+    return list(best.values())
+
+
+def query_rules():
+    from .hosts import RULES
+    return RULES
+
+
+def _fold(h, cat):
+    """(row, folded): a Tractor source that is a piece of a galaxy at least frag_ratio brighter holding it within frag_dlr of
+    that galaxy's half-light ellipse is replaced by the galaxy (the hosts.decide rule for knots and nuclei)."""
+    R = query_rules()
+    o = cat[~cat.type.astype(str).str.strip().isin(["PSF", "DUP"]) & (cat.index != h.name)]
+    fr = _num(h, "flux_r")
+    if not len(o) or not (fr > 0 or str(h.type).strip() == "PSF"):
+        return h, False
+    a, q, pa, _ = sky.tractor_ellipse(o.type, o.shape_r, o.shape_e1, o.shape_e2)
+    dx, dy = sky.offsets(float(h.ra), float(h.dec), o.ra.to_numpy(float), o.dec.to_numpy(float))
+    d = sky.ellipse_radius(dx, dy, a, q, pa)
+    ok = (o.flux_r.to_numpy(float) >= R.frag_ratio * max(fr, 0.0)) & (d <= R.frag_dlr) & (o.flux_r.to_numpy(float) > 0)
+    if not ok.any():
+        return h, False
+    return o.iloc[np.flatnonzero(ok)[np.argmax(o.flux_r.to_numpy(float)[ok])]], True
+
+
+def _ls_checks(h, cat, warn):
+    """Same galaxy, same light: point-like host, neighbours inside 2 r_half (blend or shred), host as a piece of a brighter
+    galaxy, large galaxy (Tractor totals miss outer light), fraction of the model flux from other sources (fracflux)."""
+    c = {}
+    t = str(h.type).strip()
+    r = max(float(h.shape_r) if np.isfinite(_num(h, "shape_r")) else 0.0, 1.0)
+    fr = _num(h, "flux_r")
+    others = cat[(cat.index != h.name) & ~cat.type.astype(str).str.strip().isin(["PSF", "DUP"])]
+    d = sky.separation(float(h.ra), float(h.dec), others.ra.to_numpy(float), others.dec.to_numpy(float))
+    inside = others[d <= 2 * r]
+    c["neighbour_flux_frac_2re"] = float(inside.flux_r.clip(lower=0).sum() / fr) if fr > 0 else np.nan
+    big = others[(others.flux_r > 3 * max(fr, 0)) & (d <= 3 * others.shape_r.clip(lower=1.0))]
+    c.update(ls_type=t, ls_sep_arcsec=float(h.sep), shape_r=float(_num(h, "shape_r")), fracflux_r=_num(h, "fracflux_r"), ref_cat=str(h.get("ref_cat", "")).strip())
+    if t == "PSF":
+        warn.append("host is a point source in Legacy Surveys: compact galaxy, nucleus or star")
+    if c["neighbour_flux_frac_2re"] > 0.2:
+        warn.append(f"other Tractor sources inside 2 r_half carry {c['neighbour_flux_frac_2re']:.0%} of the host's r flux: blend or shredded galaxy")
+    if len(big):
+        warn.append("a source 3x brighter holds this one inside 3 of its r_half: the host may be a piece of a larger galaxy")
+    if c["ref_cat"] == "L3" or c["shape_r"] > 20:
+        warn.append("large galaxy: Tractor totals missed 0.20 mag (r) of curve-of-growth light in tests; colours are centre-weighted")
+    if np.isfinite(c["fracflux_r"]) and c["fracflux_r"] > 0.5:
+        warn.append(f"fracflux_r = {c['fracflux_r']:.2f}: neighbours' light overlaps the host's model")
+    return c
+
+
+# ------------------------------------------------------------------ the stellar-population grid
+def calzetti_bagpipes(lam):
+    """A_lambda / A_V of Calzetti+00 as Bagpipes computes it: power-law extension below 1200 A, zero beyond 3.1 micron."""
+    lam = np.asarray(lam, float)
+    x = lam * 1e-4
+    a = np.zeros_like(lam)
+    m1, m2, m3 = lam < 1200, (lam >= 1200) & (lam < 6300), (lam >= 6300) & (lam < 31000)
+    a[m1] = (x[m1] / 0.12) ** -0.77 * (4.05 + 2.659 * (-2.156 + 1.509 / 0.12 - 0.198 / 0.12 ** 2 + 0.011 / 0.12 ** 3))
+    a[m2] = 4.05 + 2.659 * (-2.156 + 1.509 / x[m2] - 0.198 / x[m2] ** 2 + 0.011 / x[m2] ** 3)
+    a[m3] = 2.659 * (-1.857 + 1.040 / x[m3]) + 4.05
+    return a / 4.05
+
+
+class SSPGrid:
+    """BC03 (2016, MILES) Kroupa SSPs as Bagpipes bins them in age (42 bins, 1 Myr - 13.5 Gyr), 7 metallicities, with
+    Bagpipes' Cloudy nebular continuum + lines (logU -3) added below 10 Myr; rest 912 A - 6 micron at R 200.
+    Units: Lsun/A per Msun formed.  live: living-star mass per formed mass.  Not shipped: sedgrids fetches and builds it once."""
+
+    def __init__(self, path=None):
+        a = np.load(path or sedgrids.path("ssp"))
+        self.meta = json.loads(str(a["meta"]))
+        self.lam, self.age, self.edges, self.Z = a["lam"].astype(float), a["age"], a["age_edges"], a["Z"]
+        self.logZ = np.log10(self.Z)
+        s = a["stellar"].astype(float)
+        stars_only = s.copy()
+        s[:, :a["nebular"].shape[1]] += a["nebular"]
+        self.ssp, self.live = s, a["live_frac"].astype(float)
+        self.dlnlam = float(np.mean(np.diff(np.log(self.lam))))
+        with np.load(FILTER_FILE) as f:
+            self._filters = {k: (f[k][:, 0].astype(float), f[k][:, 1].astype(float)) for k in f.files if k != "meta"}
+        self.kcal = calzetti_bagpipes(self.lam)
+        rf = self.filter("sdss2010-r")
+        self.L_r = (stars_only * self.lam ** 2 / C_AA) @ self._weights(rf, 0.0)      # [Z, age] rest r f_nu of the stars (Lsun/Hz) per Msun formed
+
+    def filter(self, name):
+        if name not in self._filters:
+            self._filters[name] = load_filter(DATA / "filters_speclite_0.20" / f"{name}.ecsv")
+        return self._filters[name]
+
+    def _weights(self, filt, z):
+        """Photon-weighted f_nu band average on the rest grid at redshift z: f_band = sum_k f_nu(lam_k) W_k."""
+        w, r = filt
+        R = np.interp(self.lam * (1 + z), w, r, left=0, right=0)
+        return R * self.dlnlam / np.trapezoid(r / w, w)
+
+    def band_matrix(self, bands, z):
+        return np.stack([self._weights(self.filter(BANDS[b].filt), z) for b in bands], 1)
+
+    def at_logz(self, logz):
+        """SSP spectra and live fractions linearly interpolated in log Z (clipped to the grid)."""
+        x = float(np.clip(logz, self.logZ[0], self.logZ[-1]))
+        i = int(np.clip(np.searchsorted(self.logZ, x) - 1, 0, len(self.logZ) - 2))
+        f = (x - self.logZ[i]) / (self.logZ[i + 1] - self.logZ[i])
+        return (1 - f) * self.ssp[i] + f * self.ssp[i + 1], (1 - f) * self.live[i] + f * self.live[i + 1], (1 - f) * self.L_r[i] + f * self.L_r[i + 1]
+
+
+@lru_cache(maxsize=2)
+def grid(path=None):
+    return SSPGrid(path)
+
+
+def delayed_bins(age_gyr, tau_gyr, edges_yr):
+    """Mass formed per age bin (sum 1) by SFR ~ x exp(-x / tau), x = time since onset, onset age_gyr ago."""
+    A, T = np.asarray(age_gyr, float)[:, None], np.asarray(tau_gyr, float)[:, None]
+    x = np.clip(A - np.asarray(edges_yr, float)[None, :] / 1e9, 0, None)        # time since onset at each bin edge
+
+    def G(x):
+        return T ** 2 - T * (x + T) * np.exp(-x / T)
+    m = G(x[:, :-1]) - G(x[:, 1:])
+    return m / m.sum(1, keepdims=True)
+
+
+def delayed_sfr_frac(age_gyr, tau_gyr, window_gyr=0.1):
+    """Fraction of the formed mass made in the last window_gyr (SFR_window = frac x M_formed / window)."""
+    A, T = np.asarray(age_gyr, float), np.asarray(tau_gyr, float)
+    G = lambda x: T ** 2 - T * (x + T) * np.exp(-x / T)
+    return (G(A) - G(np.clip(A - window_gyr, 0, None))) / G(A)
+
+
+@lru_cache(maxsize=64)
+def continuity_draws(t_univ_gyr, n=3000, seed=20261217, scale=0.3, df=2, edges_yr=None):
+    """n star-formation histories drawn from Bagpipes' continuity prior (7 bins, Student-t on adjacent log SFR
+    ratios).  Returns (mass per Bagpipes age bin [n, 42], sum 1; fraction formed in the last 100 Myr; formed-mass-weighted
+    age Gyr; log SFR of each bin relative to the oldest [n, 7]).  Deterministic for a given seed."""
+    edges_yr = grid().edges if edges_yr is None else np.asarray(edges_yr)
+    c = np.array(continuity_bin_edges_myr(t_univ_gyr)) * 1e6
+    rng = np.random.default_rng(seed)
+    d = np.clip(rng.standard_t(df, (n, len(c) - 2)) * scale, -10, 10)
+    lsfr = np.concatenate([np.zeros((n, 1)), np.cumsum(d, 1)], 1)[:, ::-1]     # youngest bin first
+    sfr = 10 ** (lsfr - lsfr.max(1, keepdims=True))
+    ov = np.clip(np.minimum(c[1:, None], edges_yr[None, 1:]) - np.maximum(c[:-1, None], edges_yr[None, :-1]), 0, None)   # [7, 42] years
+    M = sfr @ ov
+    tot = M.sum(1, keepdims=True)
+    width = np.diff(c)
+    frac100 = (sfr[:, 0] * width[0] + sfr[:, 1] * width[1]) / tot[:, 0]
+    age_mw = (sfr * width * 0.5 * (c[1:] + c[:-1])).sum(1) / (sfr * width).sum(1) / 1e9
+    return M / tot, frac100, age_mw, lsfr
+
+
+def delayed_mass_age(age_gyr, tau_gyr):
+    """Formed-mass-weighted age (Gyr) of a delayed-tau history: A - <x>, <x> = int x^2 e^-x/t / int x e^-x/t over [0, A]."""
+    A, T = np.asarray(age_gyr, float), np.asarray(tau_gyr, float)
+    u = A / T
+    g2 = 2 - np.exp(-u) * (u ** 2 + 2 * u + 2)          # int_0^u y^2 e^-y dy
+    g1 = 1 - np.exp(-u) * (u + 1)                       # int_0^u y e^-y dy
+    return A - T * g2 / g1
+
+
+# Stellar metallicity against stellar mass (Gallazzi+05 Table 2, Chabrier masses): log M, median, 16th and 84th percentiles.
+GALLAZZI05 = np.array([[8.91, 9.11, 9.31, 9.51, 9.72, 9.91, 10.11, 10.31, 10.51, 10.72, 10.91, 11.11, 11.31, 11.51, 11.72, 11.91],
+                       [-0.60, -0.61, -0.65, -0.61, -0.52, -0.41, -0.23, -0.11, -0.01, 0.04, 0.07, 0.10, 0.12, 0.13, 0.14, 0.15],
+                       [-1.11, -1.07, -1.10, -1.03, -0.97, -0.90, -0.80, -0.65, -0.41, -0.24, -0.14, -0.09, -0.06, -0.04, -0.03, -0.03],
+                       [-0.00, -0.00, -0.05, -0.01, 0.05, 0.09, 0.14, 0.17, 0.20, 0.22, 0.24, 0.25, 0.26, 0.28, 0.29, 0.30]])
+
+
+def logz_prior(logz, logm):
+    """log p(log Z | log M): Gaussian about the Gallazzi+05 median, sigma = half the 16-84 range (>= 0.1)."""
+    mu = np.interp(logm, GALLAZZI05[0], GALLAZZI05[1])
+    s = np.maximum(0.5 * (np.interp(logm, GALLAZZI05[0], GALLAZZI05[3]) - np.interp(logm, GALLAZZI05[0], GALLAZZI05[2])), 0.1)
+    return -0.5 * ((logz - mu) / s) ** 2 - np.log(s)
+
+
+_LM_NODES = np.arange(3.0, 14.0001, 0.005)
+
+
+@lru_cache(maxsize=32)
+def _logz_prior_table(logz):
+    return logz_prior(logz, _LM_NODES)
+
+
+def _logz_prior_fast(logz, logm):
+    """logz_prior on a 0.005 dex table of log M (fit() calls it for a million models per metallicity)."""
+    i = np.clip(np.rint((np.nan_to_num(logm, nan=3.0) - _LM_NODES[0]) / 0.005), 0, len(_LM_NODES) - 1).astype(np.intp)
+    return _logz_prior_table(float(logz))[i]
+
+
+def attenuation_curve(lam, delta):
+    """A_lambda / A_V of a Calzetti curve tilted by (lambda / 5500 A)^delta with a 2175 A bump of strength
+    E_b = 0.85 - 1.9 delta (Noll+09 form, Kriek & Conroy 2013 bump-slope relation), renormalised to 1 at 5500 A.
+    delta 0 is Calzetti with a weak bump (0.85); delta < 0 is steeper in the ultraviolet, as Salim+18 found for most
+    SDSS galaxies.  Bagpipes' extensions below 1200 A and beyond 3.1 micron are kept."""
+    lam = np.asarray(lam, float)
+    k = calzetti_bagpipes(lam) * 4.05
+    eb = 0.85 - 1.9 * delta
+    bump = eb * (lam * 350.0) ** 2 / ((lam ** 2 - 2175.0 ** 2) ** 2 + (lam * 350.0) ** 2)
+    t = k * (lam / 5500.0) ** delta + bump
+    v = float(calzetti_bagpipes(np.array([5500.0]))[0] * 4.05 + eb * (5500.0 * 350.0) ** 2 / ((5500.0 ** 2 - 2175.0 ** 2) ** 2 + (5500.0 * 350.0) ** 2))
+    return np.where(k > 0, t / v, 0.0)
+
+
+@dataclass
+class GridSpec:
+    """The prior of the fast fit, written as its grid.  Onset age log-uniform 0.1 Gyr to the age of the universe at z_hel;
+    tau log-uniform 0.1-30 Gyr (large tau = constant or rising SFR); log Z/Zsun uniform nodes -0.7..+0.4 weighted by the
+    Gallazzi+05 mass-metallicity relation (z_prior='gallazzi05') or flat; A_V uniform 0-av_max (Calzetti, one screen for
+    stars and nebular emission, as Bagpipes eta = 1); dust='kc13' adds the UV slope delta (attenuation_curve) on a uniform
+    grid -0.8..+0.2 instead (5 x slower)."""
+    dlog_age: float = 0.05
+    log_tau: tuple = tuple(np.round(np.arange(-1.0, 1.4801, 0.1), 3))
+    logz: tuple = (-0.7, -0.48, -0.26, -0.04, 0.18, 0.4)
+    av: tuple = tuple(np.round(np.arange(0.0, 2.5001, 0.05), 3))
+    z_prior: str = "gallazzi05"
+    min_age_gyr: float = 0.1
+    dust: str = "calzetti"
+    delta: tuple = (-0.8, -0.6, -0.4, -0.2, 0.0, 0.2)
+    eta: float = 1.0
+
+
+AGE_KEYS = ("log_age_mw", "log_age_lw")
+AGE_WIDEN = 2.3
+AGE_NOTE = """Age intervals are too narrow because the history family is the prior.  In-family SYNTHETIC recovery is nominal
+(68 % intervals cover 64-73 %), so the numerics are fine.  Truths from another family (continuity fit to delayed-tau or
+quenched histories, or the reverse) are covered 18-39 % (light-weighted) and 7-18 % (mass-weighted), with median offsets
+up to 0.6 and 1.1 dex.  The light-weighted interval needs x1.6-2.3 to cover 68 % (x4.1 when the SSP library also
+differs): log_age_lw_p16w/_p84w apply AGE_WIDEN = 2.3.  The mass-weighted age needs x1.4-9.2: indicative only."""
+OUT_KEYS = ("logm", "logm_formed", "log_sfr", "log_ssfr", "log_age_mw", "log_age_lw", "av", "logz")
+
+
+def model_photometry(bands, z_hel, z_cmb, bin_masses, logz, av, g=None):
+    """SYNTHETIC-capable forward model: microJy in `bands` of a population with formed mass per Bagpipes age bin bin_masses
+    (Msun, shape [42] or [n, 42]), metallicity log Z/Zsun and Calzetti A_V.  Also returns the living mass (log Msun)."""
+    g = g or grid()
+    ssp, live, _ = g.at_logz(logz)
+    W = g.band_matrix(bands, z_hel)
+    att = 10 ** (-0.4 * np.asarray(av, float)[..., None] * g.kcal)
+    spec = np.atleast_2d(bin_masses) @ ssp * att
+    dl = sky.COSMO.luminosity_mpc(z_cmb, z_hel) * MPC_CM
+    fac = (1 + z_hel) * LSUN_CGS / (4 * np.pi * dl ** 2) / 1e-29
+    return (spec * g.lam ** 2 / C_AA) @ W * fac, np.log10(np.atleast_2d(bin_masses) @ live)
+
+
+# ------------------------------------------------------------------ infrared: the light the dust gives back
+# Cluver+17 (ApJ 850, 68) eqs. 1-2, SINGS + KINGFISH (spirals, ellipticals, dwarfs; L_TIR 3-1100 um from Herschel):
+# log L_TIR = a log nuL_nu + b (Lsun), 1-sigma scatter in dex, after removing the stellar continuum as a share of W1 (their
+# 13 Gyr template: 15.8 % of W1 in W3, 5.9 % in W4).  The W3 relation also carries PAH emission, weaker in metal-poor dwarfs:
+# 0.10 dex is added.  K correction K(z) = log nuL_nu(rest band) - log nuL_nu(rest band / (1 + z)): mean of the dusty EAZY
+# fsps_QSF_12_v3 templates (W/W1 > 1 at rest: 8 for W3, 11 for W4) through the WISE curves, half their range as its error (docs/VALIDATION.md).
+K_Z = np.arange(0.0, 0.5001, 0.05)
+CLUVER17 = {"wise_w4": dict(a=0.915, b=1.96, scatter=0.18, lam_um=22.88, star_per_w1=0.059, pah=0.0, z_max=0.5,
+                            k=(0.0, 0.034, 0.048, 0.079, 0.115, 0.154, 0.175, 0.219, 0.258, 0.281, 0.284),
+                            k_err=(0.0, 0.011, 0.055, 0.063, 0.055, 0.049, 0.068, 0.064, 0.071, 0.081, 0.086)),
+            "wise_w3": dict(a=0.889, b=2.21, scatter=0.15, lam_um=12.08, star_per_w1=0.158, pah=0.10, z_max=0.2,
+                            k=(0.0, -0.028, -0.042, -0.057, -0.068, -0.080, -0.076, -0.063, -0.054, -0.049, -0.044),
+                            k_err=(0.0, 0.002, 0.008, 0.010, 0.016, 0.019, 0.028, 0.035, 0.039, 0.043, 0.046))}
+# Below these W/W1 flux ratios (AB) old stars alone can make the mid-infrared (AGB circumstellar dust, cirrus heated by old stars):
+# GSWLC-X2 galaxies with sSFR < 10^-11.5 reach W3/W1 0.84 at their 90th percentile (validation sample), and W4 is rarely seen.
+# There the measured luminosity is only a ceiling.
+OLD_DUST_PER_W1 = {"wise_w4": 0.25, "wise_w3": 0.8}
+# Forced W4 photometry of SDSS galaxies is often not a galaxy's (W4/W1 of 50-200 with W3 undetected, -18 sigma fluxes): W4 is
+# used only where W3 is detected and W4/W3 lies within the range of real dust spectra.
+W4_PER_W3 = (0.5, 15.0)
+IR_UPPER_SIGMA = 0.35          # dex: cold dust in quiet galaxies has a lower mid-IR share than Cluver's calibrators
+IR_ZERO_POINT = -0.3           # dex added to Cluver's L_TIR: their nearby calibrators sit 0.3 dex above the GSWLC-2 (Herschel-calibrated) scale of SDSS galaxies
+
+
+def ir_luminosity(phot, z_hel, z_cmb=None, snr_min=3.0, agn_w1w2=(0.5, 0.8), n_sigma_upper=2.0, zero_point=None):
+    """Total infrared (dust) luminosity, log10 Lsun, from WISE W4 or W3 with Cluver+17's relations (CLUVER17): the constraint
+    fit() multiplies in (ir='auto').  Returns dict(mode, log_lir, err (dex), band, w1_w2_vega, reason, candidates):
+    mode 'measured' (two-sided: the band is detected above snr_min after the starlight share of W1 is removed, it exceeds what
+    old stars make (OLD_DUST_PER_W1), and W1 - W2 < 0.5 Vega); 'upper' (log_lir is a ceiling at measured + n_sigma_upper
+    errors: not detected, no more than old stars make, or W1 - W2 0.5-0.8 where an AGN may add warm dust; err IR_UPPER_SIGMA);
+    'off' (W1 - W2 > 0.8: an AGN heats the dust; no W1; beyond z_max of both bands).  Of two measured bands the one with the
+    smaller error wins.  W4 counts only where W3 is detected and W4/W3 is 0.5-15 (W4_PER_W3).  Luminosity distance (1 + z_hel) D_M(z_cmb); nuL_nu at rest lambda_obs/(1+z), K-corrected to the band."""
+    T = phot.table if isinstance(phot, Photometry) else pd.DataFrame(phot)
+    z_cmb = z_hel if z_cmb is None else z_cmb
+
+    def row(b):
+        r = T[T.band == b]
+        return None if not len(r) or r.status.iloc[0] not in ("ok", "limit") else r.iloc[0]
+    out = dict(mode="off", log_lir=np.nan, err=np.nan, band="", w1_w2_vega=np.nan, reason="", candidates=[])
+    w1, w2 = row("wise_w1"), row("wise_w2")
+    if w1 is None or w1.status != "ok" or not w1.flux > 0:
+        out["reason"] = "no W1 flux to remove the starlight"
+        return out
+    if w2 is not None and w2.status == "ok" and w2.flux > 5 * w2.err_total and w1.flux > 5 * w1.err_total:
+        out["w1_w2_vega"] = float(-2.5 * np.log10(w1.flux / w2.flux) + 0.64)
+    agn = out["w1_w2_vega"] if np.isfinite(out["w1_w2_vega"]) else -9.0
+    if agn > agn_w1w2[1]:
+        out["reason"] = f"W1 - W2 = {agn:.2f} (Vega) > {agn_w1w2[1]}: an AGN heats the dust"
+        return out
+    dl = sky.COSMO.luminosity_mpc(z_cmb, z_hel) * MPC_CM
+    zp = IR_ZERO_POINT if zero_point is None else zero_point
+    cands = []
+    w3, w4 = row("wise_w3"), row("wise_w4")
+    w4_sane = (w3 is not None and w4 is not None and w3.status == w4.status == "ok" and w3.flux > snr_min * w3.err_total
+               and W4_PER_W3[0] <= w4.flux / w3.flux <= W4_PER_W3[1])
+    for b, c in CLUVER17.items():
+        r = row(b)
+        if r is None or not z_cmb <= c["z_max"] or (b == "wise_w4" and not w4_sane):
+            continue
+        f, e = (float(r.flux), float(r.err_total)) if r.status == "ok" else (0.0, float(r.limit))
+        if not (np.isfinite(f) and np.isfinite(e) and e > 0):
+            continue
+        fd = f - c["star_per_w1"] * float(w1.flux)
+        nu = C_AA / (c["lam_um"] * 1e4)
+
+        kz = float(np.interp(z_hel, K_Z, c["k"]))
+
+        def lt(F):
+            return c["a"] * (np.log10(4 * np.pi * dl ** 2 * nu * F * 1e-29 / LSUN_CGS) + kz) + c["b"] + zp
+        sk = c["a"] * float(np.interp(z_hel, K_Z, c["k_err"]))
+        if r.status == "ok" and fd > snr_min * e and f > OLD_DUST_PER_W1[b] * float(w1.flux) and agn <= agn_w1w2[0]:
+            cands.append(dict(mode="measured", band=b, log_lir=float(lt(fd)), err=float(np.sqrt(c["scatter"] ** 2 + (c["a"] * e / fd / np.log(10)) ** 2 + sk ** 2 + c["pah"] ** 2))))
+        else:
+            why = ("not detected" if not fd > snr_min * e else "no more than old stars make" if not f > OLD_DUST_PER_W1[b] * float(w1.flux)
+                   else "W1 - W2 above 0.5: an AGN may add warm dust")
+            cands.append(dict(mode="upper", band=b, log_lir=float(lt(max(f, 0.0) + n_sigma_upper * e)), err=IR_UPPER_SIGMA, why=why))
+    out["candidates"] = cands
+    meas = [c for c in cands if c["mode"] == "measured"]
+    best = min(meas, key=lambda c: c["err"]) if meas else (min(cands, key=lambda c: c["log_lir"]) if cands else None)
+    if best is None:
+        out["reason"] = "no W3/W4 within their redshift range"
+        return out
+    out.update(mode=best["mode"], log_lir=best["log_lir"], err=best["err"], band=best["band"], reason=best.get("why", ""))
+    return out
+
+
+# ------------------------------------------------------------------ absorption indices of the same populations
+LICK_NAMES = ("HdA", "HgA", "Hb", "Mgb", "Fe5270", "Fe5335")
+INDEX_KEYS = ("Dn4000", "HdA", "HgA", "Hb", "MgFe")
+BALMER = ("HdA", "HgA", "Hb")
+# Model floor added in quadrature to a measured index error: library and resolution mismatch (BC03-MILES against SDSS spectra)
+INDEX_FLOOR = {"Dn4000": 0.03, "HdA": 0.5, "HgA": 0.6, "Hb": 0.25, "MgFe": 0.25}
+
+
+class IndexGrid:
+    """Band integrals of Dn4000 and Lick-type indices for every grid SSP (built by sedgrids), stars only, at
+    the library's 2.5 A FWHM broadened by a velocity dispersion (sigma nodes, km/s).  They add linearly over populations; the
+    index of a composite follows from the sums (Lick: continuum line through the side-band means, 1/C to second order)."""
+
+    def __init__(self, path=None):
+        a = np.load(path or sedgrids.path("index"))
+        self.meta = json.loads(str(a["meta"]))
+        self.sigma, self.logZ = a["sigma"].astype(float), np.log10(a["Z"])
+        self.q = {k: a[k].astype(float) for k in a.files if k not in ("meta", "sigma", "Z", "age")}
+        self.bands = self.meta["bands"]
+
+    def at(self, logz, sigma_kms):
+        """Band integrals [quantity][age bin] interpolated in log Z (clipped) and sigma (clipped to 0-300 km/s)."""
+        x = float(np.clip(logz, self.logZ[0], self.logZ[-1]))
+        i = int(np.clip(np.searchsorted(self.logZ, x) - 1, 0, len(self.logZ) - 2))
+        f = (x - self.logZ[i]) / (self.logZ[i + 1] - self.logZ[i])
+        s = float(np.clip(sigma_kms, self.sigma[0], self.sigma[-1]))
+        j = int(np.clip(np.searchsorted(self.sigma, s) - 1, 0, len(self.sigma) - 2))
+        h = (s - self.sigma[j]) / (self.sigma[j + 1] - self.sigma[j])
+        return {k: (1 - h) * ((1 - f) * v[j, i] + f * v[j, i + 1]) + h * ((1 - f) * v[j + 1, i] + f * v[j + 1, i + 1]) for k, v in self.q.items()}
+
+    def composite(self, M, logz, sigma_kms):
+        """Dust-free indices of populations with formed mass per age bin M [n, 42]: dict Dn4000, HdA, HgA, Hb, Mgb, Fe5270,
+        Fe5335, MgFe ([MgFe]' = sqrt(Mgb (0.72 Fe5270 + 0.28 Fe5335)), Thomas+03), each [n]."""
+        q = self.at(logz, sigma_kms)
+        out = {"Dn4000": (M @ q["dn_r"]) / (M @ q["dn_b"])}
+        for nm in LICK_NAMES:
+            feat, blue, red = self.bands[nm]
+            mb, mr, s0, s1, s2 = (M @ q[f"{nm}_{k}"] for k in ("mb", "mr", "s0", "s1", "s2"))
+            lb, lr, lc = np.mean(blue), np.mean(red), 0.5 * (feat[0] + feat[1])
+            c1 = (mr - mb) / (lr - lb)
+            c0 = mb + c1 * (lc - lb)
+            out[nm] = (feat[1] - feat[0]) - (s0 / c0 - c1 * s1 / c0 ** 2 + c1 ** 2 * s2 / c0 ** 3)
+        out["MgFe"] = np.sqrt(np.clip(out["Mgb"] * (0.72 * out["Fe5270"] + 0.28 * out["Fe5335"]), 0, None))
+        return out
+
+
+@lru_cache(maxsize=2)
+def index_grid(path=None):
+    return IndexGrid(path)
+
+
+def mgfe_prime(mgb, fe5270, fe5335, err_mgb=0.0, err_fe5270=0.0, err_fe5335=0.0):
+    """[MgFe]' (Thomas+03, nearly free of alpha/Fe) and its error from Mgb, Fe5270, Fe5335 (A) by first-order propagation."""
+    fe = 0.72 * fe5270 + 0.28 * fe5335
+    v = np.sqrt(max(mgb * fe, 0.0))
+    if not v > 0:
+        return np.nan, np.nan
+    return float(v), float(0.5 / v * np.sqrt((fe * err_mgb) ** 2 + (mgb * 0.72 * err_fe5270) ** 2 + (mgb * 0.28 * err_fe5335) ** 2))
+
+
+def spectral_indices(lam_rest_air, flux, var, good=None, hdelta_infill=0.0, hgamma_infill=0.0, hbeta_infill=0.0):
+    """The indices fit(indices=...) takes, measured with hostspec on a rest-frame air spectrum (hostspec.rest_frame output):
+    dict name -> (value, err) for Dn4000, HdA, HgA, Hb and MgFe ([MgFe]').  The *_infill amounts (A, positive) are ADDED to the
+    Balmer indices for emission filling the absorption (hostspec.hdelta_infill); without them give fit() balmer='drop' unless
+    the spectrum has no emission lines.  The spectrum's own resolution should be near SDSS's (2.5-3 A FWHM); smooth sharper
+    spectra first (hostspec.smoothing_operator)."""
+    from . import hostspec
+    d = hostspec.dn4000(lam_rest_air, flux, var, good)
+    out = {"Dn4000": (d["value"], d["err"])}
+    L = {nm: hostspec.lick(lam_rest_air, flux, var, nm, good) for nm in LICK_NAMES}
+    for nm, add in (("HdA", hdelta_infill), ("HgA", hgamma_infill), ("Hb", hbeta_infill)):
+        out[nm] = (L[nm]["value"] + add, L[nm]["err"])
+    out["MgFe"] = mgfe_prime(L["Mgb"]["value"], L["Fe5270"]["value"], L["Fe5335"]["value"], L["Mgb"]["err"], L["Fe5270"]["err"], L["Fe5335"]["err"])
+    return {k: (float(v), float(e)) for k, (v, e) in out.items() if np.isfinite(v) and np.isfinite(e) and e > 0}
+
+
+def _index_terms(indices, balmer, flags):
+    """Validated (name, value, err) list for the likelihood; Balmer indices dropped with balmer='drop'."""
+    use = []
+    for k, v in (indices or {}).items():
+        if k not in INDEX_KEYS:
+            raise ValueError(f"index {k}: one of {INDEX_KEYS}")
+        val, err = (float(v[0]), float(v[1])) if np.ndim(v) else (float(v), np.nan)
+        if not (np.isfinite(val) and np.isfinite(err) and err > 0):
+            continue
+        if k in BALMER and balmer == "drop":
+            flags.append(_flag("balmer_dropped", f"{k} left out: emission may fill the absorption (give it emission-corrected and balmer='corrected')", "note"))
+            continue
+        use.append((k, val, float(np.hypot(err, INDEX_FLOOR[k]))))
+    return use
+
+
+# ------------------------------------------------------------------ a prior shaped by the galaxy population
+POP_FILE = DATA / "hostsed_v1" / "population_prior_gswlc_x2.npz"
+
+
+@lru_cache(maxsize=2)
+def population_prior(path=str(POP_FILE)):
+    """p(log sSFR | log M) of GSWLC-X2 galaxies (docs/VALIDATION.md): dict logm_edges, lssfr_edges,
+    log_density [n_m, n_s] (per dex), z_ref, meta."""
+    a = np.load(path)
+    return dict(logm_edges=a["logm_edges"], lssfr_edges=a["lssfr_edges"], log_density=np.log(a["density"].astype(float)), z_ref=float(a["z_ref"]),
+                meta=json.loads(str(a["meta"])))
+
+
+def ms_shift(logm, z, z_ref):
+    """Change of the star-forming main sequence's log sSFR from z_ref to z at mass logm: Speagle+14 eq. 28,
+    log SFR = (0.84 - 0.026 t) log M - (6.51 - 0.11 t), t = age of the universe in Gyr."""
+    dt = float(age_universe_gyr(z)) - float(age_universe_gyr(z_ref))
+    return dt * (0.11 - 0.026 * np.asarray(logm, float))
+
+
+def _bin(x, edges):
+    return np.clip(((np.asarray(x, float) - edges[0]) / (edges[1] - edges[0])).astype(np.intp), 0, len(edges) - 2)
+
+
+# ------------------------------------------------------------------ verdicts and systematic errors
+def _flag(code, text, level):
+    return dict(code=code, text=text, level=level)
+
+
+# Extra error (dex) added in quadrature to the statistical interval so that 68 / 95 % intervals cover independent references,
+# by quantity and regime: ('uv' or 'nouv', 'sf' or 'passive', 'low' z < 0.12 or 'high').  Chosen on the development half of 446 REAL SDSS galaxies (z 0.01-0.30; GSWLC-X2 masses + 0.034 to
+# Kroupa and SFRs with their own errors, about one overall offset: mass -0.04, star-forming SFR -0.06) and quoted on the other
+# half (docs/VALIDATION.md 'coverage'); ages on SDSS fibre fits against Gallazzi+05 (docs/VALIDATION.md 'ages').
+_R = [(u, c, z) for u in ("uv", "nouv") for c in ("sf", "passive") for z in ("low", "high")]
+SYS = {
+    "logm": {**{k: 0.05 for k in _R}, ("uv", "sf", "high"): 0.11, ("uv", "passive", "high"): 0.11},
+    "log_sfr": {k: (0.45 if k[1] == "passive" else 0.05) for k in _R},
+    "log_age_lw": {k: 0.10 for k in _R},
+}
+YOUNG_LIGHT = (-9.0, 0.4)      # log sSFR above which young stars hide the old ones; extra mass error (dex), set on the dev half
+AGE_FAMILY_SHARE = 0.5         # the age's systematic term adds this share of the difference between the two history families
+AGE_FAMILY_TYPICAL = 0.30      # dex: that difference when only the table is used (systematics='table'); median of SDSS fibre fits
+SYS_NOTE = """Systematic terms make the intervals cover an independent reference after its own errors and one overall scale
+offset (GSWLC-X2 for mass and SFR; Gallazzi+05 for fibre ages): the scale offsets are in SCALE_OFFSETS and are not part of
+the error.  A passive galaxy's SFR is close to an upper limit in every code; its term (0.45 dex) covers GSWLC's value."""
+SCALE_OFFSETS = {"logm_minus_gswlc_x2_kroupa": -0.04, "logm_minus_gswlc_x2_kroupa_ir_off": -0.08, "logm_minus_mpa_jhu_dr8": +0.06,
+                 "log_sfr_minus_gswlc_x2_star_forming": -0.06, "log_age_lw_fibre_minus_gallazzi05": +0.02}
+GRADE_KEYS = ("logm", "log_sfr", "log_age_lw")
+WEAK_RATIO = 0.6               # posterior 68 % width / prior 68 % width above this: the prior, not the data, sets the value
+CHI2_BAD, CHI2_CHECK = 1e-6, 1e-3      # chi-square tail probabilities of the best model (degrees of freedom n_bands - 2)
+ML_COLOUR_DEX = (0.4, 0.7)             # |log M - colour-based mass (measure.stellar_mass)|: check, bad
+MASS_RANGE = (5.0, 12.5)
+
+
+def _regime(out, has_uv, z):
+    return ("uv" if has_uv else "nouv", "passive" if out.get("p_passive", 0) >= 0.5 else "sf", "low" if z < 0.12 else "high")
+
+
+def _wtd_pct(x, w, q):
+    o = np.argsort(x)
+    c = np.cumsum(w[o]) / w.sum()
+    return np.interp(np.asarray(q) / 100.0, c, x[o])
+
+
+def _colour_mass(T, z_hel, z_cmb):
+    """measure.stellar_mass (Taylor+11 colour recipe) from the table's Legacy Surveys bands, or nan."""
+    from .measure import stellar_mass
+    sysname = "north" if (T.band == "bass_g").any() else "south"
+    names = {"south": {"g": "decam_g", "r": "decam_r", "i": "decam_i", "z": "decam_z"}, "north": {"g": "bass_g", "r": "bass_r", "z": "mzls_z"}}[sysname]
+    f, e = {}, {}
+    for k, b in names.items():
+        r = T[(T.band == b) & (T.status == "ok")]
+        if len(r):
+            f[k], e[k] = float(r.flux.iloc[0]) / UJY_PER_NMGY, float(r["err" if "err" in r else "err_total"].iloc[0]) / UJY_PER_NMGY
+    if len(f) < 3:
+        return np.nan
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return float(stellar_mass(f, e, z_hel, z_cmb, system=sysname, n_mc=0)["logm"])
+
+
+def _assess(out, phot_checks, T, det, z_hel, z_cmb, has_uv, prior_w, systematics, ml_check):
+    """Flags, per-quantity grades ('ok', 'weak', 'bad') and systematic-inclusive intervals, added to out in place."""
+    flags = out["flags"]
+    nd = out["n_bands"]
+    dof = max(nd - 2, 1)
+    from scipy.stats import chi2 as _chi2
+    p = float(_chi2.sf(out["chi2_min"], dof))
+    out["chi2_p"] = p
+    bad_all = False
+    if p < CHI2_BAD:
+        flags.append(_flag("chi2_high", f"no model fits the photometry (chi2 {out['chi2_min']:.0f} for {nd} bands): bands that do not describe the same light, or not a normal galaxy", "bad"))
+        bad_all = True
+    elif p < CHI2_CHECK:
+        flags.append(_flag("chi2_high", f"the best model fits poorly (chi2 {out['chi2_min']:.1f} for {nd} bands)", "check"))
+    lm = out.get("logm_p50", np.nan)
+    if not (MASS_RANGE[0] <= lm <= MASS_RANGE[1]):
+        flags.append(_flag("mass_out_of_range", f"log M = {lm:.1f} is outside {MASS_RANGE[0]}-{MASS_RANGE[1]}: the photometry is not the whole galaxy, or the distance is wrong", "bad"))
+        bad_all = True
+    if ml_check:
+        cm = _colour_mass(T, z_hel, z_cmb)
+        out["logm_colour"] = cm
+        if np.isfinite(cm) and abs(lm - cm) > ML_COLOUR_DEX[0]:
+            lev = "bad" if abs(lm - cm) > ML_COLOUR_DEX[1] else "check"
+            flags.append(_flag("ml_colour", f"log M {lm:.2f} differs from the colour-based mass {cm:.2f} by {lm - cm:+.2f} dex: the bands disagree on the mass-to-light ratio", lev))
+            bad_all |= lev == "bad"
+    best = out.get("model_flux_best", {})
+    pulls = {b: float((f - best[b]) / s) for b, f, s in zip(det.band, det.flux, det.err_total) if b in best}
+    if pulls:
+        wb = max(pulls, key=lambda b: abs(pulls[b]))
+        out["worst_band"], out["worst_pull"] = wb, pulls[wb]
+        if abs(pulls[wb]) > 5 and nd >= 4:
+            flags.append(_flag("band_disagrees", f"{wb} is {pulls[wb]:+.1f} sigma from the best model: aperture, blend, AGN or a wrong match (check_bands tests each band)", "check"))
+    c = phot_checks or {}
+    w12 = c.get("w1_minus_w2_vega", out.get("w1_w2_vega", np.nan))
+    agn = np.isfinite(_num({"x": w12}, "x")) and float(w12) > 0.8
+    if agn:
+        flags.append(_flag("agn_w1w2", f"W1 - W2 = {float(w12):.2f} (Vega) > 0.8: an AGN may light the UV, W1/W2 and the dust; star formation not usable", "bad"))
+    for k, lim, lev in (("r_tractor_minus_sdss_cmodel_mag", (0.3, 0.75), None), ("r_tractor_minus_ps1_kron_mag", (0.4, 0.9), -0.1)):
+        v = _num(c, k)
+        if np.isfinite(v):
+            d = abs(v - (lev or 0.0))
+            if d > lim[0]:
+                lv = "bad" if d > lim[1] else "check"
+                flags.append(_flag("aperture_mismatch", f"{k} = {v:+.2f}: the catalogues do not see the same light (blend, shred or a piece of a larger galaxy)", lv))
+                bad_all |= lv == "bad"
+    if c.get("ls_type") == "PSF":
+        flags.append(_flag("point_source", "the host is a point source in Legacy Surveys: compact galaxy, nucleus or star", "check"))
+    if _num(c, "neighbour_flux_frac_2re") > 0.2 or _num(c, "fracflux_r") > 0.5:
+        flags.append(_flag("blend", "neighbours' light overlaps the host's model (blend or shredded galaxy)", "check"))
+    if _num(c, "shape_r") > 20 or c.get("ref_cat") == "L3":
+        flags.append(_flag("large_galaxy", "large galaxy: catalogue model totals miss outer light and weight the centre", "check"))
+    if "folded_from_sep_arcsec" in c:
+        flags.append(_flag("folded", "the source at the position was a piece of a brighter galaxy: that galaxy was measured", "note"))
+    # prior domination: posterior 68 % width against the grid's own prior width
+    ratio = {}
+    for k in ("log_ssfr", "log_age_lw"):
+        pw = prior_w.get(k, np.nan)
+        ratio[k] = float((out[k + "_p84"] - out[k + "_p16"]) / pw) if pw > 0 else np.nan
+        out[k + "_prior_ratio"] = ratio[k]
+    g = {}
+    g["logm"] = "bad" if bad_all or nd < 3 else ("weak" if out["logm_p84"] - out["logm_p16"] > 0.5 else "ok")
+    g["log_sfr"] = "bad" if bad_all or agn else ("weak" if not ratio["log_ssfr"] <= WEAK_RATIO else "ok")
+    g["log_age_lw"] = "bad" if bad_all else ("weak" if not ratio["log_age_lw"] <= WEAK_RATIO else "ok")
+    if g["log_sfr"] == "weak":
+        flags.append(_flag("sfr_prior", f"the star-formation rate is mostly the prior's (posterior {ratio['log_ssfr']:.0%} of the prior width): add the UV, the infrared or a spectrum", "check"))
+    young = out.get("log_ssfr_p50", -99) > YOUNG_LIGHT[0]
+    if young:
+        flags.append(_flag("young_light", "young stars outshine the older ones (sSFR above 1e-9 / yr): the mass is often 0.2-0.5 dex low "
+                           "(GSWLC-X2 comparison); its systematic error includes this", "check"))
+    if g["log_age_lw"] == "weak":
+        flags.append(_flag("age_prior", f"the age is mostly the prior's (posterior {ratio['log_age_lw']:.0%} of the prior width)", "check"))
+    out["grade"] = g
+    for k, v in g.items():
+        out["grade_" + k] = v
+    if systematics:
+        reg = _regime(out, has_uv, z_cmb)
+        out["regime"] = "/".join(reg)
+        for k in GRADE_KEYS:
+            s = float(SYS[k][reg])
+            if k == "log_age_lw":
+                s = float(np.hypot(s, AGE_FAMILY_SHARE * out.get("family_age_dex", AGE_FAMILY_TYPICAL)))
+            if k == "logm" and young:
+                s = float(np.hypot(s, YOUNG_LIGHT[1]))
+            out[k + "_sys"] = s
+            md = out[k + "_p50"]
+            out[k + "_p16_tot"] = md - float(np.hypot(md - out[k + "_p16"], s))
+            out[k + "_p84_tot"] = md + float(np.hypot(out[k + "_p84"] - md, s))
+            out[k + "_p2.5_tot"] = md - float(np.hypot(md - out[k + "_p2.5"], 1.96 * s))
+            out[k + "_p97.5_tot"] = md + float(np.hypot(out[k + "_p97.5"] - md, 1.96 * s))
+    return out
+
+
+def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None, spec=None, n_sigma_limit=3.0, n_draws=2000, seed=0,
+        return_draws=False, g=None, n_sfh=3000, ir="auto", indices=None, sigma_kms=None, balmer="corrected", systematics=True, checks=None,
+        ml_check=True, z_prior_logm=None, prior="flat"):
+    """Fast Bayesian grid fit (no heavy dependency).  phot: Photometry, or a table with band, flux, err_total, status
+    ('ok' / 'limit'), limit, fit.  Returns a dict: <key>_p16/p50/p84 (and _p2.5/_p97.5) for OUT_KEYS (statistical only),
+    chi2_min, chi2_p, n_bands, ess (effective number of grid models; below ~20 the posterior is narrower than the grid can show),
+    p_passive (P(sSFR < 0.2 / t_U(z))), log_evidence, seconds; flags (list of dict(code, text, level), level
+    'bad' = do not use), grade = {logm, log_sfr, log_age_lw: 'ok' | 'weak' | 'bad'} (also grade_<key>), and with systematics
+    <key>_sys (dex) and <key>_p16_tot/_p84_tot/_p2.5_tot/_p97.5_tot for logm, log_sfr, log_age_lw (statistical + systematic in
+    quadrature; the statistical keys are unchanged).  systematics: True (default) = the SYS table by regime, plus for the age
+    the difference to a second fit with the other history family (family_age_dex, log_age_lw_p50_other_family; ~0.2 s more);
+    'table' = the table only; False = none.  With return_draws also a DataFrame of draws.
+
+    Likelihood: Gaussian in flux with err_total; a 'limit' row adds log Phi((n_sigma_limit x limit - model) / limit).
+    The amplitude (formed mass) is marginalised analytically with a prior flat in log mass.  Grid = GridSpec (the prior).
+    family: 'continuity' (Bagpipes' continuity prior, 3,000 drawn histories, the default) or 'delayed' (delayed-tau grid).
+    dust: 'calzetti' (Bagpipes' curve), 'kc13' (UV slope free, attenuation_curve) or 'auto' = kc13 when a GALEX band is
+    detected, else calzetti (without the UV the slope is only prior).  Overrides spec.dust.
+    ir: 'auto' (default; energy balance: each model's absorbed starlight against the dust luminosity from W4 or W3,
+    ir_luminosity: two-sided where measured, a ceiling where old stars or an AGN could make the mid-infrared, off for
+    W1 - W2 > 0.8), 'off', or dict(log_lir=..., err=..., mode='measured' | 'upper') for your own L_TIR (Lsun).
+    indices: dict name -> (value, err) of Dn4000, HdA, HgA, Hb, MgFe ([MgFe]') measured on a spectrum (spectral_indices, or
+    MPA-JHU galSpecIndx *_sub), multiplied in as Gaussians with INDEX_FLOOR added; the model indices come from the same SSPs
+    at native resolution (IndexGrid), Dn4000 reddened by the model's dust.  sigma_kms: the stellar velocity dispersion (None:
+    150 +- 75 km/s folded into the model error).  balmer: 'corrected' (Balmer indices have the emission removed) or 'drop'.
+    The spectrum must see the same light as the photometry: for a fibre spectrum fit fibre_photometry(); the age then
+    describes the fibre (the centre), not the galaxy.  z_prior_logm: the mass the Gallazzi+05 metallicity prior is read at
+    (default the fitted mass; give the galaxy's total mass for a fibre fit, since the relation is one of whole galaxies).
+    prior: 'flat' (the history family's own prior, the default) or 'population': the grid's prior on log sSFR is replaced by
+    GSWLC-X2's p(log sSFR | log M) (population_prior; z < 0.3, moved along the main sequence with Speagle+14 beyond its
+    median z).  It narrows sSFR where the data are weak (no UV) and pulls unusual galaxies (starbursts, post-starbursts,
+    the green valley) toward the common ones: see the lessons before using it for them.
+    checks: assemble()'s checks (taken from a Photometry automatically) for the aperture and AGN flags.
+    Ages: without indices a ranking (AGE_NOTE); log_age_lw_p16w / _p84w are the 68 % interval widened by AGE_WIDEN.
+    """
+    t0 = time.time()
+    g, spec = g or grid(), spec or GridSpec()
+    T = phot.table if isinstance(phot, Photometry) else pd.DataFrame(phot)
+    if checks is None and isinstance(phot, Photometry):
+        checks = phot.checks
+    use = T[T.band.isin(bands)] if bands is not None else T[T.fit.astype(bool)]
+    det = use[use.status == "ok"]
+    lim = use[use.status == "limit"]
+    z_cmb = z_hel if z_cmb is None else z_cmb
+    flags = []
+    out = {"n_bands": int(len(det)), "n_limits": int(len(lim)), "bands": ",".join(use.band), "flags": flags,
+           "grade": {k: "bad" for k in GRADE_KEYS}, **{"grade_" + k: "bad" for k in GRADE_KEYS}}
+    if "aperture" in use:
+        out["aperture"] = ",".join(sorted(set(use.aperture.astype(str))))
+    if len(det) < 3 or not (z_hel > 0 and z_cmb > 0):
+        flags.append(_flag("too_few_bands" if len(det) < 3 else "no_redshift", f"{len(det)} detected bands (3 needed)" if len(det) < 3 else "redshift must be > 0", "bad"))
+        return out
+    names = list(det.band) + list(lim.band)
+    if dust != "auto" or spec.dust != GridSpec.dust:
+        spec = GridSpec(**{**asdict(spec), "dust": spec.dust if dust == "auto" else dust})
+    else:
+        spec = GridSpec(**{**asdict(spec), "dust": "kc13" if det.band.str.startswith("galex").any() else "calzetti"})
+    has_uv = bool(det.band.str.startswith("galex").any())
+    f, s = det.flux.to_numpy(float), det.err_total.to_numpy(float)
+    sl = lim.limit.to_numpy(float)
+    W = g.band_matrix(names, z_hel) * (g.lam ** 2 / C_AA)[:, None]
+    dl = sky.COSMO.luminosity_mpc(z_cmb, z_hel) * MPC_CM
+    W *= (1 + z_hel) * LSUN_CGS / (4 * np.pi * dl ** 2) / 1e-29
+    tu = float(age_universe_gyr(z_hel))
+    if family == "delayed":
+        la = np.arange(np.log10(spec.min_age_gyr), np.log10(tu) + 1e-9, spec.dlog_age)
+        A, Tau = (x.ravel() for x in np.meshgrid(10 ** la, 10 ** np.asarray(spec.log_tau), indexing="ij"))
+        M = delayed_bins(A, Tau, g.edges)                                   # [n_sfh, n_age]
+        sfr_frac, age_mw = delayed_sfr_frac(A, Tau), delayed_mass_age(A, Tau)
+        extra = {"log_age_onset": np.log10(A), "log_tau": np.log10(Tau)}
+    elif family == "continuity":
+        M, sfr_frac, age_mw, _ = continuity_draws(round(tu, 2), n_sfh)
+        extra = {}
+    else:
+        raise ValueError("family: 'continuity' or 'delayed'")
+    av = np.asarray(spec.av, float)
+    dust = [(x, d) for d in (spec.delta if spec.dust == "kc13" else (0.0,)) for x in av]
+    curves = {d: attenuation_curve(g.lam, d) if spec.dust == "kc13" else g.kcal for d in {d for _, d in dust}}
+    atten = np.stack([10 ** (-0.4 * x * curves[d]) for x, d in dust])          # [n_dust, n_lam]
+    # infrared: dust luminosity
+    if ir in (None, False, "off"):
+        iri = dict(mode="off", reason="ir='off'")
+    elif isinstance(ir, dict):
+        iri = dict(mode=ir.get("mode", "measured"), log_lir=float(ir["log_lir"]), err=float(ir["err"]), band="given", reason="given")
+    elif ir == "auto":
+        iri = ir_luminosity(T, z_hel, z_cmb)
+    else:
+        raise ValueError("ir: 'auto', 'off' or dict(log_lir=, err=, mode=)")
+    out.update(ir_mode=iri["mode"], ir_band=iri.get("band", ""), log_lir_obs=iri.get("log_lir", np.nan), log_lir_err=iri.get("err", np.nan),
+               w1_w2_vega=iri.get("w1_w2_vega", np.nan))
+    if iri["mode"] == "off" and ir == "auto" and "AGN" in iri.get("reason", ""):
+        flags.append(_flag("ir_off_agn", iri["reason"], "check"))
+    use_ir = iri["mode"] in ("measured", "upper")
+    # spectral indices
+    idx = _index_terms(indices, balmer, flags)
+    if idx:
+        IG = index_grid()
+        sig_nodes = (sigma_kms,) if sigma_kms is not None and np.isfinite(sigma_kms) else (75.0, 225.0)
+        kd = np.array([[np.interp(w0, g.lam, curves[d]) for w0 in (3900.0, 4050.0)] for _, d in dust])
+        dnfac = 10 ** (-0.4 * np.array([x for x, _ in dust]) * (kd[:, 1] - kd[:, 0]))      # [n_dust]: reddening raises Dn4000
+    out["n_indices"] = len(idx)
+    if prior == "population":
+        PP = population_prior()
+        se = PP["lssfr_edges"]
+        lss_all = np.stack([np.log10(np.clip(sfr_frac / 1e8 / (M @ g.at_logz(lz)[1]), 1e-30, None)) for lz in spec.logz])
+        hg = np.bincount(_bin(lss_all.ravel(), se), minlength=len(se) - 1).astype(float) + 0.5
+        log_pgrid = np.log(hg / hg.sum() / (se[1] - se[0]))
+        flags.append(_flag("population_prior", "sSFR prior from GSWLC-X2 galaxies" + (" (beyond its redshifts: moved along the main sequence)" if z_hel > 0.3 else "")
+                           + ": unusual galaxies are pulled toward common ones", "note"))
+    elif prior != "flat":
+        raise ValueError("prior: 'flat' or 'population'")
+    nd = len(det)
+    LW, AMP, SA, CHI, LIVE, ALW, B_all, LDS, IDXM = [], [], [], [], [], [], [], [], []
+    for lz in spec.logz:                                                    # one metallicity at a time keeps memory small
+        ssp, live, Lr = g.at_logz(lz)
+        if spec.eta != 1.0:                                                 # birth clouds: stars younger than 10 Myr see eta x A_V
+            sspd = np.broadcast_to(ssp[None], (len(dust),) + ssp.shape) * atten[:, None, :]
+            sspd[:, g.age < 1e7] *= atten[:, None, :] ** (spec.eta - 1)
+        else:
+            sspd = ssp[None, :, :] * atten[:, None, :]
+        B = sspd @ W                                                        # [n_dust, n_age, n_band]: each SSP bin through dust and bands
+        F = np.einsum("sj,ajb->sab", M, B, optimize=True)                     # [n_sfh, n_dust, n_band] per Msun formed
+        a = np.einsum("sab,b->sa", F[..., :nd] ** 2, 1 / s ** 2)
+        bb = np.einsum("sab,b->sa", F[..., :nd], f / s ** 2)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            amp, sa = bb / a, 1 / np.sqrt(a)
+            chi2 = np.sum(f ** 2 / s ** 2) - bb ** 2 / a
+            lw = np.where(amp > 0, -0.5 * chi2 + np.log(sa / amp), -np.inf)
+            if len(lim):
+                lw = lw + np.sum(log_ndtr((n_sigma_limit * sl - amp[..., None] * F[..., nd:]) / sl), -1)
+            if spec.z_prior == "gallazzi05":
+                lw = lw + (_logz_prior_fast(lz, np.log10(np.where(amp > 0, amp, np.nan) * (M @ live)[:, None])) if z_prior_logm is None
+                           else float(logz_prior(lz, z_prior_logm)))
+            if prior == "population":
+                lss = np.log10(np.clip(sfr_frac / 1e8 / (M @ live), 1e-30, None))                         # [n_sfh]
+                lmm = np.log10(np.where(amp > 0, amp, 1.0) * (M @ live)[:, None])                         # [n_sfh, n_dust]
+                lse = lss[:, None] - ms_shift(lmm, z_hel, PP["z_ref"])
+                lw = lw + PP["log_density"][_bin(lmm, PP["logm_edges"]), _bin(lse, se)] - log_pgrid[_bin(lss, se)][:, None]
+            if use_ir:
+                LD = M @ ((ssp @ (g.lam * g.dlnlam)) [:, None] - (sspd @ (g.lam * g.dlnlam)).T)   # [n_sfh, n_dust] Lsun absorbed per Msun formed
+                lmod = np.log10(np.clip(amp * LD, 1e-30, None))
+                if iri["mode"] == "measured":
+                    v = iri["err"] ** 2 + (sa / np.where(amp > 0, amp, np.nan) / np.log(10)) ** 2
+                    lw = lw - 0.5 * (lmod - iri["log_lir"]) ** 2 / v - 0.5 * np.log(v / iri["err"] ** 2)
+                else:
+                    lw = lw + log_ndtr((iri["log_lir"] - lmod) / iri["err"])
+                LDS.append(LD)
+            if idx:
+                comps = [IG.composite(M, lz, sg) for sg in sig_nodes]
+                cm = {k: np.mean([c[k] for c in comps], 0) for k in comps[0]}
+                cu = {k: 0.5 * np.abs(comps[-1][k] - comps[0][k]) for k in comps[0]}
+                ci = 0.0
+                for k, val, err in idx:
+                    mk = cm[k][:, None] * (dnfac[None, :] if k == "Dn4000" else 1.0)
+                    ci = ci + (val - mk) ** 2 / (err ** 2 + (cu[k][:, None] * (dnfac[None, :] if k == "Dn4000" else 1.0)) ** 2)
+                lw = lw - 0.5 * ci
+                IDXM.append(cm)
+        LW.append(np.where(np.isfinite(lw), lw, -np.inf)); AMP.append(amp); SA.append(sa); CHI.append(np.where(amp > 0, chi2, np.nan))
+        LIVE.append(M @ live); ALW.append((M * Lr) @ g.age / (M @ Lr) / 1e9); B_all.append(B)
+    lw, amp, sa = np.stack(LW, 1), np.stack(AMP, 1), np.stack(SA, 1)          # [n_sfh, n_z, n_dust]
+    live, age_lw = np.stack(LIVE, 1), np.stack(ALW, 1)
+    mx = lw.max()
+    if not np.isfinite(mx):
+        out["error"] = "no model with a positive amplitude"
+        flags.append(_flag("no_model", "no model has a positive amplitude: the fluxes are not a galaxy's", "bad"))
+        return out
+    w = np.exp(lw - mx).ravel()
+    out["log_evidence"] = float(mx + np.log(w.sum()))
+    w /= w.sum()
+    out["ess"] = float(1 / np.sum(w ** 2))
+    out["chi2_min"] = float(np.nanmin(np.stack(CHI, 1)))
+    shape = lw.shape
+    rng = np.random.default_rng(seed)
+    k = rng.choice(w.size, n_draws, p=w)
+    i_s, i_z, i_a = np.unravel_index(k, shape)
+    ds = amp.ravel()[k] + sa.ravel()[k] * rng.standard_normal(n_draws)
+    ds = np.where(ds > 0, ds, amp.ravel()[k])
+    lm_f = np.log10(ds)
+    D = pd.DataFrame({"logm": lm_f + np.log10(live[i_s, i_z]), "logm_formed": lm_f, "log_age_mw": np.log10(age_mw[i_s]),
+                      "log_age_lw": np.log10(age_lw[i_s, i_z]), "av": np.array([dust[j][0] for j in i_a]), "dust_delta": np.array([dust[j][1] for j in i_a]),
+                      "logz": np.asarray(spec.logz)[i_z], **{k: v[i_s] for k, v in extra.items()}})
+    sfr = sfr_frac[i_s] * ds / 1e8
+    D["log_sfr"] = np.log10(np.clip(sfr, 1e-30, None))
+    if use_ir:
+        D["log_ldust"] = np.log10(np.clip(ds * np.stack(LDS, 1)[i_s, i_z, i_a], 1e-30, None))
+    if return_draws:
+        Fk = np.einsum("nj,njb->nb", M[i_s], np.stack(B_all)[i_z, i_a])
+        for j, b in enumerate(names):
+            D["flux_" + b] = ds * Fk[:, j]
+    D["log_ssfr"] = D.log_sfr - D.logm
+    out.update(_summ(D, OUT_KEYS + (("dust_delta",) if spec.dust == "kc13" else ()) + (("log_ldust",) if use_ir else ())))
+    out["p_passive"] = float(np.mean(D.log_ssfr < float(passive_threshold(z_hel))))
+    best = np.unravel_index(np.argmax(lw), shape)
+    out["model_flux_best"] = dict(zip(names, (amp[best] * (M[best[0]] @ B_all[best[1]][best[2]])).tolist()))
+    if idx:
+        out["index_model_best"] = {k: float(IDXM[best[1]][k][best[0]] * (dnfac[best[2]] if k == "Dn4000" else 1.0)) for k, _, _ in idx}
+        out["index_pull_best"] = {k: float((v - out["index_model_best"][k]) / e) for k, v, e in idx}
+    lo, md, hi = out["log_age_lw_p16"], out["log_age_lw_p50"], out["log_age_lw_p84"]
+    out["log_age_lw_p16w"], out["log_age_lw_p84w"] = md - AGE_WIDEN * (md - lo), md + AGE_WIDEN * (hi - md)
+    out["family"], out["dust"], out["prior"] = family, spec.dust, prior
+    # the grid's own prior widths of sSFR and light-weighted age (metallicity prior at the fitted mass)
+    pw = np.exp(np.stack([logz_prior(lz, out["logm_p50"]) for lz in spec.logz])) [None, :] * np.ones((len(M), 1))
+    with np.errstate(divide="ignore"):
+        pss = np.log10(np.clip(sfr_frac[:, None] / 1e8 / live, 1e-30, None))
+    prior_w = {}
+    for key, x in (("log_ssfr", pss), ("log_age_lw", np.log10(age_lw))):
+        q = _wtd_pct(x.ravel(), pw.ravel(), [16, 84])
+        prior_w[key] = float(q[1] - q[0])
+    if systematics is True and "logm_p50" in out:
+        o2 = fit(phot, z_hel, z_cmb, family="delayed" if family == "continuity" else "continuity", dust=spec.dust, bands=list(use.band), spec=spec,
+                 n_sigma_limit=n_sigma_limit, n_draws=500, seed=seed, g=g, n_sfh=n_sfh, ir=ir, indices=indices, sigma_kms=sigma_kms, balmer=balmer,
+                 systematics=False, checks=checks, ml_check=False, z_prior_logm=z_prior_logm, prior=prior)
+        if "log_age_lw_p50" in o2:
+            out["log_age_lw_p50_other_family"] = o2["log_age_lw_p50"]
+            out["family_age_dex"] = abs(out["log_age_lw_p50"] - o2["log_age_lw_p50"])
+    _assess(out, checks, T, det, z_hel, z_cmb, has_uv, prior_w, systematics, ml_check)
+    out["seconds"] = round(time.time() - t0, 3)
+    return (out, D) if return_draws else out
+
+
+def _summ(D, keys=OUT_KEYS):
+    o = {}
+    for c in keys:
+        p = np.nanpercentile(D[c].to_numpy(float), [2.5, 16, 50, 84, 97.5])
+        o.update({f"{c}_p2.5": p[0], f"{c}_p16": p[1], f"{c}_p50": p[2], f"{c}_p84": p[3], f"{c}_p97.5": p[4]})
+    return o
+
+
+def check_bands(phot, z_hel, z_cmb=None, pull_max=4.0, extra=("ps1_g", "ps1_r", "ps1_i", "ps1_z", "2mass_j", "2mass_h", "2mass_ks"), **kw):
+    """Leave-one-out pulls: refit without a band (its error made huge) and compare its flux with the prediction, in units
+    of hypot(err_total, the spread of the prediction over the posterior).  Fitted bands and the `extra` check bands that
+    were measured are tested.  The worst band beyond pull_max
+    is marked and left out, and the rest are tested again (one bad band otherwise drags its neighbours' pulls).  A suspect
+    band does not describe the same light as the others: aperture, blend, shredded UV total, AGN or a wrong match.
+    Returns a DataFrame band, flux, predicted, pred_sd, pull, suspect (last round; a suspect's pull is from its round)."""
+    T = (phot.table if isinstance(phot, Photometry) else pd.DataFrame(phot)).copy()
+    fitted = list(T[T.fit.astype(bool)].band)
+    test = list(T[(T.status == "ok") & (T.fit.astype(bool) | T.band.isin(extra))].band)
+    out, bad = {}, []
+    while True:
+        rows = {}
+        for b in [x for x in test if x not in bad]:
+            T2 = T.copy()
+            for x in bad + [b]:
+                T2.loc[T2.band == x, "err_total"] = 1e6 * max(abs(float(T.loc[T.band == x, "flux"].iloc[0])), 1.0)
+            r = fit(T2, z_hel, z_cmb, bands=sorted(set(fitted) | {b} | set(bad)), return_draws=True, **kw)
+            x = T[T.band == b].iloc[0]
+            if not isinstance(r, tuple):
+                rows[b] = dict(band=b, flux=x.flux, predicted=np.nan, pred_sd=np.nan, pull=np.nan, suspect=False)
+                continue
+            q = np.percentile(r[1]["flux_" + b], [16, 50, 84])
+            sd = 0.5 * (q[2] - q[0])
+            rows[b] = dict(band=b, flux=x.flux, predicted=q[1], pred_sd=sd, pull=(x.flux - q[1]) / np.hypot(x.err_total, sd), suspect=False)
+        out.update(rows)
+        worst = max(rows.values(), key=lambda d: abs(d["pull"]) if np.isfinite(d["pull"]) else -1, default=None)
+        if worst is None or not abs(worst["pull"]) > pull_max or len(test) - len(bad) <= 4:
+            break
+        worst["suspect"] = True
+        bad.append(worst["band"])
+    return pd.DataFrame(list(out.values()))
+
+
+# ------------------------------------------------------------------ star formation from the UV and 22 micron
+def sfr_uv_ir(phot, z_cmb, z_hel=None):
+    """log SFR (Msun/yr, Kroupa) from luminosities, no SED fit: FUV and NUV alone (no dust correction, Kennicutt & Evans 2012
+    log C 43.35 / 43.17), W4 alone (24 micron calibration, log C 42.69, W4's 22 micron taken as 24), and the hybrids
+    L_FUV + 3.89 L_24, L_NUV + 2.26 L_24 (Hao+11).  nu L_nu at the observed wavelength (no K correction; fine below z 0.1).
+    W4 in passive galaxies holds dust heated by old stars: an upper bound there.  nan where a band is missing or not > 0."""
+    T = phot.table if isinstance(phot, Photometry) else pd.DataFrame(phot)
+    dl = sky.COSMO.luminosity_mpc(z_cmb, z_hel) * MPC_CM
+
+    def L(band):
+        r = T[(T.band == band) & (T.status == "ok")]
+        if not len(r) or not r.flux.iloc[0] > 0:
+            return np.nan
+        return 4 * np.pi * dl ** 2 * (C_AA / (BANDS[band].lam_um * 1e4)) * r.flux.iloc[0] * 1e-29
+    lf, ln, l4 = L("galex_fuv"), L("galex_nuv"), L("wise_w4")
+    lg = lambda x: float(np.log10(x)) if np.isfinite(x) and x > 0 else np.nan
+    return dict(log_sfr_fuv=lg(lf) - 43.35, log_sfr_nuv=lg(ln) - 43.17, log_sfr_w4=lg(l4) - 42.69,
+                log_sfr_fuv_w4=lg(lf + 3.89 * l4) - 43.35, log_sfr_nuv_w4=lg(ln + 2.26 * l4) - 43.17)
+
+
+# ------------------------------------------------------------------ Bagpipes backend (optional)
+def continuity_bin_edges_myr(t_univ_gyr, n_log=4):
+    """Leja+19-style edges (Myr): 0, 30, 100, then n_log log-spaced edges to 0.85 t_univ, then t_univ (7 bins)."""
+    t = 1e3 * float(t_univ_gyr)
+    e = np.concatenate([[0.0, 30.0, 100.0], np.logspace(2, np.log10(0.85 * t), n_log + 1)[1:], [t]])
+    if np.any(np.diff(e) <= 0):
+        raise ValueError("non-increasing continuity bin edges")
+    return [float(x) for x in e]
+
+
+def bagpipes_instructions(z_hel, family="continuity", dust="flat", logu=-3.0):
+    """Bagpipes fit_instructions with checked settings: Calzetti A_V
+    U[0, 3] ('flat') or Exp(0.3) ('exp03'), eta 1, t_bc 10 Myr, nebular logU -3, Z log-uniform 0.05-2.5 Zsun, mass formed
+    10^6-10^13; 'continuity': 7 bins, Student-t (scale 0.3, df 2) on adjacent log SFR ratios; 'delayed': age 0.03 Gyr - t_U
+    (uniform), tau 0.1-15 Gyr (log).  Redshift fixed at z_hel."""
+    if family not in ("continuity", "delayed") or dust not in ("flat", "exp03"):
+        raise ValueError("family: continuity or delayed; dust: flat or exp03")
+    tu = float(age_universe_gyr(z_hel))
+    fi = {"redshift": float(z_hel), "t_bc": 0.01, "nebular": {"logU": float(logu)},
+          "dust": {"type": "Calzetti", "Av": (0.0, 3.0), "eta": 1.0} if dust == "flat" else
+          {"type": "Calzetti", "Av": (0.0, 3.0), "Av_prior": "exponential", "Av_prior_scale": 0.3, "eta": 1.0}}
+    met = (0.05, 2.5)
+    if family == "delayed":
+        fi["delayed"] = {"age": (0.03, round(tu, 4)), "tau": (0.1, 15.0), "tau_prior": "log_10", "massformed": (6.0, 13.0),
+                         "metallicity": met, "metallicity_prior": "log_10"}
+    else:
+        e = continuity_bin_edges_myr(tu)
+        c = {"massformed": (6.0, 13.0), "metallicity": met, "metallicity_prior": "log_10", "bin_edges": e}
+        for i in range(1, len(e) - 1):
+            c.update({f"dsfr{i}": (-10.0, 10.0), f"dsfr{i}_prior": "student_t", f"dsfr{i}_prior_scale": 0.3, f"dsfr{i}_prior_df": 2})
+        fi["continuity"] = c
+    return fi
+
+
+def bagpipes_filters(folder, bands, g=None):
+    """Write Bagpipes filter files (Angstrom, photon response) for `bands` into folder; returns their paths in order."""
+    g, folder = g or grid(), Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    out = []
+    for b in bands:
+        w, r = g.filter(BANDS[b].filt)
+        p = folder / f"{BANDS[b].filt}.dat"
+        np.savetxt(p, np.c_[w, r], fmt="%.4f %.6e")
+        out.append(str(p))
+    return out
+
+
+def fit_bagpipes(phot, z_hel, z_cmb=None, *, family="continuity", dust="flat", n_live=400, n_posterior=500, seed=0, workdir="bagpipes_run",
+                 run_id="host", bands=None, mass_norm_logsd=0.0, limits="drop"):
+    """Run Bagpipes (needs bagpipes + nautilus; heavy: ~3-7 min per galaxy on one core) with bagpipes_instructions.
+    Bagpipes has no censored likelihood.  limits='drop' (default) leaves 'limit' rows
+    out; 'zero' enters them as flux 0 +- the 1-sigma limit, a Gaussian penalty that pulls a galaxy with a shallow GALEX
+    non-detection to passive (one REAL case: log sSFR -9.8 -> -12.2, chi2 0.4 -> 22).  fit() treats limits properly
+    (censored).  Masses and SFR are moved
+    from Bagpipes' D_L(z_hel) to D_L = (1 + z_hel) D_M(z_cmb).  mass_norm_logsd: a band-common normalisation error (dex,
+    e.g. sga_measurements' norm_mag_err x 0.4) added to logm and log_sfr draws only.  Returns (summary dict, draws DataFrame)."""
+    try:
+        import bagpipes as pipes
+        from bagpipes.models.stellar_model import stellar
+        from bagpipes import config as bcfg
+    except ImportError as e:
+        raise ImportError("fit_bagpipes needs bagpipes and nautilus-sampler (pip install bagpipes nautilus-sampler); "
+                          "use fit() for the fast grid") from e
+    import os
+    T = phot.table if isinstance(phot, Photometry) else pd.DataFrame(phot)
+    use = T[T.band.isin(bands)] if bands is not None else T[T.fit.astype(bool)]
+    use = use[use.status.isin(["ok", "limit"] if limits == "zero" else ["ok"])]
+    if (use.status == "ok").sum() < 4:
+        raise ValueError("fewer than four detected fit bands")
+    z_cmb = z_hel if z_cmb is None else z_cmb
+    work = Path(workdir).resolve()
+    filt = bagpipes_filters(work / "filters", list(use.band))
+    data = np.c_[np.where(use.status == "ok", use.flux, 0.0), np.where(use.status == "ok", use.err_total, use.limit)]
+    galaxy = pipes.galaxy(run_id, lambda _id: data, spectrum_exists=False, filt_list=filt, phot_units="mujy")
+    fi = bagpipes_instructions(z_hel, family, dust)
+    for sub in ("pipes/plots/r", "pipes/posterior/r", "pipes/cats", "pipes/pdfs/r"):
+        (work / sub).mkdir(parents=True, exist_ok=True)
+    cwd = os.getcwd()
+    np.random.seed(seed)
+    pipes.utils.working_dir = str(work)
+    os.chdir(work)
+    try:
+        t0 = time.time()
+        ft = pipes.fit(galaxy, fi, run="r", n_posterior=n_posterior)
+        ft.fit(verbose=False, n_live=n_live, sampler="nautilus", use_MPI=False, pool=1)
+        wall = time.time() - t0
+        rows = np.array(ft.posterior.samples2d)
+        rf = grid().filter("sdss2010-r")
+        rw = np.arange(rf[0][0] - 50, rf[0][-1] + 50, 5.0)
+        Lr = np.einsum("lza,l->za", stellar(rw).grid * np.interp(rw, rf[0], rf[1], 0, 0)[:, None, None] * rw[:, None, None], np.gradient(rw))
+        dmass = 2 * np.log10(sky.COSMO.comoving_mpc(z_cmb) / sky.COSMO.comoving_mpc(z_hel))
+        D = {k: np.zeros(len(rows)) for k in ("logm", "logm_formed", "log_age_mw", "log_age_lw", "log_sfr", "log_ssfr", "av", "logz", "chi2")}
+        ft.fitted_model._update_model_components(rows[0])
+        mg = pipes.model_galaxy(ft.fitted_model.model_components, filt_list=filt)
+        obs, err = galaxy.photometry[:, 1], galaxy.photometry[:, 2]
+        for i, r in enumerate(rows):
+            ft.fitted_model._update_model_components(r)
+            mg.update(ft.fitted_model.model_components)
+            h = mg.sfh
+            D["logm"][i], D["logm_formed"][i] = h.stellar_mass + dmass, h.formed_mass + dmass
+            D["log_age_mw"][i] = np.log10(h.mass_weighted_age)
+            wl = h.ceh.grid * Lr
+            D["log_age_lw"][i] = np.log10((wl.sum(0) * bcfg.age_sampling).sum() / wl.sum() / 1e9)
+            D["log_sfr"][i] = np.log10(h.sfr) + dmass if h.sfr > 0 else -99.0
+            D["log_ssfr"][i] = h.ssfr if np.isfinite(h.ssfr) else -20.0
+            mc = ft.fitted_model.model_components
+            D["av"][i], D["logz"][i] = mc["dust"]["Av"], np.log10(mc[family]["metallicity"])
+            D["chi2"][i] = float(np.sum((obs - mg.photometry) ** 2 / err ** 2))
+        if mass_norm_logsd > 0:
+            j = np.random.default_rng(seed + 7).normal(0, mass_norm_logsd, len(rows))
+            D["logm"] += j; D["logm_formed"] += j; D["log_sfr"] += j
+        D = pd.DataFrame(D)
+        D["log_ssfr"] = np.maximum(D.log_ssfr, -20.0)
+        out = dict(_summ(D), chi2_min=float(D.chi2.min()), n_bands=int((use.status == "ok").sum()), seconds=round(wall, 1), family=family, dust=dust,
+                   n_live=n_live, seed=seed, distance_log_mass_shift=float(dmass), bagpipes=getattr(pipes, "__version__", "unknown"),
+                   p_passive=float(np.mean(D.log_ssfr < passive_threshold(z_hel))), instructions=json.dumps(fi, default=str))
+        return out, D
+    finally:
+        os.chdir(cwd)

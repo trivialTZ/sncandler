@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 710 192" width="710" height="192" role="img" aria-label="sncandler logo (light)">
+  <defs>
+    <radialGradient id="bg-l" cx="50%" cy="44%" r="58%">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="65%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#070B14"/>
+    </radialGradient>
+    <radialGradient id="halo-l" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FEF9C3" stop-opacity="0.95"/>
+      <stop offset="30%" stop-color="#F59E0B" stop-opacity="0.52"/>
+      <stop offset="68%" stop-color="#D97706" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#D97706" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gal-l" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#93C5FD"/>
+      <stop offset="50%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="lc-l" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.05"/>
+      <stop offset="28%" stop-color="#93C5FD" stop-opacity="0.55"/>
+      <stop offset="48%" stop-color="#FBBF24" stop-opacity="0.92"/>
+      <stop offset="72%" stop-color="#F59E0B" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#60A5FA" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="taper-l" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="45%" stop-color="#E2E8F0"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="taper-glow-l" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="flame-l" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFBEB"/>
+      <stop offset="48%" stop-color="#FDE047"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="accent-l" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Emblem badge -->
+  <g transform="translate(14 11) scale(0.665)">
+    <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg-l)"/>
+    <rect x="9.5" y="9.5" width="237" height="237" rx="50.5" fill="none" stroke="#334155" stroke-width="1.5" stroke-opacity="0.75"/>
+    <circle cx="52" cy="64" r="1.4" fill="#CBD5E1" opacity="0.55"/>
+    <circle cx="204" cy="56" r="1.7" fill="#E2E8F0" opacity="0.65"/>
+    <circle cx="194" cy="196" r="1.3" fill="#93C5FD" opacity="0.50"/>
+    <circle cx="60" cy="194" r="1.2" fill="#FDE68A" opacity="0.45"/>
+    <circle cx="128" cy="128" r="88" fill="none" stroke="#64748B" stroke-width="1.4" stroke-dasharray="3 5.5" opacity="0.55"/>
+    <g stroke="#94A3B8" stroke-width="2.2" stroke-linecap="round" opacity="0.75">
+      <line x1="128" y1="30" x2="128" y2="40"/>
+      <line x1="128" y1="216" x2="128" y2="226"/>
+      <line x1="30" y1="128" x2="40" y2="128"/>
+      <line x1="216" y1="128" x2="226" y2="128"/>
+    </g>
+    <path d="M 38 192 C 66 190, 82 178, 96 144 C 107 118, 117 104, 128 104 C 141 104, 151 124, 163 142 C 172 155, 180 150, 188 158 C 198 168, 208 178, 220 184"
+          fill="none" stroke="url(#lc-l)" stroke-width="2.3" stroke-linecap="round"/>
+    <g transform="translate(128 164) rotate(-17)">
+      <ellipse cx="0" cy="0" rx="68" ry="22" fill="#3B82F6" fill-opacity="0.10" stroke="url(#gal-l)" stroke-width="2.4" stroke-opacity="0.88"/>
+      <ellipse cx="0" cy="0" rx="45" ry="14.5" fill="#60A5FA" fill-opacity="0.13" stroke="#93C5FD" stroke-width="1.5" stroke-opacity="0.74"/>
+      <ellipse cx="0" cy="0" rx="21" ry="7.2" fill="#BFDBFE" fill-opacity="0.28"/>
+      <ellipse cx="0" cy="0" rx="9" ry="3.4" fill="#EFF6FF" fill-opacity="0.80"/>
+    </g>
+    <path d="M 122 161 L 123.8 113 Q 128 111 132.2 113 L 134 161 Q 128 165.5 122 161 Z" fill="url(#taper-l)"/>
+    <path d="M 123.8 113 Q 128 111 132.2 113 L 132.7 127 L 123.3 127 Z" fill="url(#taper-glow-l)"/>
+    <ellipse cx="128" cy="113" rx="4.2" ry="1.35" fill="#FEF3C7" opacity="0.88"/>
+    <line x1="128" y1="112" x2="128" y2="105" stroke="#D97706" stroke-width="1.8" stroke-linecap="round"/>
+    <circle cx="128" cy="82" r="44" fill="url(#halo-l)"/>
+    <path d="M 128 45 L 131.8 77.5 L 164 82 L 131.8 86.5 L 128 104 L 124.2 86.5 L 92 82 L 124.2 77.5 Z" fill="url(#flame-l)"/>
+    <path d="M 112 66 L 128 79 L 144 66 L 131 82 L 144 96 L 128 85 L 112 96 L 125 82 Z" fill="#FEF08A" opacity="0.62"/>
+    <circle cx="128" cy="82" r="5.5" fill="#FFFFFF"/>
+  </g>
+
+  <!-- Wordmark -->
+  <text x="208" y="104" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="68" font-weight="700" letter-spacing="-2.2">
+    <tspan fill="#D97706">sn</tspan><tspan fill="#0F172A">candler</tspan>
+  </text>
+
+  <!-- Accent bar -->
+  <rect x="210" y="120" width="142" height="3" rx="1.5" fill="url(#accent-l)"/>
+
+  <!-- Tagline -->
+  <text x="210" y="152" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18.5" font-weight="400" fill="#475569" letter-spacing="0.1">
+    Type Ia supernovae &amp; host galaxies, held up to the light
+  </text>
+</svg>

@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+# own paths and unreleased data stay outside the repository (~/.config/sncandler)
+sources_private.tsv
+private/
+*.part
+# templates we may not pass on (sedgrids.py fetches them); a local link may stand here for old scripts
+ssp_bc03_*
+index_bc03_*
+templates_eazy_*
+spectra_*_9.0.npz

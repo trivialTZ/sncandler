@@ -1,0 +1,105 @@
+"""Offline tests of labels: the family map, years in designations, merging with reasons, agreement tables.
+The label strings are the forms real sources use (TNS, WISeREP, ZTF DR2, survey expert types); the supernova names and
+the label sets of the merge / compare cases are SYNTHETIC.  Run: python -m pytest -q tests/test_labels.py
+
+Choices: a Ca-rich label that is not an Ia ('SN Ib-Ca-rich') is non-Ia; '09dc' counts as 03fg (super-Chandrasekhar); 'SN Ien' is
+non-Ia; 'norm' is normal; the TNS class 'Galaxy' (the transient was a galaxy) is non-Ia; 'Gal-E' templates give None.
+"""
+import sys, unittest
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import pandas as pd
+from sncandler import labels as L
+
+TABLE = {
+    "SN Ia": "normal", "Ia": "normal", "snia-cosmo": "normal", "norm": "normal", "Ia-norm": "normal", "norm/04gs": "normal", "Norm=Y": "normal",
+    "SN Ia-91T-like": "91T", "91t": "91T", "99aa": "91T", "norm/99aa": "91T", "99aa/91t": "91T", "Ia-91T": "91T",
+    "SN Ia-91bg-like": "91bg", "91bg/86G": "91bg", "Ia-91bg": "91bg",
+    "SN Iax[02cx-like]": "Iax", "iax": "Iax", "Ia-02cx": "Iax",
+    "SN Ia-SC": "03fg", "03fg": "03fg", "Ia-03fg": "03fg", "SN Ia-09dc-like": "03fg",
+    "SN Ia-CSM": "CSM", "csm": "CSM", "Ia-csm": "CSM",
+    "SN Ia-pec": "pec", "02es": "pec", "18byg": "pec", "00cx": "pec", "19yvq": "pec", "SN Ia-Ca-rich": "pec", "Norm=N": "pec",
+    "SN II": "non-Ia", "SN IIn": "non-Ia", "SN Ic-BL": "non-Ia", "SLSN-I": "non-Ia", "TDE": "non-Ia", "TDE-H-He": "non-Ia", "IIn-pec": "non-Ia",
+    "Ic-norm": "non-Ia", "SN Ib-Ca-rich": "non-Ia", "SN Ien": "non-Ia", "NA/Unknown": None, "Galaxy": "non-Ia", "AGN": "non-Ia", "Nova": "non-Ia", "Other": "non-Ia", "SN I-faint": "non-Ia",
+    "SN": "unknown", "SN I": "unknown", "SN Ia?": "unknown", "Ia?": "unknown",
+    "": None, "unclassified": None, "Computed-Ia": None, "Computed-IIP": None, "Gal-E": None, "Gal-Sc": None, None: None, float("nan"): None,
+}
+
+
+class Family(unittest.TestCase):
+    def test_table(self):
+        bad = {k: (L.family(k), v) for k, v in TABLE.items() if L.family(k) != v}
+        self.assertEqual(bad, {})
+
+    def test_plain_kept_apart_and_spacing(self):
+        self.assertEqual([L.family(x, plain="Ia") for x in ("SN Ia", "  sn   ia ", "snia-cosmo", "Ia-norm")], ["Ia", "Ia", "Ia", "normal"])
+        self.assertEqual(L.family("SN Ia (phot)"), "normal")
+        self.assertTrue(L.REMOVE.isdisjoint({"normal", "91T", "unknown"}))
+
+    def test_years(self):
+        cases = {"SN 2019abc": {2019}, "AT2026anrn": {2026}, "ZTF18aaqcozd": {2018}, "PS1-13ab": {2013}, "PS15bwh": {2015}, "ASASSN-14lp": {2014},
+                 "iPTF13ebh": {2013}, "SNF20080514-002": {2008}, "LSQ12gdj": {2012}, "1999ac": {1999}, "DES14X3taz": {2014}, "M101": set(), "foo": set()}
+        self.assertEqual({k: L.years_of(k, pivot=26) for k in cases}, cases)
+        self.assertEqual(L.years_of("19abc", pivot=26), {2019})
+        self.assertEqual(L.years_of("27abc", pivot=26), {1927})
+        self.assertEqual([L.year_test({2019}, {2020}), L.year_test({2016}, {2019}), L.year_test(set(), {2019}), L.year_test({2019}, set())],
+                         ["ok", "mismatch", "no_record_year", "no_sn_year"])
+
+
+class Merge(unittest.TestCase):
+    """SYNTHETIC label sets for one supernova."""
+    def test_subtype_wins_over_plain_and_rule_a(self):
+        m = L.merge(["SN Ia", "91bg"], sources=["TNS", "ZTF DR2"], names=["2019abc", "ZTF19aaaaaaa"], sn_names=["SN 2019abc", "ZTF19aaaaaaa"])
+        self.assertEqual((m["family"], m["remove"], m["conflict"], m["subtype_given"]), ("91bg", True, False, True))
+        self.assertIn("year agrees", m["reason"])
+
+    def test_position_and_wrong_year_never_count(self):
+        m = L.merge(["SN Ia", "SN II", "SN Ia-91bg-like"], sources=["TNS", "TNS", "WISeREP"], names=["2019abc", "2019abd", "2009xyz"],
+                    match=["name", "position", "alias"], sn_names=["2019abc"])
+        self.assertEqual((m["family"], m["remove"]), ("normal", False))
+        self.assertEqual(sorted(r["why"][:12] for r in m["ignored"]), ["matched by p", "record 2009x"])
+
+    def test_no_year_uses_dates(self):
+        m = L.merge(["SN Ia-pec"], sources=["X"], names=["M101-SN"], mjd=[55000.0], sn_names=["SN 2011fe"], sn_mjd=55800.0)
+        self.assertIsNone(m["family"])
+        m = L.merge(["SN Ia-pec"], sources=["X"], names=["M101-SN"], mjd=[55790.0], sn_names=["SN 2011fe"], sn_mjd=55800.0)
+        self.assertEqual(m["family"], "pec")
+
+    def test_conflict_photometric_computed_prefer(self):
+        m = L.merge(["norm", "SN Ia-91T-like"], sources=["ZTF DR2", "TNS"])
+        self.assertEqual((m["family"], m["remove"], m["flag_91T"]), ("conflict", False, True))
+        m = L.merge(["SN Ia", "SN II"], sources=["A", "B"])
+        self.assertEqual((m["family"], m["remove"]), ("conflict", True))
+        m = L.merge(["SN Ia", "SN II", "Computed-IIP"], sources=["spec", "phot", "WISeREP"], kinds=["spec", "phot", "spec"])
+        self.assertEqual((m["family"], len(m["photometric"]), len(m["ignored"])), ("normal", 1, 1))
+        m = L.merge(["Ia-norm", "SN Ia-91bg-like"], sources=["OWN", "TNS"], prefer=["OWN"])
+        self.assertEqual((m["family"], m["remove"], [r["source"] for r in m["beside"]]), ("normal", False, ["TNS"]))
+        self.assertEqual(L.merge(["SN", "SN Ia?"])["family"], "unknown")
+        self.assertIsNone(L.merge([])["family"])
+
+
+class Compare(unittest.TestCase):
+    def test_missing_family_on_either_side(self):
+        a = pd.Series(["91bg", pd.NA, "SN Ia", None, "SN Ia?"], dtype="string")
+        b = pd.Series([None, "91T", "unclassified", pd.NA, "SN Ia"], dtype="string")
+        result = L.compare(a, b)
+        self.assertEqual(result["rows"].category.tolist(), ["no_label"] * len(a))
+        self.assertTrue(result["disagreements"].empty)
+        self.assertEqual(result["by_family"].no_label.sum(), len(a))
+
+    def test_categories(self):
+        a = pd.Series({"s1": "norm", "s2": "91t", "s3": "91bg", "s4": "norm", "s5": "csm", "s6": None, "s7": "norm"})       # SYNTHETIC
+        b = pd.Series({"s1": "SN Ia", "s2": "SN Ia-91T-like", "s3": "SN Ia", "s4": "SN Ia-91T-like", "s5": "SN IIn", "s6": "SN Ia", "s8": "SN Ia"})
+        r = L.compare(a, b, names=("DR2", "TNS"))
+        self.assertEqual(r["n"], 6)
+        self.assertEqual(dict(r["rows"].category), dict(s1="plain_vs_subtype", s2="same", s3="plain_vs_subtype", s4="differ", s5="differ", s6="no_label"))
+        by = r["by_family"]
+        self.assertEqual(by.loc["normal", "n"], 2)
+        self.assertEqual(by.loc["91T", "agree"], 1.0)
+        self.assertEqual((by.loc["normal", "agree"], by.loc["normal", "consistent"]), (0.0, 0.5))
+        self.assertEqual(sorted(r["disagreements"].index), ["s4", "s5"])
+        self.assertEqual(r["table"].loc["normal", "Ia (no subtype)"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,279 @@
+"""Offline tests of hostcard (sncandler host): which Dossier keys it writes, how grades and failed archives are handled.
+Every archive reply, photometry table, fit result and spectrum row here is SYNTHETIC; nothing is fetched.
+Run: python -m unittest tests/test_hostcard.py"""
+import io, os, sys, tempfile, unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import numpy as np, pandas as pd
+from sncandler import cli, dossier as D, hostcard as HC, hostsed, hostspectra as HSP, query as Q
+from test_dossier import fake_fetch
+
+
+def phot(method="catalogue", bad=False, flags=(), bands=("galex_nuv", "decam_g", "decam_r", "decam_z", "wise_w1"), host=None):
+    """SYNTHETIC hostsed.Photometry: five bands of 100 microJy."""
+    t = pd.DataFrame(dict(band=list(bands), flux=100.0, err_total=5.0, status="ok", fit=True, source="SYNTHETIC"))
+    checks = dict(flags=list(flags), warnings=[], aperture_arcsec=60.0)
+    if method == "bigphot":
+        checks.update(method="bigphot", bad=bad)
+    return hostsed.Photometry(t, [], checks, dict(host or {}))
+
+
+def fit(logm=10.4, sfr=0.1, grades=("ok", "ok", "ok"), flags=(), p_passive=0.1):
+    """SYNTHETIC hostsed.fit result."""
+    o = dict(n_bands=5, chi2_min=3.0, chi2_p=0.5, flags=list(flags), p_passive=p_passive)
+    for k, v, w in (("logm", logm, 0.1), ("log_sfr", sfr, 0.3), ("log_ssfr", sfr - logm, 0.3), ("log_age_lw", 0.6, 0.2)):
+        o.update({f"{k}_p50": v, f"{k}_p16": v - w, f"{k}_p84": v + w, f"{k}_p16_tot": v - 1.5 * w, f"{k}_p84_tot": v + 1.5 * w})
+    o.update(grade_logm=grades[0], grade_log_sfr=grades[1], grade_log_age_lw=grades[2])
+    return o
+
+
+TRACTOR = dict(ls_id=7, ra=10.0, dec=20.0, type="EXP", shape_r=4.0, shape_e1=0.2, shape_e2=0.0, sersic=1.0, release=10000,
+               **{f"flux_{b}": f for b, f in zip("griz", (60.0, 100.0, 120.0, 140.0))}, flux_w1=90.0,
+               **{f"flux_ivar_{b}": 100.0 for b in ("g", "r", "i", "z", "w1")}, **{f"mw_transmission_{b}": 0.95 for b in ("g", "r", "i", "z", "w1")},
+               **{f"nobs_{b}": 3 for b in ("g", "r", "i", "z", "w1")})
+
+
+def found_host():
+    """The dict dossier._host returns, with a SYNTHETIC Legacy Surveys row for the host."""
+    h = SimpleNamespace(ra=10.0, dec=20.0, name="SYNTHETIC host", catalog="LS", source_id=7, zspec=np.nan, zspec_src="", zspec_state="", voters=["DLR"])
+    return dict(decision=SimpleNamespace(host=h, klass="firm"), tables={"ls": pd.DataFrame([TRACTOR])}, klass="firm", zspec=None, zspec_err=None, state="", src="")
+
+
+class Env(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {"SNCANDLER_CACHE": self.tmp.name, "SNCANDLER_SFD": "", "SNCANDLER_TEMPLATES": ""})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def body(self, p, o, hd=None, sn=(10.001, 20.001), mode="standard", uvir=None):
+        d = D.Dossier("SYNTHETIC")
+        uv = dict(log_sfr_fuv_w4=np.nan, log_sfr_nuv_w4=np.nan) if uvir is None else dict(log_sfr_fuv_w4=uvir, log_sfr_nuv_w4=np.nan)
+        ass = mock.Mock(return_value=p) if not isinstance(p, Exception) else mock.Mock(side_effect=p)
+        with mock.patch.object(hostsed, "assemble", ass), mock.patch.object(hostsed, "fit", mock.Mock(return_value=o)), \
+                mock.patch.object(hostsed, "sfr_uv_ir", mock.Mock(return_value=uv)):
+            HC.body(d, hd or HC.given_host(10.0, 20.0), sn[0] if sn else None, sn[1] if sn else None, 0.03, 0.031, 0.3, mode)
+        return d, ass
+
+
+class Body(Env):
+    def test_good_fit_gives_values_with_total_errors(self):
+        d, _ = self.body(phot(), fit())
+        self.assertAlmostEqual(d.get("host_logm"), 10.4)
+        self.assertAlmostEqual(d.err("host_logm"), 0.15)                 # half of the 16-84 % interval with systematics
+        self.assertGreater(d.get("host_p_logm_above_10"), 0.95)
+        self.assertEqual(d.get("host_logm_grade"), "ok")
+        self.assertAlmostEqual(d.get("host_log_ssfr"), -10.3)
+        self.assertEqual(d.get("host_photometry"), "catalogues")
+        self.assertIn("decam_r", d.get("host_bands"))
+
+    def test_bad_grade_is_never_written_under_its_own_key(self):
+        f = [dict(code="mass_out_of_range", text="log M = 4.9 is outside 6-12.5", level="bad")]
+        d, _ = self.body(phot(), fit(logm=4.9, grades=("bad", "bad", "bad"), flags=f))
+        for k in ("host_logm", "host_log_sfr", "host_log_age_lw", "host_p_logm_above_10", "host_log_ssfr", "v_esc_sn"):
+            self.assertNotIn(k, d.values)
+        self.assertAlmostEqual(d.get("host_logm_rejected"), 4.9)
+        self.assertIn("NOT usable", d.values["host_logm_rejected"]["note"])
+        self.assertEqual(d.get("host_logm_grade"), "bad")
+        self.assertTrue(any("outside" in n for n in d.notes))
+        self.assertNotIn("host_logm", d.row())                           # a table read by key cannot pick the number up
+        self.assertIn("host_logm_rejected", d.row())
+
+    def test_weak_grade_keeps_the_value_and_says_why(self):
+        f = [dict(code="sfr_prior", text="the star-formation rate is mostly the prior's", level="check")]
+        d, _ = self.body(phot(), fit(grades=("ok", "weak", "ok"), flags=f))
+        self.assertEqual(d.get("host_log_sfr_grade"), "weak")
+        self.assertIn("grade weak", d.values["host_log_sfr"]["note"])
+
+    def test_dusty_starburst_uv_ir_disagreement_downgrades_the_fit(self):
+        d, _ = self.body(phot(), fit(sfr=-0.1), uvir=0.8)                # SYNTHETIC M82-like case: fit -0.1, FUV + 22 micron +0.8
+        self.assertAlmostEqual(d.get("host_log_sfr_uvir"), 0.8)
+        self.assertEqual(d.get("host_log_sfr_grade"), "weak")
+        self.assertIn("prefer host_log_sfr_uvir", d.values["host_log_sfr"]["note"])
+        d, _ = self.body(phot(), fit(sfr=-2.5, p_passive=0.95), uvir=-0.5)          # passive: the infrared is an upper bound, no downgrade
+        self.assertEqual(d.get("host_log_sfr_grade"), "ok")
+        self.assertIn("UPPER bound", d.values["host_log_sfr_uvir"]["note"])
+
+    def test_large_galaxy_that_cannot_be_measured_gives_no_number(self):
+        f = [dict(code="inside_larger_galaxy", text="NGC 5195 lies inside the D25 ellipse of M51", level="bad")]
+        p = phot("bigphot", bad=True, flags=f, host=dict(name="NGC 5195", a25_arcsec=170.0, size_source="SYNTHETIC"))
+        d, _ = self.body(p, fit())
+        self.assertNotIn("host_logm", d.values)
+        self.assertNotIn("host_logm_rejected", d.values)
+        self.assertEqual(d.get("host_logm_grade"), "bad")
+        self.assertEqual(d.get("host_photometry"), "images")
+        self.assertTrue(any("NOT given" in n and "M51" in n for n in d.notes))
+
+    def test_large_galaxy_uses_its_distance_and_image_size(self):
+        g = dict(name="SYNTHETIC big", ra=10.0, dec=20.0, a25_arcsec=120.0, q=0.5, pa_deg=30.0, size_source="SYNTHETIC", r50_r_arcsec=40.0, r50_r_err=2.0,
+                 distance=dict(mpc=20.0, err_mpc=1.0, mu=31.505, mu_err=0.11, source="SYNTHETIC ladder", kind="ladder", note=""))
+        d = D.Dossier("SYNTHETIC")
+        from sncandler import bigphot
+        with mock.patch.object(hostsed, "assemble", mock.Mock(return_value=phot("bigphot", host=g))), mock.patch.object(bigphot, "fit", mock.Mock(return_value=fit())) as bf, \
+                mock.patch.object(hostsed, "sfr_uv_ir", mock.Mock(return_value={})):
+            HC.body(d, HC.given_host(10.0, 20.0), 10.005, 20.0, 0.0045, 0.0050, 0.3)
+        self.assertEqual(bf.call_args[0][2]["kind"], "ladder")           # fitted at the measured distance
+        self.assertAlmostEqual(d.get("host_distance_mpc"), 20.0)
+        self.assertAlmostEqual(d.get("host_re_arcsec"), 40.0)
+        self.assertAlmostEqual(d.get("host_re_kpc"), 40.0 * 20.0e3 / 206265 / (1 + 0.0045) ** 2, delta=0.15)       # kpc at the distance, not at z
+        self.assertEqual(d.get("host_size_source"), "images")
+        self.assertIn("sn_d_dlr", d.values)
+
+    def test_archives_down_falls_back_to_the_catalogue_row(self):
+        d, _ = self.body(Q.SourceDown("SIMULATED outage"), fit(), hd=found_host())
+        self.assertTrue(any(a["status"] == D.FAILED and a["service"] == "host photometry" for a in d.asked))
+        self.assertEqual(d.get("host_logm_grade"), "weak")               # a colour mass stands in, marked weak
+        self.assertIn("host_logm", d.values)
+        self.assertIn("Taylor+11", d.values["host_logm"]["note"])
+        self.assertAlmostEqual(d.get("host_re_arcsec"), 4.0)             # size from the catalogue row all the same
+
+    def test_quick_mode_asks_no_photometry_archive(self):
+        d, ass = self.body(phot(), fit(), hd=found_host(), mode="quick")
+        ass.assert_not_called()
+        self.assertIn("host_logm", d.values)
+        self.assertIn("host_logm_colour", d.values)
+        self.assertIn("sn_d_dlr", d.values)
+
+    def test_galaxy_alone_has_no_supernova_site(self):
+        d, _ = self.body(phot(host=dict(TRACTOR)), fit(), sn=None)
+        self.assertIn("host_re_kpc", d.values)
+        for k in ("sn_d_dlr", "sn_r_kpc", "v_esc_sn"):
+            self.assertNotIn(k, d.values)
+
+    def test_colour_mass_far_from_the_fit_is_said(self):
+        d, _ = self.body(phot(), fit(logm=11.6), hd=found_host())
+        self.assertTrue(any("differ by more than 0.5 dex" in n for n in d.notes))
+
+
+def spec_rows():
+    """SYNTHETIC hostspectra.search / measure / combine replies: an SDSS fibre at the host's z and a DESI one of another object."""
+    s = pd.DataFrame([dict(survey="SDSS", release="DR17", kind="fibre", id="spec-1", ra=10.0, dec=20.0, sep_arcsec=0.1, sep_sn_arcsec=4.0, aperture_arcsec=1.5, snr=20.0,
+                           z=0.0301, z_ok=True, flux_calibrated=True, size_mb=0.2, covers_centre=True, covers_sn=False),
+                      dict(survey="DESI", release="DR1", kind="fibre", id="desi-2", ra=10.0003, dec=20.0, sep_arcsec=1.1, sep_sn_arcsec=4.5, aperture_arcsec=0.75, snr=8.0,
+                           z=0.2100, z_ok=True, flux_calibrated=True, size_mb=0.1, covers_centre=True, covers_sn=False),
+                      dict(survey="MaNGA", release="DR17", kind="ifu", id="8000-12701", ra=10.0, dec=20.0, sep_arcsec=0.2, sep_sn_arcsec=4.0, aperture_arcsec=16.0, snr=np.nan,
+                           z=0.0301, z_ok=True, flux_calibrated=True, size_mb=200.0, covers_centre=True, covers_sn=True)])
+    s.attrs.update(down={"LAMOST": "SIMULATED outage"}, asked=["SDSS", "DESI", "LAMOST", "MaNGA", "MUSE"])
+    m = pd.DataFrame([dict(survey="SDSS", id="spec-1", kind="fibre", ra=10.0, dec=20.0, z=0.0301, aperture_arcsec=1.5, snr_per_A=20.0, represents="centre", flux_calibrated=True,
+                           continuum_method="nnls", bpt="SF", whan="SF", ew_ha=25.0, ew_ha_err=1.0, dn4000=1.3, dn4000_err=0.02, sep_sn_arcsec=4.0, **{"class": "star-forming"}),
+                      dict(survey="DESI", id="desi-2", kind="fibre", ra=10.0003, dec=20.0, z=0.2100, aperture_arcsec=0.75, snr_per_A=8.0, represents="centre", flux_calibrated=True,
+                           continuum_method="nnls", bpt="", whan="", ew_ha=0.2, ew_ha_err=0.5, dn4000=1.9, dn4000_err=0.05, sep_sn_arcsec=4.5, **{"class": "passive"})])
+    return s, m
+
+
+class Spectra(Env):
+    def run_spectra(self, z=0.030):
+        s, m = spec_rows()
+        seen = {}
+
+        def combine(use):
+            seen["used"] = list(use.survey)
+            return pd.DataFrame([dict(represents="centre", quantity="ew_ha", value=25.0, err=1.0, n=1, chi2nu=np.nan, used=["SDSS:spec-1"], left_out=[], apertures=[1.5],
+                                      contradictions=[], flag=""),
+                                 dict(represents="supernova site", quantity="oh_pp04_o3n2", value=8.6, err=0.05, n=1, chi2nu=np.nan, used=["x"], left_out=[], apertures=[2.0],
+                                      contradictions=[], flag="check")])
+        d = D.Dossier("SYNTHETIC")
+        tab = pd.DataFrame(dict(wave_vac=[5000.0], flux=[1.0], ivar=[1.0]))
+        with mock.patch.object(HSP, "search", mock.Mock(return_value=s)), mock.patch.object(HSP, "fetch", mock.Mock(return_value=tab)) as fetch, \
+                mock.patch.object(HSP, "measure", mock.Mock(return_value=m)) as meas, mock.patch.object(HSP, "combine", combine), \
+                mock.patch.object(HC, "_fibre", mock.Mock()) as fib:
+            HC.spectra(d, HC.given_host(10.0, 20.0), 10.001, 20.0005, z, z, 0.02, z_err=0.0002)
+        return d, seen, fetch, meas, fib
+
+    def test_lists_measures_combines(self):
+        d, seen, fetch, meas, fib = self.run_spectra()
+        self.assertEqual(fetch.call_count, 2)                                    # the cube is listed, not downloaded
+        self.assertEqual(len(d.get("hostspec_list")), 2)
+        self.assertEqual(d.get("hostspec_cubes")[0]["size_mb"], 200.0)
+        self.assertEqual(meas.call_args.kwargs["method"], "nnls")
+        self.assertEqual(seen["used"], ["SDSS"])                                 # the z 0.21 spectrum is another object: not combined
+        self.assertTrue(any("0.21000" in n and "not combined" in n for n in d.notes))
+        self.assertEqual(d.get("hostspec_class"), "star-forming")
+        self.assertAlmostEqual(d.get("hostspec_ew_halpha"), 25.0)
+        self.assertAlmostEqual(d.get("hostspec_oh_pp04_o3n2_site"), 8.6)         # another region gets its own key
+        self.assertIn("12+log O/H (O3N2) (SN site)", d.card("en"))
+        self.assertIn("hostspec_sn_light_in_fibre", d.values)
+        fib.assert_called_once()                                                 # an SDSS 3" fibre: carried to the whole galaxy
+        st = {a["service"]: a["status"] for a in d.asked}
+        self.assertEqual((st["LAMOST"], st["MUSE"], st["SDSS"]), (D.FAILED, D.NONE, D.FOUND))    # down is not the same as nothing there
+
+    def test_fibre_near_the_centre_of_a_big_galaxy_is_the_centre(self):
+        s, m = spec_rows()
+        m = m.iloc[:1].assign(represents="off-centre", sep_centre_arcsec=1.7)       # SYNTHETIC: 1.7" from the catalogued centre of a 170" galaxy
+        got = {}
+        for re in (170.0, 4.0):
+            d = D.Dossier("SYNTHETIC")
+            d.put("host_re_arcsec", re, None, "arcsec")
+            with mock.patch.object(HSP, "search", mock.Mock(return_value=s)), mock.patch.object(HSP, "fetch", mock.Mock(return_value=pd.DataFrame())), \
+                    mock.patch.object(HSP, "measure", mock.Mock(return_value=m)), mock.patch.object(HC, "_fibre", mock.Mock()), \
+                    mock.patch.object(HSP, "combine", lambda use: got.setdefault(re, list(use.represents)) and pd.DataFrame(columns=["represents", "quantity", "value", "err", "n", "apertures", "contradictions", "flag"])):
+                HC.spectra(d, HC.given_host(10.0, 20.0), None, None, 0.030, 0.030, 0.02)
+        self.assertEqual(got, {170.0: ["centre"], 4.0: ["off-centre"]})
+
+    def test_nothing_public(self):
+        e = pd.DataFrame(columns=HSP.COLUMNS)
+        e.attrs.update(down={}, asked=["SDSS", "DESI"])
+        d = D.Dossier("SYNTHETIC")
+        with mock.patch.object(HSP, "search", mock.Mock(return_value=e)):
+            self.assertIsNone(HC.spectra(d, HC.given_host(10.0, 20.0), None, None, 0.03, 0.03, 0.02))
+        self.assertEqual(d.status("hostspec"), D.NONE)
+        self.assertFalse([k for k in d.values if k.startswith("hostspec_")])
+
+
+class Build(Env):
+    def test_galaxy_alone_offline_and_card(self):
+        with mock.patch.object(Q, "fetch", fake_fetch()), mock.patch.object(hostsed, "assemble", mock.Mock(return_value=phot(host=dict(TRACTOR)))), \
+                mock.patch.object(hostsed, "fit", mock.Mock(return_value=fit(grades=("ok", "ok", "bad"), flags=[dict(code="chi2_high", text="no model fits", level="bad")]))), \
+                mock.patch.object(hostsed, "sfr_uv_ir", mock.Mock(return_value={})), mock.patch.object(HSP, "search", mock.Mock(side_effect=Q.SourceDown("SIMULATED"))):
+            d = HC.host(ra=10.0, dec=20.0, z=0.03, at_host=True)
+        self.assertEqual(d.get("host_class"), "given")
+        self.assertEqual(d.status("lightcurve"), D.NOT_ASKED)
+        self.assertEqual(d.status("hostspec"), D.FAILED)
+        self.assertIn("host_logm", d.values)
+        for lang, head, bad in (("en", "- stellar mass", "age (NOT usable)"), ("zh", "- 恒星质量", "恒星年龄（不能用）")):
+            c = d.card(lang)
+            self.assertIn(head, c)
+            self.assertIn(bad, c)
+            self.assertNotIn("mass grade", c)                                    # an 'ok' grade is not printed
+            self.assertNotIn("- where the supernova sits", c)                    # no empty sub-heading
+
+    def test_supernova_position_without_the_name_step_asks_no_resolver(self):
+        f = fake_fetch()
+
+        def strict(url, params=None, *a, **k):
+            if "sesame" in url or "wis-tns" in url or "alerce" in url:
+                raise AssertionError("a resolver was asked: " + url)
+            return f(url, params, *a, **k)
+        with mock.patch.object(Q, "fetch", strict), mock.patch.object(D, "tns_post", mock.Mock(side_effect=AssertionError("TNS asked"))):
+            d = D.build("my SN", 210.774, 54.274, 0.01, parts=("dust", "host"), host_mode="quick")
+        self.assertEqual(d.get("name"), "my SN")
+        self.assertEqual(d.status("name"), D.NOT_ASKED)
+        self.assertEqual(d.get("host_class"), "no_host")
+
+    def test_modes_are_checked(self):
+        with self.assertRaises(ValueError):
+            D.build(ra=1.0, dec=2.0, host_mode="best")
+        with self.assertRaises(ValueError):
+            D.build("SN 2011fe", at_host=True)
+
+    def test_cli(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(Q, "fetch", fake_fetch()), redirect_stdout(out), redirect_stderr(err):
+            cli.main(["host", "10.0", "20.0", "--z", "0.03", "--at-host", "--quick", "--lang", "en"])
+        self.assertIn("[3 Host]", out.getvalue())
+        self.assertIn("public archives", err.getvalue())
+        with self.assertRaises(SystemExit):
+            cli.main(["host"])
+        with self.assertRaises(SystemExit):
+            cli.main(["host", "SN 2011fe", "--at-host"])
+
+
+if __name__ == "__main__":
+    unittest.main()

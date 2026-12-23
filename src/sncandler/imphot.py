@@ -1,0 +1,436 @@
+"""Host photometry on public images: cutouts with inverse variance, star masks, PSF matching, elliptical apertures,
+curves of growth, neighbour-free totals from the Tractor model, honest errors, and a supernova-light warning.
+
+What this is: a tested numerical core for photometry of host images, fed by web cutouts through the package's cached client (query.fetch: checked replies only, SourceDown when an archive fails).
+What it is not: it does not read Legacy Surveys bricks with their maskbits, and has no source detection or de-blending.
+
+Units: Legacy Surveys and PS1 images come back in nanomaggies per pixel (AB, zero point 22.5), NOT corrected for Milky Way
+dust (correct once, later); inverse variance in nmgy^-2.  Pixels are [y, x], pixel (i, j) centred at x = j, y = i (0-based).
+Angles in pixel space run from +x; sky_angle converts a position angle (north through east) using the WCS.
+
+Lessons (r band, median method - truth, NMAD; most from runs on whole bricks):
+- Total flux: image - Tractor model + the host's Tractor flux on the aperture ('modsub') read GAMA -0.016 (0.074, n 701),
+  NSA -0.006 (0.176); the HostPhot-style curve of growth read GAMA -0.085, NSA -0.112 (it eats neighbours); Tractor alone
+  GAMA -0.045.  modsub fails where the Tractor source is a PIECE of the galaxy (NSA r50 < 6" and mu_e >= 23.5: +3.3 mag) and
+  inherits the model's misses on large low-surface-brightness hosts.  Never take a DUP row as the host (it subtracts the host).
+- Errors: coadd and resampled-cutout pixels are correlated (viewer cutouts: lag-1 correlation up to 0.6); empty apertures
+  exceed the ivar prediction by 1.26-1.55 on bricks (g-z) and more on cutouts.  Subtract local_background, then scale by
+  empty_aperture_ratio (totals) or noise_factor (small local apertures).
+- PSF matching: a Gaussian kernel left stars 0.04-0.07 mag faint and failed a 0.02 g-r gate; a Fourier kernel from measured
+  PSFs (legacy_psf or stacked stars) left 0.01-0.02.
+- SN light: the predicted SN fraction in a coadd overstated the damage (measured/predicted 0.18-0.51) because coadd outlier
+  rejection removes most of it; damage showed only above 0.3.  Flag, do not correct.
+- PS1 cutouts: request badvalue -1e30 (the default 0 turns clean mask zeros into NaN); headers carry PC001001 keywords that
+  astropy ignores; an asinh-compressed stack (BSOFTEN) has no simple variance.  PS1 apertures biased masses below log M 9.5.
+- The viewer's fits-cutout has no maskbits: only ivar <= 0 and Gaia stars are masked here.
+"""
+from __future__ import annotations
+
+import io
+
+import numpy as np
+import pandas as pd
+from scipy.ndimage import median_filter
+from scipy.signal import fftconvolve
+
+from . import query
+from .measure import aperture_weights
+
+FWHM_TO_SIGMA = 1 / 2.354820045
+LS_URL = "https://www.legacysurvey.org/viewer/"
+PS1_URL = "https://ps1images.stsci.edu/cgi-bin/"
+GALEX_ZP = {"FUV": 18.82, "NUV": 20.08}            # AB zero points for counts/s (Morrissey+2007)
+SDSS_AB_OFFSET = {"u": -0.04, "g": 0.0, "r": 0.0, "i": 0.0, "z": 0.02}
+PS1_STACK_MJD = (55197.0, 56990.0)                  # span of the PS1 3pi stack exposures
+LS_BAD_BITS = sum(1 << b for b in (2, 3, 4, 5, 6, 7, 14, 15))     # SATUR and ALLMASK in brick maskbits; BRIGHT/MEDIUM cover nuclei
+
+
+# ------------------------------------------------------------------ cutouts
+def _fits_ok(b):
+    return "" if b[:6] == b"SIMPLE" else "not FITS: " + b[:120].decode("utf-8", "replace")
+
+
+def _wcs(h):
+    from astropy.wcs import WCS
+    h = h.copy()
+    for i in (1, 2):
+        for j in (1, 2):
+            if f"PC{i:03d}{j:03d}" in h and f"PC{i}_{j}" not in h:
+                h[f"PC{i}_{j}"] = h[f"PC{i:03d}{j:03d}"]
+    return WCS(h, naxis=2)
+
+
+def legacy_cutout(ra, dec, size_arcsec=60.0, bands="griz", layer="ls-dr10", pixscale=0.262, model=False):
+    """Legacy Surveys coadd cutout: dict(image, ivar, model, bands, wcs, pixscale, layer, xy) with cubes [band, y, x].
+
+    ls-dr10 images are DECam (south); where it has no data ls-dr9-north (BASS/MzLS, g r z) is asked.  The cutout is resampled
+    onto a tangent plane centred on (ra, dec), which correlates pixel noise (r band: empty apertures 1.4-4.0 x the ivar error)
+    and can leave sky of a few tenths of the pixel noise: use local_background and empty_aperture_ratio.  model=True also
+    returns the Tractor model image of every catalogued source (layer <layer>-model).  No maskbits come with it.
+    """
+    from astropy.io import fits
+    npx = int(round(size_arcsec / pixscale))
+    for lay in (layer, "ls-dr9-north") if layer == "ls-dr10" else (layer,):
+        bb = bands if lay != "ls-dr9-north" else "".join(b for b in bands if b in "grz")
+        p = dict(ra=f"{ra:.6f}", dec=f"{dec:.6f}", layer=lay, pixscale=f"{pixscale}", size=npx, bands=bb)
+        with fits.open(io.BytesIO(query.fetch(LS_URL + "fits-cutout", dict(p, invvar=""), _fits_ok, suffix="fits", timeout=90))) as h:
+            img, iv, hdr = h[0].data.astype(float), h[1].data.astype(float), h[0].header
+        if img.ndim == 2:                                   # one band: the viewer sends a plain image
+            img, iv = img[None], iv[None]
+        if (iv > 0).any():
+            break
+    out = dict(image=img, ivar=iv, bands=list(hdr.get("BANDS", bb).strip()), wcs=_wcs(hdr), pixscale=pixscale, layer=lay, model=None)
+    out["xy"] = tuple(float(v) for v in out["wcs"].world_to_pixel_values(ra, dec))
+    if model:
+        with fits.open(io.BytesIO(query.fetch(LS_URL + "fits-cutout", dict(p, layer=lay + "-model"), _fits_ok, suffix="fits", timeout=90))) as h:
+            m = h[0].data.astype(float)
+            out["model"] = m[None] if m.ndim == 2 else m
+    return out
+
+
+def legacy_psf(ra, dec, layer="ls-dr10", bands="griz", timeout=400):
+    """The coadd PSF model at a position (viewer coadd-psf, 0.262"/pix), one unit-sum stamp per band.  The viewer builds it on
+    request: seconds at normal depth, 0.5-3 min in deep fields, and HTTP 429 when two requests run at once."""
+    from astropy.io import fits
+    b = query.fetch(LS_URL + "coadd-psf/", dict(ra=f"{ra:.6f}", dec=f"{dec:.6f}", layer=layer, bands=bands), _fits_ok, suffix="fits", timeout=timeout)
+    with fits.open(io.BytesIO(b)) as h:
+        return {x.header.get("BAND", "").strip(): x.data / x.data.sum() for x in h if x.data is not None}
+
+
+def ps1_cutout(ra, dec, size_arcsec=60.0, band="r"):
+    """PS1 3pi stack cutout (0.25"/pix): dict(image nmgy, ivar, mask, wcs, exptime, reason).  nmgy = counts / EXPTIME / 10
+    (ZP = 25 + 2.5 log10 EXPTIME); the stack.wt map is a variance in counts^2.  Pixels with mask != 0 get ivar 0."""
+    from astropy.io import fits
+    t = query.fetch(PS1_URL + "ps1filenames.py", dict(ra=f"{ra:.6f}", dec=f"{dec:.6f}", filters=band, type="stack,stack.wt,stack.mask"),
+                    lambda b: "" if b.startswith(b"projcell") else "not a file list", suffix="txt")
+    files = pd.read_csv(io.BytesIO(t), sep=r"\s+").set_index("type").filename
+    if "stack" not in files:
+        return dict(image=None, reason="no PS1 stack here")
+    arr = {}
+    for k in ("stack", "stack.wt", "stack.mask"):
+        if k in files:
+            b = query.fetch(PS1_URL + "fitscut.cgi", dict(red=files[k], ra=f"{ra:.6f}", dec=f"{dec:.6f}", size=int(round(size_arcsec / 0.25)),
+                                                         format="fits", badvalue=-1e30), _fits_ok, suffix="fits", timeout=90)
+            with fits.open(io.BytesIO(b)) as h:
+                arr[k] = (h[0].data.astype(float), h[0].header)
+    img, hdr = arr["stack"]
+    if "BSOFTEN" in hdr and "BOFFSET" in hdr:
+        return dict(image=None, reason="asinh-compressed stack: variance not linear")
+    f = 10 ** (-0.4 * (25 + 2.5 * np.log10(hdr["EXPTIME"]) - 22.5))
+    bad = (img < -1e29) | ~np.isfinite(img)
+    var = arr["stack.wt"][0] * f ** 2 if "stack.wt" in arr else np.full(img.shape, np.nan)
+    mask = arr["stack.mask"][0] if "stack.mask" in arr else np.zeros(img.shape)
+    bad |= ~(var > 0) | (var > 1e29) | (mask != 0)
+    w = _wcs(hdr)
+    return dict(image=np.where(bad, 0.0, img * f), ivar=np.where(bad, 0.0, 1 / np.where(bad, 1.0, var)), mask=mask, wcs=w, pixscale=0.25,
+                exptime=float(hdr["EXPTIME"]), xy=tuple(float(v) for v in w.world_to_pixel_values(ra, dec)), reason="")
+
+
+def galex_flux(intbgsub, skybg, rrhr, band):
+    """GALEX intbgsub tile (counts/s) to (nmgy, variance nmgy^2): Poisson (source + sky) / exposure, one-count floor."""
+    k = 10 ** (0.4 * (22.5 - GALEX_ZP[band]))
+    rate, t = np.clip(np.asarray(intbgsub, float) + np.asarray(skybg, float), 0, None), np.asarray(rrhr, float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        v = np.where(t > 0, np.maximum(rate / t, 1 / t ** 2), np.nan)
+    return np.asarray(intbgsub, float) * k, v * k ** 2
+
+
+def sdss_variance(img_nmgy, calib_row, sky_counts, gain, dark_variance):
+    """SDSS frame variance (nmgy^2): dn = img / cimg + sky; var = (dn / gain + darkVariance) cimg^2 (SDSS frame data model)."""
+    c = np.broadcast_to(np.asarray(calib_row, float)[None, :], np.shape(img_nmgy))
+    return (np.clip(img_nmgy / c + sky_counts, 0, None) / gain + dark_variance) * c ** 2
+
+
+# ------------------------------------------------------------------ apertures
+def ellipse_weights(shape, x0, y0, a, q=1.0, theta=0.0, sub=5):
+    """Fraction of each pixel inside an ellipse (semi-major a pixels, axis ratio q, major axis at theta from +x), sub x sub sampling."""
+    off = (np.arange(sub) + 0.5) / sub - 0.5
+    yy, xx = np.mgrid[0:shape[0], 0:shape[1]]
+    c, s, q = np.cos(theta), np.sin(theta), float(np.clip(q, 0.05, 1.0))
+    w = np.zeros(shape)
+    for dy in off:
+        for dx in off:
+            u, v = (xx + dx - x0) * c + (yy + dy - y0) * s, -(xx + dx - x0) * s + (yy + dy - y0) * c
+            w += (u / a) ** 2 + (v / (q * a)) ** 2 <= 1.0
+    return w / sub ** 2
+
+
+def sky_angle(pa_rad, wcs):
+    """Pixel-frame angle (from +x) of a major axis with position angle pa (north through east), through the WCS CD matrix."""
+    v = np.linalg.solve(wcs.pixel_scale_matrix, [np.sin(pa_rad), np.cos(pa_rad)])
+    return float(np.arctan2(v[1], v[0]))
+
+
+def aperture_flux(image, ivar, weights, kernel=None, filled=None):
+    """Aperture sum on a (PSF-matched) image and its 1-sigma error from ivar through W = A * K_flipped.
+
+    Pixels with ivar <= 0 inside take the aperture's median ivar and are counted in frac_nodata.  Multiply err by the
+    empty_aperture_ratio (totals) or noise_factor (small local apertures).
+    """
+    W = weights if kernel is None or kernel.shape == (1, 1) else fftconvolve(weights, kernel[::-1, ::-1], mode="same")
+    iv = np.array(ivar, float)
+    nod = ~(iv > 0)
+    if nod.any():
+        g = iv[(W > 1e-6) & ~nod]
+        iv[nod] = np.median(g) if g.size else np.nan
+    var = float(np.sum(W ** 2 / iv)) if np.all(np.isfinite(iv[W > 1e-8])) else np.nan
+    area = float(weights.sum())
+    return dict(flux=float(np.sum(weights * image)), err=np.sqrt(var), area_pix=area,
+                frac_filled=float(np.sum(weights * filled) / area) if filled is not None and area > 0 else 0.0,
+                frac_nodata=float(np.sum(weights * nod) / area) if area > 0 else np.nan)
+
+
+def curve_of_growth(image, x0, y0, a, q, theta, radii, sub=5):
+    """Flux inside ellipses of semi-major axis radii (pixels), same q and theta: one pass over sub-sampled pixels."""
+    off = (np.arange(sub) + 0.5) / sub - 0.5
+    yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
+    c, s, q = np.cos(theta), np.sin(theta), float(np.clip(q, 0.05, 1.0))
+    rad, val = [], np.repeat(np.nan_to_num(image).ravel()[None, :] / sub ** 2, sub * sub, 0).ravel()
+    for dy in off:
+        for dx in off:
+            u, v = (xx + dx - x0) * c + (yy + dy - y0) * s, -(xx + dx - x0) * s + (yy + dy - y0) * c
+            rad.append(np.hypot(u, v / q).ravel())
+    r = np.asarray(radii, float)
+    h, _ = np.histogram(np.concatenate(rad), bins=np.concatenate([[0.0], r]), weights=val)
+    return np.cumsum(h) * (r > 0)
+
+
+def grow(image, x0, y0, a, q, theta, floor_a=None, cap_a=None, eps=1e-4, step=0.01):
+    """HostPhot-style growth: semi-major a * s, s from 1 to 10 in `step`, until |F_s - F_{s-step}| / |F_s| < eps.
+
+    floor_a: smallest semi-major axis (pixels) allowed to stop (4 r_half worked on injections: the test is
+    noise-limited near the core).  Returns (semi-major axis in pixels, flag): 0 converged, 1 never converged (use 2.5 a,
+    the canonical Kron scale, and flag it), 2 reached the cutout edge (ask a larger cutout), 4 hit cap_a.  Mask or remove
+    neighbours first: growth into neighbours cost -0.5 to -1.9 mag on faint dwarfs.
+    """
+    s = np.arange(1, 10, step)
+    A = a * s
+    f = curve_of_growth(image, x0, y0, a, q, theta, A)
+    smin = 1.0 if floor_a is None else max(1.0, floor_a / max(a, 1e-3))
+    edge = min(image.shape) / 2 - 2
+    for k in range(len(s)):
+        if A[k] > edge:
+            return float(A[max(k - 1, 0)]), 2
+        if cap_a is not None and A[k] > cap_a and s[k] > smin:
+            return float(A[max(k - 1, 0)]), 4
+        if k and s[k] >= smin and abs(f[k] - f[k - 1]) / max(abs(f[k]), 1e-12) < eps:
+            return float(A[k]), 0
+    return float(A[-1]), 1
+
+
+def model_subtracted_flux(image, model, ivar, weights, host_model_flux):
+    """Neighbour-free total: sum of (image - Tractor model) in the aperture + the host's own Tractor flux.
+    The model holds every catalogued source, so neighbours and their wings go; light Tractor did not model stays.  The host
+    must be the nearest non-DUP, non-star Tractor source.  Subtract local_background(image - model) from image first.
+    Error from ivar only: scale by empty_aperture_ratio."""
+    m = aperture_flux(np.where(ivar > 0, image - model, 0.0), ivar, weights)
+    return dict(m, flux=m["flux"] + float(host_model_flux), residual=m["flux"])
+
+
+# ------------------------------------------------------------------ PSF matching
+def gaussian_kernel(fwhm_band, fwhm_target, pixscale, nsig=5.0):
+    """Unit-sum Gaussian taking a Gaussian PSF of fwhm_band to fwhm_target (arcsec).  Returns (kernel, sigma_pix, matched);
+    matched False (kernel = delta) when the band is already at or above the target."""
+    sb, st = fwhm_band * FWHM_TO_SIGMA / pixscale, fwhm_target * FWHM_TO_SIGMA / pixscale
+    if not (np.isfinite(sb) and sb > 0) or sb >= st:
+        return np.ones((1, 1)), 0.0, False
+    sk = np.sqrt(st ** 2 - sb ** 2)
+    h = max(1, int(np.ceil(nsig * sk)))
+    y, x = np.mgrid[-h:h + 1, -h:h + 1]
+    k = np.exp(-0.5 * (x * x + y * y) / sk ** 2)
+    return k / k.sum(), float(sk), True
+
+
+def fourier_kernel(psf, target, reg=1e-4, crop_half=None):
+    """Kernel K with psf * K = target: K^ = T^ conj(P^) / (|P^|^2 + reg |P^(0)|^2); both centred, odd, same shape, unit sum."""
+    from numpy.fft import fft2, fftshift, ifft2, ifftshift
+    P, T = fft2(ifftshift(psf)), fft2(ifftshift(target))
+    K = np.real(fftshift(ifft2(T * np.conj(P) / (np.abs(P) ** 2 + reg * np.abs(P[0, 0]) ** 2))))
+    if crop_half is not None:
+        c = K.shape[0] // 2
+        K = K[c - crop_half:c + crop_half + 1, c - crop_half:c + crop_half + 1]
+    return K / K.sum()
+
+
+def gaussian_psf(n_half, fwhm_pix):
+    y, x = np.mgrid[-n_half:n_half + 1, -n_half:n_half + 1]
+    g = np.exp(-0.5 * (x * x + y * y) / (fwhm_pix * FWHM_TO_SIGMA) ** 2)
+    return g / g.sum()
+
+
+def psf_match(image, kernel):
+    return np.array(image, float) if kernel.shape == (1, 1) else fftconvolve(image, kernel, mode="same")
+
+
+# ------------------------------------------------------------------ masks
+def star_radius_arcsec(gmag):
+    """Mask radius for a Gaia star: 2" x 10^(0.12 (18 - G)), between 2" and 12"."""
+    g = np.where(np.isfinite(gmag) & (np.asarray(gmag, float) > 0), gmag, 18.0)
+    return np.clip(2.0 * 10 ** (0.12 * (18.0 - g)), 2.0, 12.0)
+
+
+def stars_to_mask(cat, ra0, dec0):
+    """Gaia point sources from a Tractor table (query.legacy_surveys) to mask: (ra, dec, radius").  A Gaia source within 1"
+    of (ra0, dec0) without significant parallax or proper motion (S/N <= 3) is the galaxy's nucleus and is kept."""
+    if cat is None or not len(cat):
+        return np.zeros(0), np.zeros(0), np.zeros(0)
+    star = (cat.type.astype(str).str.strip() == "PSF").to_numpy() & cat.ref_cat.astype(str).str.strip().isin(["G2", "GE", "G3"]).to_numpy()
+
+    def snr(c):
+        return np.abs(cat[c].to_numpy(float)) * np.sqrt(np.clip(cat[c + "_ivar"].to_numpy(float), 0, None)) if c + "_ivar" in cat else np.zeros(len(cat))
+    moving = (snr("parallax") > 3) | (snr("pmra") > 3) | (snr("pmdec") > 3)
+    from .sky import separation
+    star &= ~((separation(ra0, dec0, cat.ra.to_numpy(float), cat.dec.to_numpy(float)) <= 1.0) & ~moving)
+    return cat.ra.to_numpy(float)[star], cat.dec.to_numpy(float)[star], star_radius_arcsec(cat.gaia_phot_g_mean_mag.to_numpy(float)[star])
+
+
+def disc_mask(shape, xs, ys, r_pix):
+    """Boolean mask of discs (pixel centres and radii)."""
+    m = np.zeros(shape, bool)
+    for x, y, r in zip(xs, ys, np.broadcast_to(r_pix, np.shape(xs))):
+        x0, x1, y0, y1 = max(0, int(x - r - 1)), min(shape[1], int(x + r + 2)), max(0, int(y - r - 1)), min(shape[0], int(y + r + 2))
+        if x1 > x0 and y1 > y0:
+            yy, xx = np.mgrid[y0:y1, x0:x1]
+            m[y0:y1, x0:x1] |= np.hypot(xx - x, yy - y) <= r
+    return m
+
+
+def fill_masked(image, bad, x0, y0):
+    """Replace bad pixels by the median of good pixels in the same 1-pixel ring about (x0, y0); a ring without good pixels
+    takes the nearest ring's value.  Keeps a galaxy's light profile under a star."""
+    out = np.array(image, float)
+    if not bad.any():
+        return out
+    yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
+    ring = np.floor(np.hypot(xx - x0, yy - y0)).astype(int)
+    good = ~bad & np.isfinite(image)
+    med = np.full(ring.max() + 1, np.nan)
+    rg, vg = ring[good], out[good]
+    o = np.argsort(rg, kind="stable")
+    rg, vg = rg[o], vg[o]
+    lo = np.searchsorted(rg, np.arange(len(med) + 1))
+    for r in np.unique(ring[bad]):
+        if lo[r + 1] > lo[r]:
+            med[r] = np.median(vg[lo[r]:lo[r + 1]])
+    have = np.flatnonzero(np.isfinite(med))
+    if not len(have):
+        out[bad] = 0.0
+        return out
+    for r in np.unique(ring[bad]):
+        if not np.isfinite(med[r]):
+            med[r] = med[have[np.argmin(np.abs(have - r))]]
+    out[bad] = med[ring[bad]]
+    return out
+
+
+# ------------------------------------------------------------------ background and noise
+def local_background(image, x0, y0, r_in, r_out=None, bad=None, nsig=3.0, iters=5):
+    """3-sigma-clipped median and robust SD in an annulus r_in..r_out (pixels; default to the cutout edge) about (x0, y0),
+    to subtract before every aperture.  Returns (level, rms, n_pixels).
+    Viewer cutouts can carry residual sky of a few tenths of the pixel noise: over a large aperture that dominates."""
+    yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
+    rr = np.hypot(xx - x0, yy - y0)
+    sel = (rr >= r_in) & (rr <= (min(image.shape) / 2 - 1 if r_out is None else r_out)) & np.isfinite(image)
+    v = np.asarray(image, float)[sel & (True if bad is None else ~bad)]
+    if len(v) < 10:
+        return np.nan, np.nan, len(v)
+    for _ in range(iters):
+        m, s = np.median(v), 1.4826 * np.median(np.abs(v - np.median(v)))
+        keep = np.abs(v - m) < nsig * s
+        if not s > 0 or keep.all():
+            break
+        v = v[keep]
+    return float(np.median(v)), float(1.4826 * np.median(np.abs(v - np.median(v)))), len(v)
+
+
+def empty_aperture_ratio(image, ivar, ok, x0, y0, r_in, r_out, r_ap, kernel=None, n=30, seed=0):
+    """Robust scatter of n random apertures (radius r_ap) centred in the annulus r_in..r_out about (x0, y0), fully on `ok`
+    pixels, over their median ivar error.  image: sky-subtracted, already PSF-matched with
+    `kernel` if one is given (the kernel only shapes the predicted error, as in aperture_flux).  Unlike noise_factor it keeps
+    large-scale sky structure, so it is the larger, safer factor for a total.  Survey bricks: g 1.51, r 1.55, i 1.36, z 1.26;
+    viewer cutouts, r, 2": median 2.4 (1.4-4.0).
+    Returns (ratio, n_used); nan below 8 apertures or when the annulus is empty (r_out <= r_in)."""
+    if not r_out > r_in:
+        return np.nan, 0
+    k = np.ones((1, 1)) if kernel is None else kernel
+    rng, sums, preds, tries = np.random.default_rng(seed), [], [], 0
+    while len(sums) < n and tries < 20 * n:
+        tries += 1
+        rr, ph = np.sqrt(rng.uniform(r_in ** 2, r_out ** 2)), rng.uniform(0, 2 * np.pi)
+        xc, yc = x0 + rr * np.cos(ph), y0 + rr * np.sin(ph)
+        h = int(np.ceil(r_ap + k.shape[0] // 2 + 2))
+        xa, ya = int(xc) - h, int(yc) - h
+        if xa < 0 or ya < 0 or xa + 2 * h + 1 > image.shape[1] or ya + 2 * h + 1 > image.shape[0] or not ok[ya:ya + 2 * h + 1, xa:xa + 2 * h + 1].all():
+            continue
+        m = aperture_flux(image[ya:ya + 2 * h + 1, xa:xa + 2 * h + 1], ivar[ya:ya + 2 * h + 1, xa:xa + 2 * h + 1],
+                          ellipse_weights((2 * h + 1, 2 * h + 1), xc - xa, yc - ya, r_ap, sub=11), kernel=kernel)
+        sums.append(m["flux"]); preds.append(m["err"])
+    if len(sums) < 8:
+        return np.nan, len(sums)
+    s = np.asarray(sums)
+    return float(1.4826 * np.median(np.abs(s - np.median(s))) / np.median(preds)), len(sums)
+
+
+def _smooth_background(img, size):
+    if size <= 31:
+        return median_filter(img, size=size, mode="nearest")
+    b = max(2, size // 15)
+    H, W = img.shape
+    Hb, Wb = -(-H // b), -(-W // b)
+    binned = np.median(np.pad(img, ((0, Hb * b - H), (0, Wb * b - W)), mode="edge").reshape(Hb, b, Wb, b), axis=(1, 3))
+    bg = median_filter(binned, size=max(3, -(-size // b)), mode="nearest")
+    return np.repeat(np.repeat(bg, b, 0), b, 1)[:H, :W]
+
+
+def noise_factor(image, var, r_pix, sig_k=0.0, n_try=400, seed=0, avoid_xy=None, avoid_r_pix=0.0, min_n=25):
+    """Correlated-noise factor e >= 1: robust SD of random aperture sums on the image minus a median filter (width
+    max(9, 6 r)), over the variance-map prediction, at sky-dominated places only.
+    The high-pass filter removes sky structure larger than the filter: right for small local apertures, too small for
+    totals (use empty_aperture_ratio).  Returns (e, n_used); e is nan with fewer than min_n apertures (use 1 and flag)."""
+    H, Wd = image.shape
+    W, hs = aperture_weights(r_pix, sig_k)
+    size = int(max(9, np.ceil(6 * r_pix)))
+    if size >= min(H, Wd) // 2 or 2 * hs + 1 >= min(H, Wd) // 2:
+        return np.nan, 0
+    good = np.isfinite(image) & np.isfinite(var) & (var > 0)
+    if good.sum() < 100:
+        return np.nan, 0
+    bg = _smooth_background(np.where(good, image, np.nanmedian(image[good])), size)
+    S = fftconvolve(np.where(good, image - bg, 0.0), W, mode="same")
+    V = fftconvolve(np.where(good, var, 0.0), W ** 2, mode="same")
+    M = fftconvolve(np.where(good, bg, 0.0), W, mode="same")
+    ND = fftconvolve((~good).astype(float), W, mode="same") / W.sum()
+    rng = np.random.default_rng(seed)
+    xs, ys = rng.integers(hs, Wd - hs, n_try), rng.integers(hs, H - hs, n_try)
+    ok = (ND[ys, xs] < 1e-3) & (V[ys, xs] > 0) & (np.abs(M[ys, xs]) < 0.5 * np.sqrt(np.clip(V[ys, xs], 0, None)))
+    if avoid_xy is not None:
+        ok &= np.hypot(xs - avoid_xy[0], ys - avoid_xy[1]) >= avoid_r_pix
+    v = S[ys, xs][ok] / np.sqrt(V[ys, xs][ok])
+    if len(v) < min_n:
+        return np.nan, int(len(v))
+    return float(max(1.4826 * np.median(np.abs(v - np.median(v))), 1.0)), int(len(v))
+
+
+# ------------------------------------------------------------------ supernova light
+def sn_light_fraction(flux_fn, mjd, sig1, t_peak, f_site, window=(-20.0, 400.0)):
+    """Predicted supernova share of a coadd aperture: exposures weighted
+    by 1/sig1^2, SN flux_fn(mjd) (same units and aperture as f_site) summed over exposures within window (observer days)
+    of t_peak.  Returns (fraction, n_exposures, n_in_window).  An upper bound in practice (see the module lessons)."""
+    mjd, sig1 = np.asarray(mjd, float), np.asarray(sig1, float)
+    ok = np.isfinite(mjd) & np.isfinite(sig1) & (sig1 > 0)
+    mjd, sig1 = mjd[ok], sig1[ok]
+    if not len(mjd):
+        return np.nan, 0, 0
+    if not np.isfinite(t_peak):
+        return np.nan, len(mjd), -1
+    w, inw = 1 / sig1 ** 2, (mjd >= t_peak + window[0]) & (mjd <= t_peak + window[1])
+    num = float(np.sum(w[inw] * flux_fn(mjd[inw]))) if inw.any() else 0.0
+    if num == 0.0:
+        return 0.0, len(mjd), int(inw.sum())
+    return (num / (f_site * float(w.sum())) if f_site > 0 else np.inf), len(mjd), int(inw.sum())
+
+
+def sn_in_images(mjd_lo, mjd_hi, t_peak, window=(-30.0, 400.0)):
+    """True where an image span [mjd_lo, mjd_hi] overlaps t_peak + window ('any exposure while bright')."""
+    return (np.asarray(mjd_hi, float) >= np.asarray(t_peak, float) + window[0]) & (np.asarray(mjd_lo, float) <= np.asarray(t_peak, float) + window[1])
+

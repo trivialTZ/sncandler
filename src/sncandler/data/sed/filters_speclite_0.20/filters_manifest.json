@@ -1,0 +1,65 @@
+{
+ "note": "local speclite 0.20 package data copied (no network)",
+ "files": [
+  {
+   "filter": "decamDR1-g",
+   "source": "speclite/data/filters/decamDR1-g.ecsv",
+   "sha256": "d1f3eeb01ab88a7afc4bea1cb1eac25d6fd68a89e053703d5e688828a95990d1"
+  },
+  {
+   "filter": "decamDR1-r",
+   "source": "speclite/data/filters/decamDR1-r.ecsv",
+   "sha256": "7b4883a11e13286367d0a9468ef32b41674e2ea57f1f1baeec8a512e8e6ad692"
+  },
+  {
+   "filter": "decamDR1-i",
+   "source": "speclite/data/filters/decamDR1-i.ecsv",
+   "sha256": "273d323a1a662c8b96c2fb9779258357344795393aa289a2d32344e4f9cc138f"
+  },
+  {
+   "filter": "decamDR1-z",
+   "source": "speclite/data/filters/decamDR1-z.ecsv",
+   "sha256": "9bb1f48c657736b372f968c834fde7b90e274f9f398a861d052330b335127048"
+  },
+  {
+   "filter": "BASS-g",
+   "source": "speclite/data/filters/BASS-g.ecsv",
+   "sha256": "2f231d81bcacde83f80804093475f8ee81b092395223c68b41a8b5fa7a54f329"
+  },
+  {
+   "filter": "BASS-r",
+   "source": "speclite/data/filters/BASS-r.ecsv",
+   "sha256": "ab2c7cc8c114513d1ab365b929cac3c0f2d5190a04a43c54fa73f2e2eb96e411"
+  },
+  {
+   "filter": "MzLS-z",
+   "source": "speclite/data/filters/MzLS-z.ecsv",
+   "sha256": "4d3da144bfdcfc7084c3a0f1129d2f45c20b5144feae5321e70453763e990955"
+  },
+  {
+   "filter": "wise2010-W1",
+   "source": "speclite/data/filters/wise2010-W1.ecsv",
+   "sha256": "73d3c1595c3fb4bcff1c82f0f5f814b37754391924d8572e9328a9de54212a28"
+  },
+  {
+   "filter": "wise2010-W2",
+   "source": "speclite/data/filters/wise2010-W2.ecsv",
+   "sha256": "3ac627c881466aebfda6d1d3220e7beffd52a64085bed343e7612d0413d07963"
+  },
+  {
+   "filter": "sdss2010-g",
+   "source": "speclite/data/filters/sdss2010-g.ecsv",
+   "sha256": "3341c95c692868c80732f3f1d8e4e1262fa5ac604cb75c779ec3bb7a54f464c3"
+  },
+  {
+   "filter": "sdss2010-r",
+   "source": "speclite/data/filters/sdss2010-r.ecsv",
+   "sha256": "5aa2b0862d392e273135d6001a41a28673fdd46633b10cbf2bf8113b32e56f36"
+  },
+  {
+   "filter": "sdss2010-i",
+   "source": "speclite/data/filters/sdss2010-i.ecsv",
+   "sha256": "dd01eb39d649e7ef0bfa7f551c601f8c79f65096a23e692d4f6571ae149cea44"
+  }
+ ]
+}

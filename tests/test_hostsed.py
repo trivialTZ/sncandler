@@ -1,0 +1,404 @@
+"""Offline tests of hostsed: unit conversions, the one-conversion-once ledger, catalogue readers on SYNTHETIC rows, and the
+grid fit on SYNTHETIC galaxies of known answer.  No network.  Run: python -m unittest discover -s tests"""
+import json, math, sys, unittest
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import numpy as np
+import pandas as pd
+from sncandler import hostsed as H
+
+
+class Units(unittest.TestCase):
+    def test_nanomaggies_keep_negative(self):
+        f, e = H.nmgy_to_ujy([1.0, -2.0], [4.0, 0.0])
+        np.testing.assert_allclose(f, [3.631, -7.262])
+        self.assertAlmostEqual(e[0], 3.631 / 2)
+        self.assertTrue(np.isnan(e[1]))
+
+    def test_abmag(self):
+        f, e = H.abmag_to_ujy(23.9, 0.1)
+        self.assertAlmostEqual(float(f), 1.0)
+        self.assertAlmostEqual(float(e), 0.1 * math.log(10) / 2.5)
+
+    def test_sdss_asinh(self):
+        f, _ = H.sdss_asinh_to_ujy(15.0, 0.01, "r")             # bright: asinh = Pogson
+        self.assertAlmostEqual(float(f) / (3631e6 * 10 ** (-0.4 * 15)), 1.0, places=7)
+        m0 = -math.log(H.SDSS_SOFTENING["u"]) * 2.5 / math.log(10)   # the asinh magnitude of zero flux
+        f0, e0 = H.sdss_asinh_to_ujy(m0, 0.1, "u")
+        self.assertAlmostEqual(float(f0), 0.0, places=6)
+        self.assertGreater(float(e0), 0)
+        fn, _ = H.sdss_asinh_to_ujy(m0 + 0.5, 0.1, "u")          # fainter than zero flux: negative, kept
+        self.assertLess(float(fn), 0)
+
+    def test_colour_transfer(self):
+        F, E = H.colour_transfer_total(2.0, 4.0, 10.0, 0.2, 0.0, 0.0)
+        self.assertAlmostEqual(F, 5.0)
+        self.assertAlmostEqual(E, 10.0 / 4.0 * 0.2)
+        self.assertAlmostEqual(H.colour_transfer_total(-1.0, 4.0, 10.0, 0.2, 0.1, 0.1)[0], -2.5)
+        self.assertTrue(np.isnan(H.colour_transfer_total(1.0, 0.0, 10.0)[0]))
+
+
+class Ledger(unittest.TestCase):
+    def test_released_transmission_wins(self):
+        T, L = H.combine([H.Measurement("decam_r", 100.0, 1.0, "LS", "tractor", mw_transmission=0.8)], ebv_sfd=0.5)
+        self.assertAlmostEqual(T.flux[0], 125.0)
+        self.assertEqual(L[0]["mw"]["kind"], "released_transmission")
+
+    def test_coefficient_and_ab_offset_once(self):
+        T, L = H.combine([H.Measurement("sdss_u", 10.0, 1.0, "SDSS", "model", None, -0.04)], ebv_sfd=0.1)
+        self.assertAlmostEqual(T.flux[0], 10.0 * 10 ** (0.4 * 0.04) / 10 ** (-0.4 * 4.239 * 0.1), places=10)
+        self.assertAlmostEqual(L[0]["ab_offset_mag"], -0.04)
+        T, _ = H.combine([H.Measurement("galex_nuv", 10.0, 1.0, "GALEX", "auto")], ebv_sfd=0.1)
+        self.assertAlmostEqual(T.flux[0], 10.0 * 10 ** (0.4 * 6.62 * 0.1), places=10)
+        T, _ = H.combine([H.Measurement("2mass_ks", 10.0, 1.0, "XSC", "ext", None, 1.84)], ebv_sfd=0.0)
+        self.assertAlmostEqual(T.flux[0], 10.0 * 10 ** (-0.4 * 1.84), places=10)
+
+    def test_floor_negative_limit_duplicate(self):
+        T, _ = H.combine([H.Measurement("wise_w2", -5.0, 3.0, "LS", "tractor", 1.0)], 0.0)
+        self.assertEqual(T.flux[0], -5.0)
+        self.assertAlmostEqual(T.err_total[0], math.hypot(3.0, 0.05 * 5.0))
+        T, _ = H.combine([H.Measurement("galex_fuv", np.nan, np.nan, "GALEX", "limit", status="limit", limit=2.0)], ebv_sfd=0.1)
+        self.assertEqual(T.status[0], "limit")
+        self.assertAlmostEqual(T.err_total[0], 2.0 * 10 ** (0.4 * 6.793 * 0.1))
+        with self.assertRaises(ValueError):
+            H.combine([H.Measurement("galex_nuv", 1, 1, "a", "x", 1.0), H.Measurement("galex_nuv", 2, 1, "b", "x", 1.0)], 0.0)
+        T, _ = H.combine([H.Measurement("decam_g", np.nan, 1, "LS", "x", 1.0), *H.missing(["sdss_u"], "source_down", "SDSS")], 0.0)
+        self.assertEqual(list(T.status), ["dropped_nonfinite", "source_down"])
+        self.assertFalse(T.fit.any())
+
+    def test_w3_w4_recorded_not_fitted(self):
+        T, _ = H.combine([H.Measurement("wise_w3", 10, 1, "LS", "x", 1.0), H.Measurement("wise_w1", 10, 1, "LS", "x", 1.0)], 0.0)
+        self.assertEqual(list(T.fit), [False, True])
+
+    def test_json_round_trip(self):
+        T, L = H.combine([H.Measurement("decam_r", 100.0, 1.0, "LS", "tractor", 0.9)], 0.02)
+        p = H.Photometry(T, L, {"warnings": []}, {"ra": 1.0})
+        q = H.Photometry.from_json(p.to_json())
+        self.assertAlmostEqual(q.table.flux[0], p.table.flux[0])
+        self.assertEqual(q.ledger[0]["mw"]["kind"], "released_transmission")
+
+
+class Readers(unittest.TestCase):
+    def test_tractor_south_north(self):
+        row = {"release": 10000, "flux_g": 1.0, "flux_ivar_g": 1.0, "mw_transmission_g": 0.9, "nobs_g": 2, "flux_i": 0.0, "flux_ivar_i": 0.0,
+               "flux_w1": 3.0, "flux_ivar_w1": 4.0, "mw_transmission_w1": 0.99, "nobs_w1": 10}
+        m = H.tractor_measurements(row, bands=("g", "i", "w1"))
+        self.assertEqual([(x.band, x.status) for x in m], [("decam_g", "ok"), ("decam_i", "no_data"), ("wise_w1", "ok")])
+        self.assertAlmostEqual(m[2].err, 3.631 / 2)
+        n = H.tractor_measurements(dict(row, release=9011), bands=("g", "i", "w1"))
+        self.assertEqual([x.band for x in n], ["bass_g", "wise_w1"])          # no i band in the north
+
+    def test_sga_colour_scaled_to_cog(self):
+        ell = {"FLUX_AP04_R": 100.0, "FLUX_ERR_AP04_R": 0.1, "COG_MTOT_R": 22.5 - 2.5 * np.log10(125.0), "COG_MTOT_ERR_R": 0.15,
+               "MW_TRANSMISSION_R": 0.9, "FLUX_AP04_G": 50.0, "FLUX_ERR_AP04_G": 0.2, "MW_TRANSMISSION_G": 0.85}
+        m, info = H.sga_measurements(ell, False)
+        f = {x.band: x.flux for x in m}
+        self.assertAlmostEqual(info["norm_scale"], 1.25)
+        self.assertAlmostEqual(f["decam_g"] / f["decam_r"], 0.5)
+        self.assertAlmostEqual(info["norm_mag_err"], 0.15)
+        self.assertEqual(H.sga_measurements(dict(ell, COG_MTOT_ERR_R=0.45), False)[1]["norm_mode"], "aperture_fallback")
+
+    def test_sdss_u_rule_and_transfer(self):
+        self.assertEqual(H.sdss_u_rule("SGA2025", 5.0, 0.3), (False, "sga_aperture_photometry"))
+        self.assertEqual(H.sdss_u_rule("LS", 25.0, 0.3), (False, "large_host"))
+        self.assertEqual(H.sdss_u_rule("LS", 5.0, 2.5), (False, "sdss_sep"))
+        self.assertEqual(H.sdss_u_rule("LS", 5.0, np.nan), (False, "no_sdss_match"))
+        self.assertEqual(H.sdss_u_rule("LS", 5.0, 0.3), (True, "ok"))
+        anchor = H.Measurement("decam_r", 80 * 3.631, 3.631, "LS", "tractor", 0.92)
+        row = {"modelFlux_u": 2.0, "modelFluxIvar_u": 25.0, "modelFlux_r": 20.0, "modelFluxIvar_r": 400.0}
+        u = H.sdss_measurements(row, anchor)[0]
+        T, _ = H.combine([u], 0.03)
+        self.assertAlmostEqual(T.flux[0], 80 * 3.631 * 0.1 * 10 ** (0.4 * 0.04) / 10 ** (-0.4 * 4.239 * 0.03), places=6)
+
+    def test_galex_deepest_visit_limit_and_cover(self):
+        tab = pd.DataFrame(dict(ra=[10.0, 10.0, 10.01], dec=[0.0, 0.0, 0.0], survey=["AIS", "MIS", "AIS"], fov_radius=[0.3, 0.3, 0.3],
+                                nuv_flux=[10.0, 12.0, 5.0], nuv_fluxerr=[2.0, 1.0, 1.0], nuv_exptime=[150.0, 1500.0, 150.0], nuv_artifact=[0, 0, 0],
+                                fuv_flux=[-999.0, -999.0, 3.0], fuv_fluxerr=[-999.0, -999.0, 1.0], fuv_exptime=[0.0, 0.0, 150.0], fuv_artifact=[0, 0, 0]))
+        m = {x.band: x for x in H.galex_measurements(tab, 10.0, 0.0)}
+        self.assertEqual((m["galex_nuv"].flux, m["galex_nuv"].flags["survey"]), (12.0, "MIS"))
+        self.assertEqual(m["galex_fuv"].status, "limit")                  # observed (a neighbour is detected), no source here
+        self.assertGreater(m["galex_fuv"].limit, 0)
+        bad = tab.assign(nuv_artifact=[0, 4, 0])                            # an artifact-flagged visit is not used
+        self.assertEqual({x.band: x for x in H.galex_measurements(bad, 10.0, 0.0)}["galex_nuv"].flux, 10.0)
+        self.assertEqual({x.status for x in H.galex_measurements(None, 10.0, 0.0)}, {"not_covered"})
+
+    def test_twomass_and_ps1(self):
+        t = H.twomass_measurements({"J.ext": 12.0, "e_J.ext": 0.02, "H.ext": np.nan, "e_H.ext": np.nan, "K.ext": 11.0, "e_K.ext": 0.05})
+        self.assertEqual([(x.band, x.status) for x in t], [("2mass_j", "ok"), ("2mass_h", "no_data"), ("2mass_ks", "ok")])
+        self.assertAlmostEqual(t[0].ab_offset, 0.894)
+        p = H.ps1_measurements({"gKronMag": 17.0, "gKronMagErr": 0.01}, "gr")
+        self.assertEqual([(x.band, x.status) for x in p], [("ps1_g", "ok"), ("ps1_r", "no_data")])
+
+
+def synthetic_table(bands, z, M, logz, av, logm, rng=None, snr_floor=True):
+    """SYNTHETIC photometry from the package forward model (BC03 Kroupa grid), errors = 3 % or the band floor."""
+    f, lm = H.model_photometry(bands, z, z, M, logz, av)
+    f = f[0] * 10 ** (logm - lm[0])
+    e = np.array([H.BANDS[b].floor for b in bands]) * np.abs(f) if snr_floor else 0.03 * np.abs(f)
+    if rng is not None:
+        f = f + e * rng.standard_normal(len(f))
+    return pd.DataFrame(dict(band=bands, flux=f, err_total=e, status="ok", limit=np.nan, fit=True))
+
+
+BANDS9 = ["galex_fuv", "galex_nuv", "sdss_u", "decam_g", "decam_r", "decam_i", "decam_z", "wise_w1", "wise_w2"]
+
+
+class GridFit(unittest.TestCase):
+    def test_absolute_normalisation(self):
+        g = H.grid()
+        m = np.zeros(len(g.age)); m[np.argmin(abs(g.age - 1e10))] = 1e10
+        f, lm = H.model_photometry(["sdss_r"], 0.001, 0.001, m, 0.0, 0.0)
+        from sncandler import sky
+        M_r = -2.5 * np.log10(f[0, 0]) + 23.9 - 5 * np.log10(sky.COSMO.luminosity_mpc(0.001) * 1e5)
+        self.assertAlmostEqual(M_r, -18.37, delta=0.03)             # 10 Gyr, solar, Kroupa: M/L_r 2.84 in living stars
+        self.assertAlmostEqual(float(lm[0]), np.log10(0.4595e10), delta=0.01)
+
+    def test_calzetti(self):
+        k = H.calzetti_bagpipes(np.array([1150.0, 1200.0, 5500.0, 30000.0, 32000.0]))
+        self.assertAlmostEqual(k[2], 1.0, delta=0.02)
+        self.assertAlmostEqual(k[0] / k[1], (1150 / 1200) ** -0.77, places=6)
+        self.assertEqual(k[4], 0.0)
+
+    def test_delayed_helpers(self):
+        g = H.grid()
+        M = H.delayed_bins([3.0], [1.0], g.edges)
+        self.assertAlmostEqual(M.sum(), 1.0)
+        x = np.linspace(0, 3, 30001); s = x * np.exp(-x)
+        self.assertAlmostEqual(float(H.delayed_mass_age(3.0, 1.0)), 3 - np.trapezoid(s * x, x) / np.trapezoid(s, x), places=4)
+        self.assertAlmostEqual(float(H.delayed_sfr_frac(3.0, 1.0)), np.trapezoid(s[x > 2.9], x[x > 2.9]) / np.trapezoid(s, x), places=3)
+
+    def test_recovery_continuity_galaxy(self):
+        """SYNTHETIC: a history drawn from the fit's own prior family, noiseless, 9 bands."""
+        M, frac, agemw, _ = H.continuity_draws(12.8, 50, seed=5)
+        T = synthetic_table(BANDS9, 0.05, M[7], -0.2, 0.4, 10.3)
+        r = H.fit(T, 0.05, 0.05)
+        self.assertLess(abs(r["logm_p50"] - 10.3), 0.1)
+        self.assertLess(abs(r["av_p50"] - 0.4), 0.25)
+        true_ssfr = np.log10(frac[7] / 1e8 / (M[7] @ H.grid().at_logz(-0.2)[1]))      # SFR / living mass
+        self.assertLess(abs(r["log_ssfr_p50"] - true_ssfr), 0.4)
+        self.assertLess(r["chi2_min"], 3.0)
+        self.assertGreater(r["ess"], 5)
+        d = H.fit(T, 0.05, 0.05, family="delayed")
+        self.assertLess(abs(d["logm_p50"] - 10.3), 0.3)
+
+    def test_limit_censors_and_passive(self):
+        """SYNTHETIC: an old population; the UV is a non-detection.  Censoring keeps the SFR low; p_passive high."""
+        g = H.grid()
+        M = H.delayed_bins([10.0], [0.3], g.edges)[0]
+        T = synthetic_table(BANDS9[2:], 0.04, M, 0.1, 0.1, 10.8)
+        uv = pd.DataFrame(dict(band=["galex_fuv", "galex_nuv"], flux=np.nan, err_total=[3.0, 2.0], status="limit", limit=[3.0, 2.0], fit=True))
+        r = H.fit(pd.concat([T, uv], ignore_index=True), 0.04, 0.04)
+        self.assertEqual(r["n_limits"], 2)
+        self.assertGreater(r["p_passive"], 0.8)
+        self.assertLess(r["log_ssfr_p84"], -10.8)
+
+    def test_too_few_bands(self):
+        T = synthetic_table(["decam_g", "decam_r"], 0.05, H.delayed_bins([5.0], [2.0], H.grid().edges)[0], 0.0, 0.2, 10.0)
+        r = H.fit(T, 0.05, 0.05)
+        self.assertEqual(r["n_bands"], 2)
+        self.assertNotIn("logm_p50", r)
+
+    def test_check_bands_finds_a_bad_band(self):
+        """SYNTHETIC: one band 60 % too bright (e.g. a blend in W1) is the one flagged."""
+        M, _, _, _ = H.continuity_draws(12.8, 50, seed=5)
+        T = synthetic_table(BANDS9[2:], 0.05, M[3], 0.0, 0.3, 10.0)
+        T.loc[T.band == "wise_w1", "flux"] *= 1.6
+        c = H.check_bands(T, 0.05, 0.05, n_sfh=600)
+        self.assertEqual(list(c[c.suspect].band), ["wise_w1"])
+
+    def test_bagpipes_instructions(self):
+        c = H.bagpipes_instructions(0.05)
+        e = c["continuity"]["bin_edges"]
+        self.assertEqual(e[:3], [0.0, 30.0, 100.0])
+        self.assertAlmostEqual(e[-2], 0.85 * e[-1])
+        self.assertEqual(sum(k.startswith("dsfr") and k[4:].isdigit() for k in c["continuity"]), len(e) - 2)
+        self.assertEqual(H.bagpipes_instructions(0.03, "delayed", "exp03")["dust"]["Av_prior"], "exponential")
+        with self.assertRaises(ValueError):
+            H.bagpipes_instructions(0.05, "lognormal")
+
+
+def true_ldust(m, logz, av):
+    """SYNTHETIC: Lsun absorbed by Calzetti dust A_V from populations with formed mass m per Bagpipes age bin."""
+    g = H.grid()
+    ssp, _, _ = g.at_logz(logz)
+    return float(np.log10(m @ (ssp @ ((1 - 10 ** (-0.4 * av * g.kcal)) * g.lam * g.dlnlam))))
+
+
+def wise_rows(w1, w2, w3, w4, err=(1.0, 1.0, 5.0, 20.0)):
+    return pd.DataFrame(dict(band=["wise_w1", "wise_w2", "wise_w3", "wise_w4"], flux=[w1, w2, w3, w4], err=list(err), err_total=list(err), status="ok",
+                             limit=np.nan, fit=[True, True, False, False]))
+
+
+class Infrared(unittest.TestCase):
+    def test_cluver_relation_and_modes(self):
+        """W4 at a known nu L_nu gives Cluver+17 eq. 2 plus the K correction and zero point; the modes switch as documented."""
+        from sncandler import sky
+        z = 0.02
+        dl = sky.COSMO.luminosity_mpc(z) * H.MPC_CM
+        nu = H.C_AA / (22.88e4)
+        f4 = 1e9 * H.LSUN_CGS / (4 * np.pi * dl ** 2 * nu * 1e-29)            # microJy for nu L_nu = 1e9 Lsun (observed)
+        T = wise_rows(1.0, 0.7, f4 / 3, f4 + 0.059, err=(0.01, 0.01, f4 / 15, f4 / 50))
+        r = H.ir_luminosity(T, z)
+        kz = np.interp(z, H.K_Z, H.CLUVER17["wise_w4"]["k"])
+        self.assertEqual((r["mode"], r["band"]), ("measured", "wise_w4"))
+        self.assertAlmostEqual(r["log_lir"], 0.915 * (9 + kz) + 1.96 + H.IR_ZERO_POINT, places=6)
+        self.assertEqual(H.ir_luminosity(wise_rows(100.0, 60.0, 30.0, 10.0), z)["mode"], "upper")        # W3/W1 0.3: old stars can make it
+        self.assertEqual(H.ir_luminosity(wise_rows(100.0, 200.0, 900.0, 3000.0), z)["mode"], "off")      # W1 - W2 = 1.4 Vega: AGN
+        self.assertEqual(H.ir_luminosity(wise_rows(10.0, 6.0, 2.0, 3.0), z)["mode"], "upper")             # not detected
+        self.assertEqual(H.ir_luminosity(wise_rows(10.0, 6.0, 2.0, 3.0).iloc[2:], z)["mode"], "off")      # no W1
+        self.assertEqual(H.ir_luminosity(wise_rows(10.0, 6.0, 1.0, 900.0, err=(0.1, 0.1, 1.0, 20.0)), z)["band"], "wise_w3")   # W4 400 x W3: not used
+
+    def test_energy_balance_helps_without_uv(self):
+        """SYNTHETIC: a dusty star-forming galaxy seen in optical + W1/W2 only; the dust luminosity pins its star formation."""
+        g = H.grid()
+        M, frac, _, _ = H.continuity_draws(12.8, 3000, seed=11)
+        k = int(np.argmax(frac > 0.06))
+        m = M[k] * 10 ** 10.3 / (M[k] @ g.at_logz(0.0)[1])
+        bands = ["sdss_u", "decam_g", "decam_r", "decam_i", "decam_z", "wise_w1", "wise_w2"]
+        f = H.model_photometry(bands, 0.05, 0.05, m, 0.0, 1.2)[0][0]
+        T = pd.DataFrame(dict(band=bands, flux=f, err_total=0.05 * f, status="ok", limit=np.nan, fit=True))
+        true_sfr = np.log10(frac[k] * m.sum() / 1e8)
+        a = H.fit(T, 0.05, 0.05, ir="off")
+        b = H.fit(T, 0.05, 0.05, ir=dict(log_lir=true_ldust(m, 0.0, 1.2), err=0.1))
+        self.assertLess(abs(b["log_sfr_p50"] - true_sfr), 0.1)
+        self.assertLess(abs(b["av_p50"] - 1.2), 0.3)
+        self.assertLess(b["log_sfr_p84"] - b["log_sfr_p16"], a["log_sfr_p84"] - a["log_sfr_p16"])
+
+
+class Indices(unittest.TestCase):
+    def test_ssp_trends(self):
+        """Dn4000 rises with age; HdA peaks near 0.3-1 Gyr (A stars); [MgFe]' rises with metallicity."""
+        IG = H.index_grid()
+        ages = H.grid().age
+        M = np.eye(42)
+        c = IG.composite(M, 0.0, 150.0)
+        old = ages > 1e9
+        self.assertTrue(np.all(np.diff(c["Dn4000"][old]) > -0.01))
+        self.assertTrue(1.9 < c["Dn4000"][np.argmin(abs(ages - 1e10))] < 2.4)
+        self.assertTrue(2e8 < ages[np.argmax(c["HdA"])] < 1.5e9)
+        lo, hi = IG.composite(M[[35]], -0.7, 150.0), IG.composite(M[[35]], 0.3, 150.0)
+        self.assertGreater(hi["MgFe"][0], lo["MgFe"][0])
+
+    def test_indices_pin_the_age(self):
+        """SYNTHETIC: a delayed-tau galaxy (another family) seen through a fibre (ugriz) with its Dn4000 and HdA: the two
+        families agree better than with the colours alone, and the truth lies inside the interval with the systematic term
+        (the indices fix the spectrum, not the history: the continuity family still reads 0.2 dex older)."""
+        g = H.grid()
+        m = H.delayed_bins([6.0], [1.5], g.edges)[0] * 1e10
+        bands = ["sdss_u", "sdss_g", "sdss_r", "sdss_i", "sdss_z"]
+        f = H.model_photometry(bands, 0.05, 0.05, m, 0.0, 0.3)[0][0]
+        T = pd.DataFrame(dict(band=bands, flux=f, err_total=0.05 * f, status="ok", limit=np.nan, fit=True))
+        c = H.index_grid().composite(m[None], 0.0, 150.0)
+        dn = c["Dn4000"][0] * 10 ** (-0.4 * 0.3 * (np.interp(4050, g.lam, g.kcal) - np.interp(3900, g.lam, g.kcal)))
+        idx = {"Dn4000": (dn, 0.02), "HdA": (c["HdA"][0], 0.3)}
+        _, _, Lr = g.at_logz(0.0)
+        true = np.log10((m * Lr) @ g.age / (m @ Lr) / 1e9)
+        r0, r1 = (H.fit(T, 0.05, 0.05, ir="off", indices=i, sigma_kms=150.0, ml_check=False) for i in (None, idx))
+        d0, d1 = (H.fit(T, 0.05, 0.05, ir="off", indices=i, sigma_kms=150.0, family="delayed", ml_check=False) for i in (None, idx))
+        self.assertLess(abs(r1["log_age_lw_p50"] - d1["log_age_lw_p50"]), 0.6 * abs(r0["log_age_lw_p50"] - d0["log_age_lw_p50"]))
+        self.assertTrue(r1["log_age_lw_p2.5_tot"] < true < r1["log_age_lw_p97.5_tot"])
+        self.assertEqual(r1["n_indices"], 2)
+        self.assertLess(max(abs(v) for v in r1["index_pull_best"].values()), 3)
+
+    def test_mgfe_and_balmer_drop(self):
+        v, e = H.mgfe_prime(4.0, 3.0, 2.5, 0.1, 0.1, 0.1)
+        self.assertAlmostEqual(v, np.sqrt(4.0 * (0.72 * 3.0 + 0.28 * 2.5)))
+        self.assertGreater(e, 0)
+        fl = []
+        self.assertEqual([k for k, _, _ in H._index_terms({"Dn4000": (1.5, 0.02), "HdA": (1.0, 0.5)}, "drop", fl)], ["Dn4000"])
+        self.assertEqual(fl[0]["code"], "balmer_dropped")
+        with self.assertRaises(ValueError):
+            H._index_terms({"D4000": (1.5, 0.02)}, "corrected", [])
+
+
+class Verdicts(unittest.TestCase):
+    def galaxy(self, logm=10.3):
+        M, _, _, _ = H.continuity_draws(12.8, 50, seed=5)
+        return synthetic_table(BANDS9, 0.05, M[7], -0.2, 0.4, logm)
+
+    def test_good_galaxy_ok_and_systematics(self):
+        r = H.fit(self.galaxy(), 0.05, 0.05)
+        self.assertEqual(r["grade"]["logm"], "ok")
+        self.assertFalse([f for f in r["flags"] if f["level"] == "bad"])
+        for k in H.GRADE_KEYS:
+            self.assertGreater(r[k + "_sys"], 0)
+            self.assertLessEqual(r[k + "_p16_tot"], r[k + "_p16"])
+            self.assertGreaterEqual(r[k + "_p97.5_tot"], r[k + "_p97.5"])
+        self.assertEqual(r["grade_logm"], r["grade"]["logm"])
+
+    def test_broken_band_is_bad(self):
+        """SYNTHETIC: one band from another aperture (five times too bright): no model fits; every grade bad."""
+        T = self.galaxy()
+        T.loc[T.band == "decam_z", "flux"] *= 5
+        r = H.fit(T, 0.05, 0.05)
+        self.assertIn("chi2_high", [f["code"] for f in r["flags"] if f["level"] == "bad"])
+        self.assertEqual(set(r["grade"].values()), {"bad"})
+
+    def test_mass_out_of_range_is_bad(self):
+        r = H.fit(self.galaxy(4.3), 0.05, 0.05, ml_check=False)
+        self.assertIn("mass_out_of_range", [f["code"] for f in r["flags"]])
+        self.assertEqual(r["grade"]["logm"], "bad")
+
+    def test_aperture_and_agn_checks(self):
+        r = H.fit(self.galaxy(), 0.05, 0.05, checks={"r_tractor_minus_sdss_cmodel_mag": 1.2, "w1_minus_w2_vega": 1.1})
+        codes = {f["code"]: f["level"] for f in r["flags"]}
+        self.assertEqual(codes.get("aperture_mismatch"), "bad")
+        self.assertEqual(codes.get("agn_w1w2"), "bad")
+        self.assertEqual(r["grade"]["log_sfr"], "bad")
+
+    def test_too_few_bands_flag(self):
+        r = H.fit(self.galaxy().iloc[3:5], 0.05, 0.05)
+        self.assertEqual(r["flags"][0]["code"], "too_few_bands")
+        self.assertEqual(r["grade"]["logm"], "bad")
+
+    def test_prior_weak_without_blue_light(self):
+        """SYNTHETIC: three red bands of an old galaxy say little about its star formation: graded weak, not ok."""
+        g = H.grid()
+        T = synthetic_table(["decam_i", "decam_z", "wise_w1"], 0.05, H.delayed_bins([10.0], [0.5], g.edges)[0], 0.0, 0.2, 10.5)
+        r = H.fit(T, 0.05, 0.05, ml_check=False)
+        self.assertEqual(r["grade"]["log_sfr"], "weak")
+
+    def test_young_light_flag(self):
+        """SYNTHETIC: a galaxy whose light is mostly from the last 100 Myr: flagged, with a wider mass error."""
+        g = H.grid()
+        m = H.delayed_bins([0.3], [0.2], g.edges)[0]
+        r = H.fit(synthetic_table(BANDS9, 0.05, m, -0.4, 0.2, 9.0), 0.05, 0.05, ml_check=False)
+        self.assertGreater(r["log_ssfr_p50"], -9.0)
+        self.assertIn("young_light", [f["code"] for f in r["flags"]])
+        self.assertGreaterEqual(r["logm_sys"], 0.4)
+
+    def test_population_prior_option(self):
+        T = self.galaxy()
+        r = H.fit(T.iloc[2:], 0.05, 0.05, prior="population")
+        self.assertEqual(r["prior"], "population")
+        self.assertIn("population_prior", [f["code"] for f in r["flags"]])
+        with self.assertRaises(ValueError):
+            H.fit(T, 0.05, 0.05, prior="gswlc")
+
+
+class Fibre(unittest.TestCase):
+    def test_fibre_reader(self):
+        row = {**{f"fiberFlux_{b}": v for b, v in zip("ugriz", (2.0, 8.0, 15.0, 20.0, 24.0))}, **{f"fiberFluxIvar_{b}": 100.0 for b in "ugriz"},
+               "extinction_r": 2.751 * 0.03, "ra": 1.0, "dec": 2.0}
+        p = H.fibre_photometry(row=row)
+        self.assertEqual(list(p.table.band), [f"sdss_{b}" for b in "ugriz"])
+        self.assertTrue(p.table.fit.all())
+        self.assertEqual(p.table.aperture[0], "sdss_fiber_3arcsec")
+        self.assertAlmostEqual(p.checks["ebv_sfd"], 0.03)
+        self.assertAlmostEqual(p.table.flux[2], 15.0 * 3.631 * 10 ** (0.4 * 2.285 * 0.03), places=6)
+
+
+class BrokenRealPhotometry(unittest.TestCase):
+    def test_big_galaxies_as_assembled_are_bad(self):
+        """REAL: M101 and NGC 1316 as assemble() built them (Tractor pieces of a big galaxy, negative W1 for M101): every grade bad."""
+        from pathlib import Path
+        d = json.loads((Path(__file__).parent / "hostsed_broken_photometry.json").read_text())
+        for name in ("M101", "NGC1316"):
+            ph = H.Photometry.from_json(json.dumps(d[name]["photometry"]))
+            r = H.fit(ph, d[name]["z_hel"], d[name]["z_hel"], systematics="table")
+            self.assertEqual(set(r["grade"].values()), {"bad"}, name)
+            self.assertIn("chi2_high", [f["code"] for f in r["flags"] if f["level"] == "bad"])
+
+
+if __name__ == "__main__":
+    unittest.main()
