@@ -35,4 +35,4 @@ The pictures in `assets/gallery/` are drawn by the scripts in `examples/`, excep
 | `measure-a-spectrum` | Five spectra of SN 2011fe | Pereira et al. 2013, A&A 554, A27, from WISeREP |
 | `shift-cosmology` | DES-SN5YR distances; Planck 2018 distance prior; DESI DR2 BAO | DES Collaboration 2024; Chen, Huang & Wang 2019; DESI Collaboration 2025 |
 | `terminal` | Output of three commands | Sources as on the card: SIMBAD, HyperLEDA, Cosmicflows-4, GALEX, Legacy Surveys, WISE, SDSS |
-| `check-your-estimator` | SYNTHETIC | |
+| `check-your-estimator`, `grey-or-dust` | SYNTHETIC | |

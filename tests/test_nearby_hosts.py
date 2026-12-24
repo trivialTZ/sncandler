@@ -104,6 +104,24 @@ class NearbyReview(unittest.TestCase):
             new = H.decide_nearby(*sn, z, [v], [c], None, cat.assign(z=z), z_err=1e-3, rules=rules)
             self.assertEqual((new.host.ra, new.klass, new.score, len(new.reasons)), (old.host.ra, old.klass, old.score, len(old.reasons)))
 
+    def test_a_blueshifted_transient_is_reviewed_too(self):
+        # M31, M81 and some Virgo galaxies have negative velocities: the sign must not change the method
+        c = tractor([dict(ra=150.0 + 1.5 * A, dec=0.0, type="EXP", flux_r=300.0), dict(ra=150.0 + 100 * A, dec=0.0, shape_r=20.0, flux_r=2e5)])
+        for z in (0.0005, -0.0005, 0.0):
+            cat = big([dict(name="BIG", ra=150.0 + 100 * A, dec=0.0, a_arcsec=180.0, z=z, z_kind="spec")])
+            v, _ = H.dlr_vote(150.0, 0.0, c, z)
+            d = H.decide_nearby(150.0, 0.0, z, [v], [c], None, cat, z_err=1e-3)
+            self.assertEqual((d.host.name, d.klass), ("BIG", "fair"))
+            self.assertEqual(np.isfinite(d.sep_kpc), z > 0)             # a blueshift gives no distance
+        self.assertAlmostEqual(H.unseen_prior(-0.0005), H.unseen_prior(0.001), 12)
+        self.assertFalse(H.is_nearby(np.nan) or H.is_nearby(None) or H.is_nearby(-9.0) or H.is_nearby(0.03) or H.is_nearby(0.01, H.RULES))
+        asked = []
+        T = dict(ls=None, ps1=None, sga=None)
+        with mock.patch.object(Q, "surroundings", return_value=(T, {})), mock.patch.object(Q, "nearby_galaxies", lambda *a: asked.append(a) or cat), \
+                mock.patch.multiple(Q, gaia=mock.DEFAULT, nsc=mock.DEFAULT, twomass_xsc=mock.DEFAULT):
+            Q.gather(150.0, 0.0, -0.0005)
+        self.assertEqual(len(asked), 1)
+
 
 class NearbyCatalogue(unittest.TestCase):
     def test_sizes_and_redshifts_are_joined(self):

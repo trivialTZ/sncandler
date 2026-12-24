@@ -39,7 +39,7 @@ jobs:
       - name: Install package and dev dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[plots,archive,spectra,bounds,dev]"
+          python -m pip install -e ".[salt,plots,archive,spectra,bounds,dev]"
 
       - name: Static checks (ruff)
         run: ruff check src/
@@ -47,16 +47,21 @@ jobs:
       - name: Templates (cached between runs; fetched from their authors when sedgrids.py changes)
         uses: actions/cache@v6
         with:
-          path: ~/.cache/sncandler/templates
-          key: templates-${{ hashFiles('src/sncandler/sedgrids.py', 'src/sncandler/hostspec.py') }}
+          path: |
+            ~/.cache/sncandler/templates
+            ~/.astropy/cache/sncosmo
+          key: templates-salt-${{ hashFiles('src/sncandler/sedgrids.py', 'src/sncandler/hostspec.py') }}
 
       - name: Fetch what the cache lacks
         run: |
           sncandler data --sed --get
           python -c "from sncandler import hostspec; print(hostspec.ssp_mini())"
+          python -c "import sncosmo; print(*[sncosmo.Model(m).source.version for m in ('salt2', 'salt3')], *[sncosmo.get_bandpass(b).name for b in ('ztfg', 'ztfr', 'ztfi')])"
 
       - name: Run offline unit tests
         run: pytest -q -n auto --dist loadfile --timeout 180 -rs --durations 10
 
-      - name: Run the example that needs no network
-        run: python examples/check_your_estimator.py --quick --out pictures
+      - name: Run the examples that need no network
+        run: |
+          python examples/check_your_estimator.py --quick --out pictures
+          python examples/grey_or_dust.py --quick --out pictures

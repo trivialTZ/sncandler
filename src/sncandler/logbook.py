@@ -10,11 +10,13 @@ from pathlib import Path
 import pandas as pd
 
 BEGIN = re.compile(r"^\s*<!--\s*BEGIN_([A-Za-z0-9_.\-]+)\s*-->")
+MARK = re.compile(r"^\s*<!--\s*(BEGIN|END)_[A-Za-z0-9_.\-]+\s*-->", re.M)
 WITHDRAWN = re.compile(r"\b(SUPERSEDED|RETRACTED|WITHDRAWN|OBSOLETE|REPLACED BY)\b|撤回|作废|取代")
 
 
 def index(*paths):
-    """One row per block: tag, date, withdrawn, title, file, first and last line, closed."""
+    """One row per block: tag, date, withdrawn, title, file, first and last line, closed.  A block ends at the END line of
+    its own tag (LANE_1 not at END_LANE_10, nor at a mention in the text), or unclosed where the next one begins."""
     rows = []
     for p in map(Path, paths):
         lines = p.read_text(errors="replace").splitlines()
@@ -25,9 +27,10 @@ def index(*paths):
                 i += 1
                 continue
             tag, j = m.group(1), i + 1
-            while j < len(lines) and f"END_{tag}" not in lines[j] and not BEGIN.match(lines[j]):
+            end = re.compile(r"^\s*<!--\s*END_" + re.escape(tag) + r"\s*-->")
+            while j < len(lines) and not end.match(lines[j]) and not BEGIN.match(lines[j]):
                 j += 1
-            closed = j < len(lines) and f"END_{tag}" in lines[j]
+            closed = j < len(lines) and bool(end.match(lines[j]))
             body = lines[i + 1:j]
             title = next((re.sub(r"^[#\-*\s]+", "", x).strip() for x in body if x.strip()), "")
             d = re.search(r"(20\d{2})-?(\d{2})-?(\d{2})", tag + " " + title)
@@ -52,12 +55,15 @@ def search(text, *paths):
 
 
 def append(path, tag, text):
-    """Append one block.  The file is opened for appending only, so two writers cannot erase each other.  Refuses a used tag."""
+    """Append one block.  The file is opened for appending only, so two writers cannot erase each other.  Refuses a used tag,
+    and text with a BEGIN or END line of its own (it would cut the block)."""
     p = Path(path)
     if not re.fullmatch(r"[A-Za-z0-9_.\-]+", tag):
         raise ValueError("tag: letters, digits, _ . - only")
     if p.exists() and (index(p).tag == tag).any():
         raise ValueError(f"tag {tag} is already used")
+    if MARK.search(text):
+        raise ValueError("the text holds a line that begins or ends a block: write it inside a sentence")
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     with open(p, "a") as f:
         f.write(f"\n<!-- BEGIN_{tag} -->\n### {tag} ({now})\n\n{text.strip()}\n<!-- END_{tag} -->\n")

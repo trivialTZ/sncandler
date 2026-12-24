@@ -61,18 +61,44 @@ def _archive(a):
     if a.action == "list":
         print("\n".join(f"{r[1]:12d}  {r[0]}" for r in C.manifest(out, first)))
     elif a.action == "show":
+        if len(a.what) < 2:
+            raise SystemExit(f"name the file too: sncandler archive show {first} FILE (sncandler archive list {first} names them)")
         print(C.read(first, a.what[1], out).decode(errors="replace"))
     elif a.action == "restore":
         n, alone = C.restore(first, out, a.root)
         print(f"{n} files restored to {Path(a.root, first)}" + (f"; left alone because they differ: {alone[:5]}" if alone else ""))
     elif a.action == "clear":
         bad = C.clear(a.root, first, out)
-        print("original deleted; get it back with: sncandler archive restore " + first if not bad else f"nothing deleted: {len(bad)} files changed or added since packing, e.g. {bad[:5]}")
+        if bad:
+            raise SystemExit("nothing deleted: " + _kept(bad))
+        print("original deleted; get it back with: sncandler archive restore " + first)
+
+
+def _kept(bad):
+    """What closeout.clear returned, in words: names of files that changed, and in brackets what else stopped it (a damaged bundle ...)."""
+    import re
+    other = [x for x in bad if re.match(r"\((no bundle|keep: |read-only folder: |the bundle |damaged or missing )", x)]
+    files = [x for x in bad if x not in other]
+    more = [f"{len(files)} files changed or added since packing, e.g. {files[:5]}"] if files else []
+    return "; ".join(more + [x[1:-1] for x in other[:5]] + ([f"and {len(other) - 5} more of this kind"] if len(other) > 5 else []))
+
+
+SALT_NAMES = ("salt2-extended-h17", "salt2-extended", "salt3-nir")          # sncosmo sources with a dash in their own name
 
 
 def _salt(text):
-    m, _, v = text.partition("-")
-    return m, (v or None)
+    """'salt3' -> ('salt3', None), 'salt2-2.4' -> ('salt2', '2.4'), 'salt3-nir-1.0' -> ('salt3-nir', '1.0')."""
+    m = next((n for n in SALT_NAMES if text == n or text.startswith(n + "-")), text.partition("-")[0])
+    return m, (text[len(m) + 1:] or None)
+
+
+def _rows(path):
+    """dossier.table_rows; a cell that cannot be read ends the command with its row and column, before anything is asked."""
+    from . import dossier as D
+    try:
+        return D.table_rows(path)
+    except ValueError as e:
+        raise SystemExit(f"{path}: {e}")
 
 
 def _sn(a):
@@ -84,7 +110,7 @@ def _sn(a):
     if a.list:
         if not a.out:
             raise SystemExit("--list needs --out FOLDER (one JSON per supernova; rerun to resume)")
-        if any(r.get("ra") is not None for r in D.table_rows(a.list)):
+        if any(r.get("ra") is not None for r in _rows(a.list)):
             print(D.POSITION_NOTICE, file=sys.stderr)
         done, total = D.run_list(a.list, a.out, picture_too=a.png, theme=a.theme, z=a.z, z_err=a.z_err, **kw)
         print(f"{done} new, {total} in {a.out}; table: {a.out}/summary.csv")
@@ -92,14 +118,16 @@ def _sn(a):
     ra, dec, z = a.ra, a.dec, a.z
     if a.table:
         want = D.parse_name(a.name)["name"] if a.name else ""
-        matches = [r for r in D.table_rows(a.table) if a.name and (r["name"] == a.name or D.parse_name(r["name"])["name"] == want)]
+        matches = [r for r in _rows(a.table) if a.name and (r["name"] == a.name or D.parse_name(r["name"])["name"] == want)]
         if not matches:
             raise SystemExit(f"{a.name}: not in {a.table}")
         if len(matches) > 1:
             raise SystemExit(f"{a.name}: multiple rows in {a.table}, use --list or specify a position")
         row = matches[0]
-        ra, dec, z = row.get("ra", ra), row.get("dec", dec), row.get("z", z)
-        a.z_err = row.get("z_err", a.z_err)
+        if ra is None and dec is None:                    # what is typed goes before the table
+            ra, dec = row.get("ra"), row.get("dec")
+        if z is None:                                     # z and its error belong together: not the typed z with the table's error
+            z, a.z_err = row.get("z"), a.z_err if a.z_err is not None else row.get("z_err")
     if (ra is None) != (dec is None):
         raise SystemExit("give both --ra and --dec")
     if not a.name and ra is None:
@@ -126,6 +154,7 @@ def _host(a):
     if a.list:
         if not a.out:
             raise SystemExit("--list needs --out FOLDER (one JSON per row; rerun to resume)")
+        _rows(a.list)
         print(D.POSITION_NOTICE, file=sys.stderr)
         done, total = D.run_list(a.list, a.out, z=a.z, z_err=a.z_err, **kw)
         print(f"{done} new, {total} in {a.out}; table: {a.out}/summary.csv")
@@ -153,7 +182,7 @@ def _host(a):
             if ra is None:
                 raise SystemExit(f"no position found for {name!r}: give RA DEC")
             if a.z is None and q.get("z", None) is not None:
-                a.z, a.z_err = q.get("z"), None
+                a.z, a.z_err = q.get("z"), q.err("z", None)
         r, bad, T = query.find_host(ra, dec, a.z if a.z is not None else nan, a.z_err if a.z_err is not None else nan, refresh=a.refresh)
         print(r)
         for k, v in bad.items():
@@ -223,7 +252,7 @@ def main(argv=None):
     n.add_argument("--dec", type=float)
     n.add_argument("--z", type=float, help="heliocentric redshift (used as given)")
     n.add_argument("--z-err", type=float)
-    n.add_argument("--table", help="your table (csv with name, ra, dec, optional z, z_err): use this name's row")
+    n.add_argument("--table", help="your table (csv with name, ra, dec, optional z, z_err): use this name's row for what is not typed")
     n.add_argument("--list", help="many supernovae: one name per line, or a csv with name (ra, dec, z, z_err); needs --out; resumable")
     n.add_argument("--out", help="folder for <name>.json, .csv and .png (with --list: summary.csv too)")
     n.add_argument("--png", action="store_true", help="with --list: also draw a picture per supernova")
@@ -232,7 +261,7 @@ def main(argv=None):
     n.add_argument("--band-map", help="rename bands to sncosmo names, e.g. g=ztfg,r=ztfr")
     n.add_argument("--spectra", action="store_true", help="download public TNS and WISeREP spectra and measure Si II 6355")
     n.add_argument("--templates", help="pPXF stellar templates (npz) for the host spectrum; default $SNCANDLER_TEMPLATES")
-    n.add_argument("--salt", default="salt3", help="SALT model[-version] for sncosmo: salt3 (default), salt2-2.4 (as ZTF DR2), salt2-T21")
+    n.add_argument("--salt", default="salt3", help="SALT model[-version] for sncosmo: salt3 (default), salt3-nir, salt2-2.4 (as ZTF DR2), salt2-T21")
     n.add_argument("--lang", default="en", choices=["en", "zh"])
     n.add_argument("--json", action="store_true", help="print the JSON instead of the card")
     n.add_argument("--no-host", action="store_true", help="skip the host step")
@@ -267,11 +296,14 @@ def main(argv=None):
             for r in sources.find(" ".join(a.text), publishable=a.publishable).itertuples():
                 print(f"{r.key:26s} {r.group:22s} {r.what[:110]}")
     elif a.cmd == "traps":
+        import shutil
+
         from . import sources
+        width = max(min(shutil.get_terminal_size((110, 24)).columns, 110), 40)          # longer lines are hard to read
         for r in sources.traps(" ".join(a.text)).itertuples():
-            print(textwrap.fill(f"[{r.topic}] {r.trap}", 110))
-            print(textwrap.fill("do: " + r.do, 110, initial_indent="    ", subsequent_indent="    "))
-            print(f"    ({r.evidence})\n")
+            print(textwrap.fill(f"[{r.topic}] {r.trap}", width))
+            print(textwrap.fill("do: " + r.do, width, initial_indent="    ", subsequent_indent="    "))
+            print(textwrap.fill(f"({r.evidence})", width, initial_indent="    ", subsequent_indent="    ") + "\n")
     elif a.cmd == "log":
         from . import logbook
         if a.show:
@@ -280,7 +312,10 @@ def main(argv=None):
             for _, r in logbook.search(a.search, *a.file).iterrows():
                 print(f"{r['date']:10s} {'WITHDRAWN ' if r['withdrawn'] else ''}{r['tag']}: {r['title'][:120]}")
     elif a.cmd == "archive":
-        return _archive(a)
+        try:
+            return _archive(a)
+        except (OSError, KeyError, ValueError) as e:                   # a damaged or missing bundle, a name that is not there: closeout says which
+            raise SystemExit(str(e.args[0]) if isinstance(e, KeyError) and e.args else str(e))
     elif a.cmd == "sn":
         return _sn(a)
     elif a.cmd == "zcmb":

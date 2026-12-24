@@ -5,15 +5,17 @@ PSF (diffimgpsf, 25 x 25, unit sum) is spline-shifted to the sub-pixel position 
 squares over its footprint, no background term.  Flux is put on one zero point through the header MAGZP (science-image ZP):
 flux = flux_DN 10^(0.4 (zp - MAGZP)); ZTF DR2 uses zp = 30 (AB).
 
-Checks (docs/VALIDATION.md, 2026-12-17):
-- 6 DR2 SNe (seed 20261217), 127 exposures at -15..+45 d: with DR2's baseline offset, ztfimg / DR2 median
-  1.0037, every SN 1.0030-1.0057 (105 epochs with DR2 S/N >= 5); robust SD of (ztfimg - DR2)/err_DR2 0.03-0.13 (same pixels);
-  errors 0.82-1.20 x DR2's.  With its own baseline (20 nearest epochs per band) every SN within 1 % (0.998-1.009), baselines
-  within 1.8 sigma of DR2's.  SALT2-T21 on these light curves minus the same fit on DR2's flux of the same exposures: x1
-  +0.04 (NMAD 0.10, |d| <= 0.22 = 0.64 sigma), c -0.003 (NMAD 0.007, |d| <= 0.05 = 0.76 sigma).  centroid(): DR2 header
-  positions 0.02-0.11" from the best, costing <= 0.23 %.
+Checks (docs/VALIDATION.md, 2026-12-23):
+- 6 DR2 SNe (seed 20261217), 125 exposures at -15..+45 d: with DR2's baseline offset, ztfimg / DR2 median
+  0.9995, robust SD 0.0018, every SN 0.9990-1.0014 (105 epochs with DR2 S/N >= 5; with the cubic shift of version 0.8.0 1.0039,
+  0.0040, 1.0030-1.0057); robust SD of (ztfimg - DR2)/err_DR2 0.03-0.09 (same pixels); errors 0.81-1.20 x DR2's.  With its own
+  baseline (20 nearest epochs per band) every SN within 1 % (0.995-1.005), baselines within 1.8 sigma of DR2's.  SALT2-T21 on
+  these light curves minus the same fit on DR2's flux of the same exposures: x1 +0.05 (NMAD 0.12, |d| <= 0.21 = 0.60 sigma), c
+  -0.006 (NMAD 0.011, |d| <= 0.05 = 0.77 sigma).  centroid(): DR2 header positions 0.02-0.11" from the best, costing <= 0.28 %.
 - SYNTHETIC injections (18, 19, 20 mag at zp 30) into 240 of those difference images without the SN: blank sky 0.9993 +-
-  0.0004 (2,856; 0.9976 +- 0.0010 at 20 mag), pull SD 0.94; host sites 1.0000 +- 0.0004 (3,395), pull SD 1.18.
+  0.0004 (2,856; 0.9976 +- 0.0010 at 20 mag), pull SD 0.94; host sites 1.0000 +- 0.0004 (3,397), pull SD 1.18.
+- SN 2021hpr (14 mag) minus the ZTF alerts, median mag: g -0.005 (17 epochs), r at seeing above 1.8" 0.000 (7), r below 1.8"
+  -0.030 (10).  Same-night repeats (7 pairs) scatter by 0.8-1.3 % per epoch; quoted error 1.4 %, rms pull 1.0 (g) and 0.6 (r).
 
 Lessons:
 - Position: use the position the light curve was photometered at (DR2: the light-curve header '# ra,dec'), not a catalogue's.
@@ -43,8 +45,15 @@ Lessons:
   21-22: 1.2 x; fainter: 1.0 x).  A baseline removes its mean, not its scatter.  Quoted errors came
   out 1.20-1.45 x too small.
 - chi2dof includes the source Poisson term; without it 9-11 % of real-SN epochs exceeded 3 where DR2's chi2
-  flag was never set.
-- Injection uses the PSF the fit uses: a wrong PSF model is not tested by it; the real-SN comparison bounds that (0.4 %).
+  flag was never set.  It includes the PSF-model error too: without that every epoch of S/N > 300 exceeded 3 (median 19).
+- One pixel can spoil a flux and leave the mean chi2 of the 100-200 core pixels below its limit.  quality 'bad pixel': the flux moves by more than
+  5 errors when one pixel is left out.  At the positions of the 7 supernovae the largest move in 552 real images is 3.2 errors.
+- The difference-image PSF is a little broader than the supernova on sharp images: a 7-pixel aperture on SN 2021hpr holds a
+  median 0.972 of the PSF flux in r below 1.6" (0.95-0.99), 1.011 above 1.8" (0.97-1.03).  So PSF fluxes of sharp r images come
+  out about 3 % brighter than those of soft ones, a bias in time and colour that follows the seeing.  Neither injections
+  nor the comparison with DR2 can see it: all three use the same PSF.  light_curve gives the ratio per epoch (ap_ratio) and
+  warns when it depends on seeing; it corrects nothing.  One supernova only; why the PSF is too broad was not found.
+- Injection uses the PSF and the shift the fit uses: an error of either is not tested by it.
 - Not done: IPAC's uncertainty image; its mask image (kind='mask' fetches it, nothing uses it); DR2's recalibration and
   colour term (CLRCOEFF); nightly averages (lightcurves.nightly).
 
@@ -74,6 +83,11 @@ EPOCH_COLUMNS = ("field,ccdid,qid,rcid,filtercode,filefracday,obsjd,seeing,magli
 PRODUCT = {"diff": "_scimrefdiffimg.fits.fz", "sci": "_sciimg.fits", "mask": "_mskimg.fits"}
 PRODUCT_PSF = {"diff": "_diffimgpsf.fits", "sci": "_sciimgdaopsfcent.fits"}
 RATE = (0.2, 1.2)                      # files per second IRSA served in December 2026
+PSF_ERR = 0.03                         # relative error of the PSF model (fit_psf): same-night repeats of a 14 mag supernova ask for
+                                       # 0.025 (68 %: 0.020-0.034), a median chi2 of 1 at S/N > 300 for 0.025, at S/N 100-300 for 0.03-0.05
+PSF_ERR_MAX = 0.10                     # a misfit that a PSF model wrong by this much explains does not make an epoch unusable
+PIXEL_SHIFT_MAX = 5.0                  # errors: a flux that one pixel moves by more is not usable
+AP_RADIUS = 7.0                        # pixels: the 14-pixel aperture of the last APCOR in the headers
 _sleep = time.sleep                    # tests replace it
 
 
@@ -256,15 +270,21 @@ def pixel(header, ra, dec):
     return float(x[0]), float(y[0])
 
 
-def placed(psf, x, y, shape):
-    """Full-size image with the PSF centred at (x, y): cubic-spline shift of the stamp, renormalised to unit sum (as IPAC's
-    forced photometry).  None when the stamp's footprint leaves the image."""
+def placed(psf, x, y, shape, order=5):
+    """Full-size image with the PSF centred at (x, y): spline shift of the stamp (order 5; order=3 is the cubic one used up to
+    version 0.8.0), renormalised to unit sum.  None when the stamp's footprint leaves the image.
+
+    Why not cubic: it broadens an undersampled stamp, so the flux comes out too bright, the more the farther the source is from
+    a pixel centre.  SYNTHETIC noise-free pixel-integrated Gaussian and Moffat (beta 4) stars at random sub-pixel phases, mean
+    flux error for a stamp FWHM of 1.9-2.0 pixels: cubic +0.3 to +0.7 %, quintic -0.2 to +0.05 %; at 2.6: +0.2 against 0.02 %.
+    Below 1.85 pixels no order is better than 0.5-1 % (real stamps: 1.74 and up, 97 % above 1.85).  REAL: against the published
+    DR2 fluxes of 93 exposures (S/N >= 8) the median ratio - 1 is -0.05 % with a robust SD of 0.18 % (cubic: +0.36, 0.40 %)."""
     from scipy.ndimage import shift
     h = psf.shape[0] // 2
     xi, yi = int(np.round(x)), int(np.round(y))
     if xi - h < 0 or yi - h < 0 or xi + h + 1 > shape[1] or yi + h + 1 > shape[0]:
         return None
-    ps = shift(psf, (y - yi, x - xi), order=3, mode="constant", cval=0.0)
+    ps = shift(psf, (y - yi, x - xi), order=order, mode="constant", cval=0.0)
     ps *= 1.0 / ps.sum()
     m = np.zeros(shape)
     m[yi - h:yi + h + 1, xi - h:xi + h + 1] = ps
@@ -278,14 +298,34 @@ def robust_sigma(data, min_pix=50):
     return 1.4826 * float(np.median(np.abs(v - np.median(v)))) if v.size >= min_pix else np.nan
 
 
+def _noise_values(data, flat=0.2, gap=10.0):
+    """The finite pixels without a fill value that holds a large share of them.  The MAD of a cut-out that is half fill is the
+    distance between fill and sky, and nothing would look like fill any more.  Two populations: an empty interval wider than
+    `gap` spreads between the 2 % and 98 % quantiles, one side flatter than flat x the other's spread: that side is fill."""
+    v = np.asarray(data, float)
+    v = np.sort(v[np.isfinite(v)])
+    for _ in range(3):                                          # more than one fill value
+        lo, hi = int(0.02 * v.size), int(0.98 * v.size)
+        if v.size < 50 or hi - lo < 2:
+            break
+        j = lo + int(np.argmax(np.diff(v[lo:hi])))
+        a, b = v[:j + 1], v[j + 1:]
+        sa, sb = (float(np.median(np.abs(u - np.median(u)))) for u in (a, b))
+        if not (v[j + 1] - v[j] > gap * max(sa, sb) and min(sa, sb) < flat * max(sa, sb)):
+            break
+        v = a if sa > sb else b
+    return v
+
+
 def mask_edges(data, nsig=20.0, grow=2, fill=True, min_fill=4, flat=0.2):
     """NaN on IPAC fill pixels, dilated by grow pixels.  Two kinds: regions below -nsig sigma that touch the cut-out border
     (image edges), and, with fill=True, flat plateaus anywhere: connected regions beyond +-nsig/2 sigma of
     at least min_fill pixels whose robust spread is below flat x sigma (a constant written over masked pixels; real residuals
     carry pixel noise).  One such plateau 11" from a DR2 SN, inside the PSF footprint, made the flux 15 % low.  Compact noisy
-    negative residuals (over-subtracted cores) are kept."""
+    negative residuals (over-subtracted cores) are kept.  sigma is that of the pixels that are not fill, so a cut-out that is
+    mostly fill (a position beside an uncovered area) is masked too."""
     from scipy.ndimage import binary_dilation, label
-    s = robust_sigma(data)
+    s = robust_sigma(_noise_values(data, flat), min_pix=10)
     if not np.isfinite(s):
         return data
     d = np.asarray(data, float)
@@ -307,54 +347,112 @@ def mask_edges(data, nsig=20.0, grow=2, fill=True, min_fill=4, flat=0.2):
     return d
 
 
-def fit_psf(data, psf, xy, others_xy=(), sigma=None, gain=None, poisson=True):
+def fit_psf(data, psf, xy, others_xy=(), sigma=None, gain=None, poisson=True, psf_err=PSF_ERR, order=5):
     """Amplitudes (DN) of the PSF at xy and at others_xy, fitted jointly by unweighted least squares over the pixels where any
-    shifted PSF is positive and data are finite.  Returns dict(amp, cov, chi2dof, masked, n_pix, sigma_pix) or None when the
-    target's footprint leaves the image (others off the image are dropped).
+    shifted PSF is positive and data are finite.  Returns dict(amp, cov, cov_stat, chi2dof, chi2dof_max, pixel_shift, masked, n_pix,
+    sigma_pix, n_others, model) or None when the target's footprint leaves the image (others off the image, on masked pixels or within 0.3 pixel
+    of the target or of each other are dropped: they cannot be told apart).  amp and cov are nan when 98 % of the target's PSF
+    lies on masked pixels.
 
-    Errors: Cov = G^-1 A^T V A G^-1 with V = sigma^2 + model / gain (the source's Poisson term; poisson=False or gain=None
-    leaves sigma^2 only).  sigma: pixel noise, default robust_sigma of the cut-out.  chi2dof over the
-    target's core (PSF > 1e-3 of its peak).  masked: share of the target PSF's weight on NaN pixels.
-    """
+    Errors: Cov = G^-1 A^T V A G^-1 with V = sigma^2 + model / gain + psf_err^2 sum_k M_k max(M_k), M_k = the fitted image of
+    source k.  The second term is the source's Poisson noise (poisson=False or gain=None leaves it out), the third the error of
+    the PSF model: the stamp is not the supernova's image to better than a few per cent of its peak, which without this term made
+    the quoted error of a 14 mag supernova 0.2 % where repeats of one night differ by 1.2 % per epoch.  With psf_err = 0.03 the
+    flux error is about 1.4 % on a bright source (REAL images: 1.0-1.7 %, larger in good seeing); below S/N 25 it grows by less
+    than 8 %.  It holds the part that changes from epoch to epoch, not a bias common to all sharp images.  cov_stat: without the third term.
+    sigma: pixel noise, default robust_sigma of the cut-out.  chi2dof over the target's core (PSF > 1e-3 of its peak);
+    chi2dof_max: the same if the PSF model were wrong by PSF_ERR_MAX.  pixel_shift: the largest change of the target's flux when one
+    pixel is left out, in flux errors (psf_err at least PSF_ERR).  masked: share of the target PSF's weight on NaN pixels.
+    psf_err=0, order=3 give the fluxes and errors of version 0.8.0."""
     sig = robust_sigma(data) if sigma is None else float(sigma)
-    m0 = placed(psf, xy[0], xy[1], data.shape)
+    m0 = placed(psf, xy[0], xy[1], data.shape, order)
     if m0 is None or not np.isfinite(sig):
         return None
-    models = [m0] + [m for m in (placed(psf, x, y, data.shape) for x, y in others_xy) if m is not None]
-    S = np.zeros(data.shape, bool)
-    for m in models:
-        S |= m > 0
-    good = S & np.isfinite(data)
+    ok = np.isfinite(data)
+
+    def hidden(m):
+        return float(1 - m[ok & (m > 0)].sum() / m[m > 0].sum())
+    masked, models, at = hidden(m0), [m0], [tuple(xy)]
+    for x, y in others_xy:
+        m = placed(psf, x, y, data.shape, order)
+        if m is not None and min(np.hypot(x - a, y - b) for a, b in at) > 0.3 and hidden(m) < 0.98:
+            models.append(m), at.append((x, y))
+    n = len(models)
+    out = dict(amp=np.full(n, np.nan), cov=np.full((n, n), np.nan), cov_stat=np.full((n, n), np.nan), chi2dof=np.nan, chi2dof_max=np.nan,
+               pixel_shift=np.nan, masked=masked, n_pix=0, sigma_pix=sig, n_others=n - 1, model=None)
+    if masked > 0.98:
+        return out
+    good = ok & np.any([m > 0 for m in models], axis=0)
     A = np.column_stack([m[good] for m in models])
-    G = A.T @ A
-    Gi = np.linalg.inv(G)
+    Gi = np.linalg.inv(A.T @ A)
     amp = Gi @ (A.T @ data[good])
     model = A @ amp
     V = np.full(model.size, sig ** 2)
     if poisson and gain:
         V = V + np.clip(model, 0, None) / float(gain)
-    cov = Gi @ (A.T * V) @ A @ Gi
-    w0 = m0[S].sum()
+    shape = (np.clip(A, 0, None) * A.max(0)) @ amp ** 2                  # sum_k M_k max(M_k): also for a negative ghost
     core = (m0 > 1e-3 * m0.max())[good]
-    r = (data[good] - model)[core]
-    chi2 = float(np.sum(r ** 2 / V[core]) / max(core.sum() - len(models), 1))
-    return dict(amp=amp, cov=cov, chi2dof=chi2, masked=float(1 - m0[good].sum() / w0) if w0 > 0 else 1.0, n_pix=int(good.sum()), sigma_pix=sig,
-                n_others=len(models) - 1)
+    r = data[good] - model
+    r2 = r[core] ** 2
+    B = A @ Gi
+    cov = [(B.T * v) @ B for v in (V, V + psf_err ** 2 * shape, V + max(psf_err, PSF_ERR) ** 2 * shape)]
+    moved = B[:, 0] * r / np.clip(1 - np.sum(B * A, axis=1), 1e-9, None)      # leave one pixel out of a linear fit: exact, no refit
+    chi2 = [float(np.sum(r2 / (V + e ** 2 * shape)[core]) / max(core.sum() - n, 1)) for e in (psf_err, max(psf_err, PSF_ERR_MAX))]
+    out.update(amp=amp, cov=cov[1], cov_stat=cov[0], chi2dof=chi2[0], chi2dof_max=chi2[1],
+               pixel_shift=float(np.abs(moved).max() / np.sqrt(cov[2][0, 0])), n_pix=int(good.sum()),
+               model=[a * m for a, m in zip(amp, models)])
+    return out
+
+
+def _aperture_ratio(d, f, x, y, gain, radius=AP_RADIUS):
+    """Light inside `radius` pixels over what the fitted PSF holds there, and its error (pixel, sky and source noise): 1 where the
+    PSF model has the supernova's width.  The other fitted sources and the median sky beyond the stamp are taken off.  nan below
+    S/N 5, with a masked pixel in the aperture, or without 100 sky pixels."""
+    from .imphot import ellipse_weights
+    amp, err = f["amp"][0], np.sqrt(f["cov_stat"][0, 0])
+    if not amp > 5 * err:
+        return np.nan, np.nan
+    yy, xx = np.mgrid[:d.shape[0], :d.shape[1]]
+    r = np.hypot(xx - x, yy - y)
+    D = d - sum(f["model"][1:], np.zeros(d.shape))
+    far = (r > 13.0) & np.isfinite(D)
+    w = ellipse_weights(d.shape, x, y, radius, sub=9)
+    if far.sum() < 100 or not np.isfinite(D[w > 0]).all():
+        return np.nan, np.nan
+    D = np.where(w > 0, D - np.median(D[far]), 0.0)
+    held, light = float(np.sum(w * f["model"][0])), float(np.sum(w * D))
+    var = f["sigma_pix"] ** 2 * (np.sum(w ** 2) + w.sum() ** 2 * np.pi / 2 / far.sum()) + (max(light, 0.0) / gain if gain else 0.0)
+    return light / held, float(np.sqrt(var)) / held
+
+
+def _magzp(header):
+    """Header MAGZP, or nan where it is missing or a placeholder (-999)."""
+    z = float(header.get("MAGZP", np.nan))
+    return z if 0 < z < 100 else np.nan
 
 
 def psf_flux(data, header, psf, ra, dec, others=(), zp=30.0, sigma=None, gain=None, poisson=True, edges=True, fill=True,
-             joint_within=16.0, max_chi2=3.0, max_masked=0.2):
+             joint_within=16.0, max_chi2=3.0, max_masked=0.2, psf_err=PSF_ERR, order=5):
     """Fixed-position PSF flux at (ra, dec) on a difference cut-out, on zero point zp (flux = DN x 10^(0.4 (zp - MAGZP))).
 
     others: (ra, dec) of other sources (the real SN when measuring a site near it) fitted jointly when within joint_within
     pixels; without it a site 3" from the SN picks up 4-13 % of the SN's flux.  gain: e-/DN, default the header GAIN.
     edges, fill: mask_edges switches (edges=False masks nothing; fill=False masks only regions that touch the border).
-    Returns dict(flux, flux_err, flux_dn, err_dn, chi2dof, masked, x, y, sigma_pix, gain, magzp, zp, quality, others_flux),
-    quality '' or reasons: 'off image', 'no MAGZP', 'noise' (too few pixels), 'masked' (> max_masked of the PSF weight on
-    NaN pixels), 'chi2' (> max_chi2, DR2's outlier flag).
+    psf_err, order: see fit_psf and placed (psf_err=0, order=3: as in version 0.8.0).
+    Returns dict(flux, flux_err, flux_err_stat, flux_dn, err_dn, chi2dof, masked, x, y, sigma_pix, gain, magzp, zp, quality,
+    usable, ap_ratio, ap_ratio_err, others_flux).  flux_err holds the PSF-model error, flux_err_stat only pixel and source noise.
+    quality: '' or reasons: 'off image', 'no MAGZP', 'noise' (too few pixels), 'masked' (> max_masked of the PSF weight on
+    NaN pixels), 'bad pixel' (one pixel moves the flux by more than 5 errors: a cosmic ray on the source), 'chi2' (> max_chi2, DR2's
+    outlier flag).  Select rows by usable, not by quality == '': 'chi2' alone is a warning.  usable is False for the other
+    reasons, and for 'chi2' only if a PSF model wrong by 10 % (PSF_ERR_MAX) does not explain the misfit: a second source 3 pixels
+    away does that (chi2 4-10 at S/N 6 in one DR2 SN), good epochs of a bright supernova do not (chi2 3-13 in 6 of 32).
+    What still passes as usable (SYNTHETIC): at S/N 100 a bad pixel that adds 10 % or a second source 1.5 pixels away that adds
+    15 %; at S/N 20 up to 30 and 40 %.
+    ap_ratio: light inside 7 pixels over the light of the fitted PSF there (_aperture_ratio); flux x ap_ratio is the aperture flux.
     """
     out = dict(flux=np.nan, flux_err=np.nan, flux_dn=np.nan, err_dn=np.nan, chi2dof=np.nan, masked=np.nan, x=np.nan, y=np.nan,
-               sigma_pix=np.nan, gain=np.nan, magzp=np.nan, zp=zp, quality="", others_flux=[])
+               sigma_pix=np.nan, gain=np.nan, magzp=np.nan, zp=zp, quality="", others_flux=[], flux_err_stat=np.nan, usable=False,
+               ap_ratio=np.nan, ap_ratio_err=np.nan)
     d = mask_edges(np.asarray(data, float), fill=fill) if edges else np.asarray(data, float)
     x, y = pixel(header, ra, dec)
     g = float(header.get("GAIN", 6.2)) if gain is None else float(gain)
@@ -364,23 +462,28 @@ def psf_flux(data, header, psf, ra, dec, others=(), zp=30.0, sigma=None, gain=No
         if np.hypot(xo - x, yo - y) < joint_within:
             oxy.append((xo, yo))
     out.update(x=x, y=y, gain=g)
-    f = fit_psf(d, psf, (x, y), oxy, sigma, g, poisson)
+    f = fit_psf(d, psf, (x, y), oxy, sigma, g, poisson, psf_err, order)
     if f is None:
-        out["quality"] = "off image" if placed(psf, x, y, d.shape) is None else "noise"
+        out["quality"] = "off image" if placed(psf, x, y, d.shape, order) is None else "noise"
         return out
-    if "MAGZP" not in header:
+    mz = _magzp(header)
+    if not np.isfinite(mz):
         out["quality"] = "no MAGZP"
         return out
-    k = 10 ** (0.4 * (zp - float(header["MAGZP"])))
+    k = 10 ** (0.4 * (zp - mz))
     e = np.sqrt(np.diag(f["cov"]))
-    q = [w for w, bad in (("masked", f["masked"] > max_masked), ("chi2", f["chi2dof"] > max_chi2)) if bad]
+    q = [w for w, bad in (("masked", f["masked"] > max_masked), ("bad pixel", f["pixel_shift"] > PIXEL_SHIFT_MAX),
+                          ("chi2", f["chi2dof"] > max_chi2)) if bad]
     out.update(flux=f["amp"][0] * k, flux_err=e[0] * k, flux_dn=f["amp"][0], err_dn=e[0], chi2dof=f["chi2dof"], masked=f["masked"],
-               sigma_pix=f["sigma_pix"], magzp=float(header["MAGZP"]), quality=";".join(q),
-               others_flux=[(a * k, s * k) for a, s in zip(f["amp"][1:], e[1:])])
+               sigma_pix=f["sigma_pix"], magzp=mz, quality=";".join(q),
+               others_flux=[(a * k, s * k) for a, s in zip(f["amp"][1:], e[1:])], flux_err_stat=np.sqrt(f["cov_stat"][0, 0]) * k)
+    out["usable"] = bool(not {"masked", "bad pixel"} & set(q) and np.isfinite(out["flux"]) and out["flux_err"] > 0 and not f["chi2dof_max"] > max_chi2)
+    if np.isfinite(out["flux"]):
+        out["ap_ratio"], out["ap_ratio_err"] = _aperture_ratio(d, f, x, y, g)
     return out
 
 
-def centroid(images, ra, dec, half_arcsec=1.6, step_arcsec=0.1, fine_arcsec=0.02, min_snr=10.0, min_images=3):
+def centroid(images, ra, dec, half_arcsec=1.6, step_arcsec=0.1, fine_arcsec=0.02, min_snr=10.0, min_images=3, order=5):
     """Best point-source position near (ra, dec) on the SN's own difference images: offsets east / north on a grid
     of +-half_arcsec in step_arcsec, then +-6 fine steps, maximising sum_e (sum P D)^2 / (sum P^2 sigma_e^2) over images whose
     PSF S/N at (ra, dec) is >= min_snr.  images: dicts (or tuples) with data, header, psf.
@@ -394,7 +497,7 @@ def centroid(images, ra, dec, half_arcsec=1.6, step_arcsec=0.1, fine_arcsec=0.02
         D, H, P = (im["data"], im["header"], im["psf"]) if isinstance(im, dict) else im
         D = mask_edges(np.asarray(D, float))
         x, y = pixel(H, ra, dec)
-        f = fit_psf(D, P, (x, y), poisson=False)
+        f = fit_psf(D, P, (x, y), poisson=False, psf_err=0.0, order=order)
         if f is None or not f["amp"][0] / np.sqrt(f["cov"][0, 0]) >= min_snr:
             continue
         xe, ye = pixel(H, ra + 1 / 3600 / np.cos(np.radians(dec)), dec)
@@ -404,7 +507,7 @@ def centroid(images, ra, dec, half_arcsec=1.6, step_arcsec=0.1, fine_arcsec=0.02
         return dict(ok=False, n=len(ims))
 
     def at(D, P, x, y, E, N, de, dn):
-        return placed(P, x + de * E[0] + dn * N[0], y + de * E[1] + dn * N[1], D.shape)
+        return placed(P, x + de * E[0] + dn * N[0], y + de * E[1] + dn * N[1], D.shape, order)
 
     def score(de, dn):
         s = 0.0
@@ -425,8 +528,8 @@ def centroid(images, ra, dec, half_arcsec=1.6, step_arcsec=0.1, fine_arcsec=0.02
                     bs, best = s, (de, dn)
     rat = []
     for D, P, sig, x, y, E, N in ims:
-        a0 = fit_psf(D, P, (x, y), poisson=False)["amp"][0]
-        a1 = fit_psf(D, P, (x + best[0] * E[0] + best[1] * N[0], y + best[0] * E[1] + best[1] * N[1]), poisson=False)["amp"][0]
+        a0 = fit_psf(D, P, (x, y), poisson=False, order=order)["amp"][0]
+        a1 = fit_psf(D, P, (x + best[0] * E[0] + best[1] * N[0], y + best[0] * E[1] + best[1] * N[1]), poisson=False, order=order)["amp"][0]
         rat.append(a0 / a1)
     return dict(ok=True, n=len(ims), ra=ra + best[0] / 3600 / np.cos(np.radians(dec)), dec=dec + best[1] / 3600, d_east=best[0], d_north=best[1],
                 offset_arcsec=float(np.hypot(*best)), ratio=float(np.median(rat)))
@@ -468,11 +571,50 @@ def _baseline(f, e, nmin):
     return b, float(np.sqrt(1 / w.sum())), k, int(keep.sum())
 
 
+def _seeing_check(t, min_snr=50.0, min_n=8):
+    """Per band: does the aperture-to-PSF flux ratio of the bright epochs depend on seeing?  A straight line through ap_ratio with
+    weights 1 / (ap_ratio_err^2 + 0.01^2); slope error from the scatter about it.  change: slope x (90 % - 10 % quantile of the
+    seeing).  depends: |slope| > 3 errors and |change| > 0.01.  A constant ratio other than 1 is not flagged (part of the zero point).
+    False alarms (SYNTHETIC, a ratio that scatters by 2-3 % but does not depend on seeing): 2 % at 8 epochs, 0.5 % at 25."""
+    out = {}
+    for b, x in t[~t.is_baseline & t.usable].groupby("band"):
+        x = x[(x.flux_raw > min_snr * x.flux_err_stat) & np.isfinite(x.ap_ratio) & np.isfinite(x.seeing.astype(float))]
+        if len(x) < min_n:
+            out[b] = dict(n=len(x), depends=None)
+            continue
+        z, y, w = x.seeing.to_numpy(float), x.ap_ratio.to_numpy(float), 1 / (x.ap_ratio_err.to_numpy(float) ** 2 + 0.01 ** 2)
+        zc, ym = z - np.average(z, weights=w), np.average(y, weights=w)
+        sxx = np.sum(w * zc ** 2)
+        k = np.sum(w * zc * y) / sxx if sxx > 0 else np.nan
+        e = np.sqrt(max(np.sum(w * (y - ym - k * zc) ** 2) / (len(x) - 2), 1.0) / sxx) if sxx > 0 else np.nan
+        ch = k * float(np.subtract(*np.quantile(z, [0.9, 0.1])))
+        out[b] = dict(n=len(x), ratio=float(ym), slope=float(k), slope_err=float(e), change=float(ch),
+                      depends=bool(abs(k) > 3 * e and abs(ch) > 0.01) if np.isfinite(e) else None)
+    return out
+
+
+def _repeat_check(t, keys, gap=0.2, min_snr=25.0):
+    """Per band: rms pull (difference over its quoted error) and rms relative difference / sqrt 2 of consecutive epochs of one
+    group less than gap days apart, both above min_snr.  The only test of the quoted errors at maximum: err_scale rests on faint epochs."""
+    rows = []
+    x = t[~t.is_baseline & t.usable & (t.flux_raw > min_snr * t.flux_err_stat)]
+    for k, g in x.sort_values("mjd").groupby(keys):
+        d = np.diff(g.mjd) < gap
+        f, e = g.flux_raw.to_numpy(float), g.flux_err.to_numpy(float)
+        rows += [dict(band=BAND[k[-1]], pull=p, rel=r) for p, r, near in zip(np.diff(f) / np.hypot(e[1:], e[:-1]), 2 * np.diff(f) / (f[1:] + f[:-1]), d) if near]
+    r = pd.DataFrame(rows, columns=["band", "pull", "rel"])
+    return {b: dict(n=len(v), pull_rms=float(np.sqrt(np.mean(v.pull ** 2))), scatter=float(np.sqrt(np.mean(v.rel ** 2) / 2))) for b, v in r.groupby("band")}
+
+
 def light_curve(ra, dec, sn_window, start=None, end=None, bands="gr", group="all", max_epochs=None, n_baseline=20, pick="nearest",
                 min_baseline=3, size_pix=41, zp=30.0, others=(), rescale=True, min_rescale=15, max_files=150, with_references=True,
-                verbose=True, images=None, **quality):
-    """Forced PSF photometry of a source at (ra, dec) on every usable ZTF difference image, in the column layout of
-    sncandler.lightcurves (mjd, band ztfg/ztfr/ztfi, flux, flux_err, zp, plus quality), so fit_salt and lcparams accept it.
+                verbose=True, images=None, psf_err=PSF_ERR, order=5, **quality):
+    """Forced PSF photometry of a source at (ra, dec) on every good ZTF difference image, in the column layout of
+    sncandler.lightcurves (mjd, band ztfg/ztfr/ztfi, flux, flux_err, zp, plus quality and usable).
+
+    The table also holds rows that no fit may see (missing files, masked pixels, groups without a baseline) and the baseline
+    epochs.  Give a fit t[t.usable & ~t.is_baseline]; quality says why a row is not usable.  Do not select quality == '':
+    'chi2' alone is a warning that good epochs of a bright supernova carry (psf_flux).
 
     sn_window: (first, last) MJD that may hold SN light.  Measured: usable epochs between start and end (default sn_window),
     at most max_epochs spread evenly in time per band.  Baseline: up to n_baseline usable epochs per field / CCD / quadrant /
@@ -480,17 +622,22 @@ def light_curve(ra, dec, sn_window, start=None, end=None, bands="gr", group="all
     level can drift, e.g. yearly medians -225 to +713 counts in one DR2 SN, and 8 spread epochs put one of 6 DR2 SNe 9 %
     low).  Their clipped inverse-variance mean is subtracted from that group (column baseline; its error baseline_err is
     common to the group and NOT added to flux_err).  Groups with fewer than min_baseline baseline points keep flux
-    unsubtracted and quality 'no baseline'.  err_scale: robust SD of a group's baseline pulls (DR2's e_scale); with rescale,
-    errors are multiplied by it when it exceeds 1 and rests on >= min_rescale points (8 points read 0.26-1.56 in 12 groups
-    where DR2's 100+ read about 1).  group='main': only the field / CCD / quadrant with most epochs.  DR2 counts its SN range
+    unsubtracted, with quality 'no baseline' and usable False.  err_scale: robust SD of a group's baseline pulls (DR2's e_scale); with
+    rescale, flux_err_stat and baseline_err are multiplied by it when it exceeds 1 and rests on >= min_rescale points (8 points
+    read 0.26-1.56 in 12 groups where DR2's 100+ read about 1).  flux_err = flux_err_stat and the PSF-model error (psf_err,
+    fit_psf) in quadrature.  group='main': only the field / CCD / quadrant with most epochs.  DR2 counts its SN range
     as t0 - 100 ... t0 + 450 d (observer frame).
-    others: positions fitted jointly.  quality keywords go to epochs().  images: a list to which each measured cut-out is
-    appended as dict(data, header, psf, epoch) for centroid() or recover().
+    ap_ratio, ap_ratio_err: light in a 7-pixel aperture over the fitted PSF's light there, per epoch.  A UserWarning says when it
+    depends on seeing at S/N > 50 (report 'seeing_check'): then the PSF fluxes of sharp and soft images are probably not on one scale
+    (r band of SN 2021hpr: median ratio 0.972 below 1.6", 1.011 above 1.8").  Nothing is corrected; flux_raw x ap_ratio is the
+    aperture flux.  report 'repeats': same-night repeats against the quoted errors.
+    others: positions fitted jointly.  psf_err, order: fit_psf, placed.  quality keywords go to epochs().  images: a list to
+    which each measured cut-out is appended as dict(data, header, psf, epoch) for centroid() or recover().
 
     Downloads: 2 files per epoch (cut-out and PSF), one at a time.  Before fetching, the number of files not yet cached and
     the time at 0.2-1.2 files/s are printed; more than max_files raises RuntimeError (raise max_files on purpose).  A dead
     service raises query.SourceDown: run again, finished files come from the cache.  A missing file gives quality 'no image'.
-    Returns the table; .attrs['report'] holds files fetched, groups, reference depth and dates.
+    Returns the table; .attrs['report'] holds files fetched, groups, reference depth and dates, seeing_check, repeats.
     """
     lo, hi = sn_window
     start, end = lo if start is None else start, hi if end is None else end
@@ -510,7 +657,7 @@ def light_curve(ra, dec, sn_window, start=None, end=None, bands="gr", group="all
     base = pd.concat([choose(x) for _, x in out_win.groupby(keys)]) if len(out_win) else out_win
     todo = pd.concat([sn.assign(is_baseline=False), base.assign(is_baseline=True)]).sort_values("mjd").reset_index(drop=True)
     if not len(todo):
-        t = pd.DataFrame(columns=["mjd", "band", "flux", "flux_err", "zp", "quality", "is_baseline"])
+        t = pd.DataFrame(columns=["mjd", "band", "flux", "flux_err", "zp", "quality", "usable", "is_baseline"])
         t.attrs["report"] = dict(position=(ra, dec), epochs=0, files=0, fetched=0, groups=[], usable=len(ok), listed=len(E))
         return t
     urls = []
@@ -532,22 +679,23 @@ def light_curve(ra, dec, sn_window, start=None, end=None, bands="gr", group="all
         try:
             D, H, P = cutout(e, ra, dec, size_pix, "diff")
         except NoImage as x:
-            rows.append(r | dict(flux_raw=np.nan, flux_err=np.nan, quality="no image", note=str(x)[:120]))
+            rows.append(r | dict(flux_raw=np.nan, flux_err=np.nan, flux_err_stat=np.nan, ap_ratio=np.nan, ap_ratio_err=np.nan, quality="no image",
+                                 usable=False, note=str(x)[:120]))
             continue
         got += fresh
         if verbose and fresh and got % 20 < 2:
             print(f"ztfimg: {got}/{new} files, {got / max(time.time() - t0, 1e-9):.2f} files/s", file=sys.stderr)
-        m = psf_flux(D, H, P, ra, dec, others=others, zp=zp)
+        m = psf_flux(D, H, P, ra, dec, others=others, zp=zp, psf_err=psf_err, order=order)
         if images is not None:
             images.append(dict(data=D, header=H, psf=P, epoch=e.to_dict()))
-        rows.append(r | dict(flux_raw=m["flux"], flux_err=m["flux_err"], chi2dof=m["chi2dof"], masked=m["masked"], x=m["x"], y=m["y"],
-                             magzp=m["magzp"], quality=m["quality"]))
+        rows.append(r | dict(flux_raw=m["flux"], magzp=m["magzp"]) | {c: m[c] for c in (
+            "flux_err", "flux_err_stat", "chi2dof", "masked", "x", "y", "ap_ratio", "ap_ratio_err", "quality", "usable")})
     t = pd.DataFrame(rows)
     t["zp"] = zp
     t["flux"], t["baseline"], t["baseline_err"], t["err_scale"] = t.flux_raw, np.nan, np.nan, np.nan
     rep = dict(position=(ra, dec), epochs=len(todo), files=len(urls), fetched=new, groups=[])
     for k, x in t.groupby(keys):
-        b = x[x.is_baseline & (x.quality == "")]
+        b = x[x.is_baseline & x.usable]
         bl, be, ks, nb = _baseline(b.flux_raw.to_numpy(float), b.flux_err.to_numpy(float), min_baseline)
         g = dict(zip(keys, k), n=len(x), n_base=nb, baseline=bl, baseline_err=be, err_scale=ks)
         if refs is not None:
@@ -558,23 +706,34 @@ def light_curve(ra, dec, sn_window, start=None, end=None, bands="gr", group="all
         rep["groups"].append(g)
         if not np.isfinite(bl):
             t.loc[x.index, "quality"] = [";".join(filter(None, (q, "no baseline"))) for q in x.quality]
+            t.loc[x.index, "usable"] = False
             continue
         s = max(ks, 1.0) if rescale and np.isfinite(ks) and nb >= min_rescale else 1.0
         t.loc[x.index, ["flux", "baseline", "baseline_err", "err_scale"]] = np.column_stack(
-            [x.flux_raw - bl, np.full(len(x), bl), np.full(len(x), be), np.full(len(x), ks)])
-        t.loc[x.index, "flux_err"] = x.flux_err * s
-    lead = ["mjd", "band", "flux", "flux_err", "zp", "quality", "is_baseline"]
+            [x.flux_raw - bl, np.full(len(x), bl), np.full(len(x), be * s), np.full(len(x), ks)])
+        g["baseline_err"] = be * s
+        # the baseline scatter measures pixel noise and host residuals, not the PSF-model error: that part is not scaled
+        t.loc[x.index, "flux_err"] = np.sqrt((s ** 2 - 1) * x.flux_err_stat ** 2 + x.flux_err ** 2)
+        t.loc[x.index, "flux_err_stat"] = s * x.flux_err_stat
+    rep["seeing_check"], rep["repeats"] = _seeing_check(t), _repeat_check(t, keys)
+    for b, c in rep["seeing_check"].items():
+        if c["depends"]:
+            warnings.warn(f"ztfimg: in {b} the aperture-to-PSF flux ratio changes by {c['change']:+.3f} between sharp and soft images "
+                          f"({c['slope']:+.3f} +- {c['slope_err']:.3f} per arcsec, {c['n']} epochs): PSF fluxes of sharp and soft images may not be on "
+                          "one scale, or host light left in the difference image lies in the aperture; see ap_ratio", stacklevel=2)
+    lead = ["mjd", "band", "flux", "flux_err", "zp", "quality", "usable", "is_baseline"]
     t = t[lead + [c for c in t if c not in lead]]
     t.attrs["report"] = rep
     return t
 
 
 # ------------------------------------------------------------------ fake supernovae (SYNTHETIC)
-def inject(data, psf, x, y, flux, gain=None, rng=None):
+def inject(data, psf, x, y, flux, gain=None, rng=None, order=5):
     """SYNTHETIC: data + flux x PSF centred at pixel (x, y), plus the source's Poisson noise in the Gaussian approximation
     (variance flux P / gain, DN^2; none if gain or rng is None).  flux in DN of this image.  The PSF is the one the fit uses
-    (spline-shifted stamp): injection and measurement share it, so a wrong PSF model is NOT tested here."""
-    m = placed(psf, x, y, np.shape(data))
+    (spline-shifted stamp): injection and measurement share it, so a wrong PSF model or shift is NOT tested here (ap_ratio of
+    psf_flux does that on a bright source)."""
+    m = placed(psf, x, y, np.shape(data), order)
     if m is None:
         raise ValueError("injection footprint leaves the image")
     src = flux * m
@@ -584,7 +743,8 @@ def inject(data, psf, x, y, flux, gain=None, rng=None):
     return np.asarray(data, float) + src + np.where(m > 0, noise, 0.0)
 
 
-def recover(images, sites, fluxes, rng=None, zp=30.0, others=(), keep=("mjd", "band", "filefracday", "field", "ccdid", "qid", "seeing")):
+def recover(images, sites, fluxes, rng=None, zp=30.0, others=(), keep=("mjd", "band", "filefracday", "field", "ccdid", "qid", "seeing"),
+            order=5):
     """SYNTHETIC: inject point sources of each flux (on zero point zp) at each site of each image and measure them with psf_flux.
 
     images: dicts with data, header, psf (and optionally epoch: a row of epochs() whose `keep` fields are copied); use
@@ -593,7 +753,9 @@ def recover(images, sites, fluxes, rng=None, zp=30.0, others=(), keep=("mjd", "b
     Returns one row per image x site x flux: flux_inj, flux_0 (measured with nothing injected: the image's own residual at the
     site), flux_rec, ratio = (flux_rec - flux_0) / flux_inj (the estimator's response), ratio_raw = flux_rec / flux_inj (what a
     light curve without a baseline would read), pull = (flux_rec - flux_inj) / flux_err (image noise, host residual and the
-    source's noise against the quoted error), quality.  Column SYNTHETIC.
+    source's noise against the quoted error), quality, usable.  Column SYNTHETIC.
+    The error here leaves out the PSF-model term (psf_err=0): the fake has exactly the PSF of the fit, so the pulls test the
+    pixel and source noise only.  The error of a real source is larger (fit_psf).
     """
     rng = np.random.default_rng() if rng is None else rng
     rows = []
@@ -601,17 +763,17 @@ def recover(images, sites, fluxes, rng=None, zp=30.0, others=(), keep=("mjd", "b
         D, H, P = im["data"], im["header"], im["psf"]
         meta = {k: im.get("epoch", {}).get(k) for k in keep if k in im.get("epoch", {})}
         g = float(H.get("GAIN", 6.2))
-        k = 10 ** (0.4 * (zp - float(H["MAGZP"]))) if "MAGZP" in H else np.nan
+        k = 10 ** (0.4 * (zp - _magzp(H)))
         for _, s in sites.iterrows():
-            m0 = psf_flux(D, H, P, s.ra, s.dec, others=others, zp=zp)
+            m0 = psf_flux(D, H, P, s.ra, s.dec, others=others, zp=zp, psf_err=0.0, order=order)
             base = meta | {c: s[c] for c in sites.columns} | dict(flux_0=m0["flux"], chi2_0=m0["chi2dof"])
             if m0["quality"] == "off image" or not np.isfinite(k):
                 continue
             for f in np.atleast_1d(fluxes):
-                Dj = inject(mask_edges(np.asarray(D, float)), P, m0["x"], m0["y"], f / k, g, rng)
-                m1 = psf_flux(Dj, H, P, s.ra, s.dec, others=others, zp=zp, edges=False)
+                Dj = inject(mask_edges(np.asarray(D, float)), P, m0["x"], m0["y"], f / k, g, rng, order)
+                m1 = psf_flux(Dj, H, P, s.ra, s.dec, others=others, zp=zp, edges=False, psf_err=0.0, order=order)
                 rows.append(base | dict(flux_inj=float(f), flux_rec=m1["flux"], flux_err=m1["flux_err"], chi2dof=m1["chi2dof"],
-                                        masked=m1["masked"], quality=m1["quality"], ratio=(m1["flux"] - m0["flux"]) / f,
+                                        masked=m1["masked"], quality=m1["quality"], usable=m1["usable"], ratio=(m1["flux"] - m0["flux"]) / f,
                                         ratio_raw=m1["flux"] / f, pull=(m1["flux"] - f) / m1["flux_err"]))
     t = pd.DataFrame(rows)
     t["SYNTHETIC"] = True
@@ -621,7 +783,11 @@ def recover(images, sites, fluxes, rng=None, zp=30.0, others=(), keep=("mjd", "b
 
 def bias_table(rec, by="flux_inj", bins=None, good_only=True):
     """SYNTHETIC summary of recover(): per bin of `by` (or per value when bins is None): n, mean ratio and its error, median
-    ratio, median ratio_raw, robust SD of the pulls (1 = errors right), median flux_0 over flux_inj (additive residual)."""
+    ratio, median ratio_raw, robust SD of the pulls (1 = errors right), median flux_0 over flux_inj (additive residual).
+    good_only: rows with an empty quality.  An empty table when nothing was measured."""
+    cols = [by, "n", "ratio_mean", "ratio_err", "ratio_median", "ratio_raw_median", "pull_rsd", "flux0_over_inj"]
+    if not len(rec):
+        return pd.DataFrame(columns=cols + ["SYNTHETIC"])
     r = rec[rec.quality == ""] if good_only else rec
     key = pd.cut(r[by], bins) if bins is not None else r[by]
     out = []
@@ -630,7 +796,7 @@ def bias_table(rec, by="flux_inj", bins=None, good_only=True):
         out.append({by: k, "n": len(x), "ratio_mean": x.ratio.mean(), "ratio_err": x.ratio.std(ddof=1) / np.sqrt(len(x)) if len(x) > 1 else np.nan,
                     "ratio_median": x.ratio.median(), "ratio_raw_median": x.ratio_raw.median(),
                     "pull_rsd": 1.4826 * float(np.median(np.abs(p - np.median(p)))), "flux0_over_inj": float(np.median(x.flux_0 / x.flux_inj))})
-    t = pd.DataFrame(out)
+    t = pd.DataFrame(out, columns=cols)
     t["SYNTHETIC"] = True
     return t
 

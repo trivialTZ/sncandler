@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import calendar
 import fcntl
+import hashlib
 import http.client
 import io
 import json
@@ -91,23 +92,29 @@ def redact(text):
 
 
 def read_secrets(path):
-    """A secrets file -> dict.  KEY=VALUE lines ('export ' and quotes stripped, '#' comments) and netrc entries
-    'machine HOST login L password P', read as HOST.login and HOST.password.  Warns if others can read the file."""
+    """A secrets file -> dict.  KEY=VALUE lines ('export ' and quotes stripped) and netrc entries 'machine HOST login L
+    password P', read as HOST.login and HOST.password.  Lines that start with '#' are skipped; after a value, ' #' starts a
+    comment.  Warns if others can read the file."""
     p = Path(path).expanduser()
     if p.stat().st_mode & 0o077:
         warnings.warn(f"{p} can be read by other users: chmod 600 it")
-    text, d = p.read_text(), {}
-    toks, host = text.split(), None
-    for i, t in enumerate(toks[:-1]):
+    lines, d = [x.strip() for x in p.read_text().splitlines() if not x.lstrip().startswith("#")], {}
+    toks, host, i = [(t, n) for n, x in enumerate(lines) for t in x.split()], None, 0
+    while i < len(toks) - 1:
+        (t, n), (v, _) = toks[i], toks[i + 1]
+        if t.startswith("#"):                             # not a value (those are stepped over): the rest of the line is a comment
+            i = next((j for j in range(i, len(toks)) if toks[j][1] != n), len(toks))
+            continue
         if t == "machine":
-            host = toks[i + 1]
+            host = v
         elif t in ("login", "password", "account") and host:
-            d[f"{host}.{t}"] = toks[i + 1]
-    for line in text.splitlines():
-        line = line.strip()
-        if "=" in line and not line.startswith("#"):
+            d[f"{host}.{t}"] = v
+        i += 2 if t in ("machine", "login", "password", "account") else 1
+    for line in lines:
+        if "=" in line:
             k, v = line.split("=", 1)
-            d[re.sub(r"^export\s+", "", k.strip())] = v.strip().strip("'\"")
+            q = re.match(r"\s*(['\"])(.*?)\1\s*(?:#.*)?$", v)
+            d[re.sub(r"^export\s+", "", k.strip())] = q.group(2) if q else re.split(r"\s+#", v.strip())[0].strip("'\"")
     for v in d.values():
         _register(v)
     return d
@@ -232,10 +239,10 @@ class Client:
 # ------------------------------------------------------------------ ledger
 class Ledger:
     """work/ledger/<key>.json, one per item, written atomically (mode 600); work/state.json; work/log.txt (redacted);
-    lock() lets one process at a time change the folder."""
+    lock() lets one process at a time change the folder.  create=False (a dry run): reads, prints, writes nothing."""
 
     def __init__(self, root, create=True):
-        self.root = Path(root).expanduser()
+        self.root, self.frozen = Path(root).expanduser(), not create
         self.dir = self.root / "ledger"
         if create:
             self.dir.mkdir(parents=True, exist_ok=True)
@@ -251,6 +258,8 @@ class Ledger:
         return out
 
     def _write(self, p, obj):
+        if self.frozen:
+            return
         tmp = p.with_name("." + p.name + ".tmp")
         tmp.write_text(json.dumps(obj, indent=1, sort_keys=True, default=str))
         os.chmod(tmp, 0o600)
@@ -262,7 +271,8 @@ class Ledger:
         self._write(self.dir / f"{key}.json", rec)
 
     def drop(self, key):
-        (self.dir / f"{key}.json").unlink(missing_ok=True)
+        if not self.frozen:
+            (self.dir / f"{key}.json").unlink(missing_ok=True)
 
     def state(self):
         p = self.root / "state.json"
@@ -275,11 +285,15 @@ class Ledger:
         line = f"{_utc()} {redact(msg)}"
         if echo:
             print(line, flush=True)
-        with open(self.root / "log.txt", "a") as f:
-            f.write(line + "\n")
+        if not self.frozen:
+            with open(self.root / "log.txt", "a") as f:
+                f.write(line + "\n")
 
     @contextmanager
     def lock(self):
+        if self.frozen:
+            yield
+            return
         fh = open(self.dir / ".lock", "a+")
         try:
             try:
@@ -339,12 +353,25 @@ def looks_like_atlas(data):
     return first.startswith("###") and "MJD" in first and "uJy" in first
 
 
+def _same_request(rec, pay):
+    """Does a server task, or a ledger payload, ask for the position (1e-5 deg), window (1e-4 d) and images of `pay`?
+    None when the record does not say."""
+    keys = ("ra", "dec", "mjd_min", "mjd_max")
+    if any(k not in rec for k in keys):
+        return None
+    if rec.get("mpc_name") or any(rec[k] is None for k in keys):          # a moving target, or an open window: not ours
+        return False
+    d = [abs(float(rec[k]) - float(pay[k])) for k in keys]
+    return max(d[:2]) <= 1e-5 and max(d[2:]) <= 1e-4 and str(rec.get("use_reduced", False)).lower() == str(pay.get("use_reduced", False)).lower()
+
+
 class AtlasForced:
     """ATLAS forced photometry for many positions, resumable.  Read the replies with lightcurves.read_atlas_forced.
 
         a = AtlasForced("work/atlas", secrets_file="~/.my_secrets")       # token: env ATLAS_FP_TOKEN or the file
         a.run(targets)          # tag, ra, dec, mjd_min, mjd_max; submit, wait, collect, delete until every target ends
         a.status()              # counts from the ledger only; no network, no token
+        a.retry(tag)            # send a target again that ended without a light curve (failed, lost, rejected, cancelled)
 
     Server facts (API guide, /api/schema/ and the atlasserver source, read 2026-11-01): POST /queue/ -> 201 with id and
     url; GET /queue/<id>/ (finishtimestamp, error_msg, result_url); DELETE /queue/<id>/ -> 204; GET /queuepositions.json
@@ -353,11 +380,17 @@ class AtlasForced:
     finishes, and the task is then deleted from the server, as the guide asks.
     Safety: a 'submitting' record is written before each POST.  A POST without a clear answer is never re-sent: it is
     settled from the server's own task listing (each task carries the comment '<prefix> <tag>'), which also rebuilds a
-    lost ledger.  A target the server rejects (400 / 422) is not retried; a refused token (401 / 403) stops everything.
+    lost ledger: nothing is submitted before that listing has answered.  A task is taken over only if its position, window
+    and images are those asked for; any other task under the same tag is counted and left alone.  Two work folders
+    that ask for the same thing under the same prefix share a task, and the first to collect it deletes it: give each its prefix.
+    A tag stands for one request: with another position or window it is refused, never answered with the old light curve
+    (to follow a supernova further, use a new tag or folder).
+    A target the server rejects (400 / 422) is not retried; a refused token (401 / 403) stops everything.
     The token (env ATLAS_FP_TOKEN, or ATLAS_FP_TOKEN / a netrc entry for fallingstar-data.com in the secrets file) is
     checked for shape locally and sent only to the API host.  Files: work/ledger/<tag>.json, work/raw/<tag>.txt, work/log.txt.
-    Checked offline against a local fake server: resume, throttle, queue caps, uncertain POST, lost ledger, refused
-    token, foreign redirect, lock, dry run.
+    Checked offline against a local fake server: resume, throttle, queue caps, uncertain POST, lost ledger, a listing
+    that fails, the same tag for another position, a stop at every write, refused token, foreign redirect, lock, dry run.
+    That the listing carries ra, dec, mjd_min and mjd_max was read in the atlasserver source (2026-12-23), not live.
     """
 
     def __init__(self, work, secrets_file=None, base=ATLAS_URL, dry_run=False, prefix="sncandler", max_queued=400, submit_gap=2.0,
@@ -403,16 +436,16 @@ class AtlasForced:
         return {int(k): int(v) if v is not None else -1 for k, v in d["queuepositions"].items()}
 
     def _listing(self):
-        """{tag: [(id, url)]} of this prefix's tasks on the server (all pages), or None on failure."""
+        """{tag: [task record]} of this prefix's light-curve tasks on the server (all pages), or None on failure."""
         url, found, rx = self.base + "/queue/?format=json&pagesize=100", {}, re.compile(re.escape(self.prefix) + r" (\S+)$")
         for _ in range(500):
             d = self._get(url)[1]
-            if not isinstance(d, dict):
+            if not isinstance(d, dict) or not isinstance(d.get("results"), list):
                 return None
-            for t in d.get("results") or []:
+            for t in d["results"]:
                 m = rx.match(str(t.get("comment") or ""))
-                if m and t.get("id") is not None:
-                    found.setdefault(m.group(1), []).append((int(t["id"]), t.get("url")))
+                if m and t.get("id") is not None and (t.get("request_type") or "FP") == "FP":
+                    found.setdefault(m.group(1), []).append(dict(t, id=int(t["id"])))
             url = d.get("next")
             if not url:
                 return found
@@ -429,26 +462,72 @@ class AtlasForced:
         if found is None:
             c["listing_failed"] += 1
             return c
-        rows = {t["tag"]: t for t in T.to_dict("records")}
+        want = {**{g: led[g]["payload"] for g in unsure}, **{t["tag"]: self.payload(t) for t in T.to_dict("records")}}
         for tag, tasks in sorted(found.items()):
-            if tag not in rows:
+            if tag not in want:
                 continue                                  # not in this target list: not ours to touch
-            c["duplicate_tag_on_server"] += len(tasks) > 1      # reported, never deleted automatically
-            tid, url = sorted(tasks)[0]
             rec = led.get(tag)
-            if rec is not None and rec.get("id") is not None and all(rec["id"] != x[0] for x in tasks):
-                c["ledger_id_differs_from_server"] += 1
+            if rec is not None and rec.get("id") is not None:
+                c["ledger_id_differs_from_server"] += all(rec["id"] != t["id"] for t in tasks)
                 continue
-            if rec is None or rec.get("state") == "submitting":
-                led[tag] = rec = dict(tag=tag, payload=self.payload(rows[tag]), state="queued", id=tid, url=url, adopted_utc=_utc())
-                self.led.put(tag, rec)
-                c["adopted"] += 1
+            if rec is not None and rec.get("state") != "submitting":
+                continue
+            same = [_same_request(t, want[tag]) for t in tasks]
+            if None in same:
+                raise SourceDown("ATLAS: the task list gives no position or window, so it cannot be told whose tasks carry our tags; nothing was "
+                                 "submitted.  Delete those tasks by hand or use another prefix")
+            c["same_tag_other_request"] += same.count(False)    # sent from another folder or by another user: neither adopted nor deleted
+            tasks = sorted((t for t, k in zip(tasks, same) if k), key=lambda t: t["id"])
+            if not tasks:
+                continue
+            c["duplicate_tag_on_server"] += len(tasks) > 1      # reported, never deleted automatically
+            led[tag] = dict(tag=tag, payload=want[tag], state="queued", id=tasks[0]["id"], url=tasks[0].get("url"), adopted_utc=_utc(), compared=True)
+            self.led.put(tag, led[tag])
+            c["adopted"] += 1
         for tag in unsure:
             if led.get(tag, {}).get("state") == "submitting":      # not on the server: the POST created nothing
                 self.led.drop(tag)
                 del led[tag]
                 c["uncertain_cleared"] += 1
         return c
+
+    def _other_file(self, r):
+        """True for a stored light curve of another position (2 arcsec) or window.  Earlier versions took over a task by its tag
+        alone and did not compare them."""
+        if r.get("state") != "collected" or not r.get("adopted_utc") or r.get("compared"):
+            return False
+        try:
+            w = [x.split() for x in (self.raw / f"{r['tag']}.txt").read_text(errors="replace").splitlines() if x.strip()]
+            i, j = w[0].index("RA"), w[0].index("Dec")
+            mjd, ra, dec = np.array([[float(x[k]) for k in (0, i, j)] for x in w[1:]]).T
+        except (OSError, ValueError, IndexError):          # no file, or no epoch in it: nothing to compare
+            return False
+        q = {k: float(v) for k, v in r["payload"].items() if k in ("ra", "dec", "mjd_min", "mjd_max")}
+        return bool((sky.separation(q["ra"], q["dec"], ra, dec) > 2).any() or mjd.min() < q["mjd_min"] - 1 or mjd.max() > q["mjd_max"] + 1)
+
+    def _load(self, write=False):
+        """The ledger; a light curve that belongs to another request counts as failed, so retry(tag) can send the target."""
+        led = self.led.load()
+        for g, r in led.items():
+            if self._other_file(r):
+                r.update(state="failed", other_id=r.pop("id", None), reason="the stored light curve is for another position or window (taken over by an earlier version)")
+                if write:
+                    self.led.put(g, r)
+        return led
+
+    def _differs(self, led, T):
+        """Tags whose ledger record holds another position or window than this table."""
+        return [t["tag"] for t in T.to_dict("records") if t["tag"] in led and _same_request(led[t["tag"]].get("payload") or {}, self.payload(t)) is False]
+
+    def _checked(self, T):
+        """The ledger, after refusing a table that asks for something else under a known tag."""
+        led = self._load(write=not self.dry_run)
+        bad = self._differs(led, T)
+        if bad:
+            old, new = led[bad[0]]["payload"], self.payload(T[T.tag == bad[0]].iloc[0])
+            raise ValueError(f"{len(bad)} tags are in the ledger with another position or window, e.g. {bad[0]}: " + ", ".join(f"{k} {old[k]} -> {new[k]}" for k in ("ra", "dec", "mjd_min", "mjd_max") if old[k] != new[k])
+                             + ".  Nothing was sent: give a new request a new tag or another work folder, or call retry(tag) first if the old one ended without a light curve.  collect() still fetches what was sent before")
+        return led
 
     def _submit(self, led, T, max_submit):
         c = Counter()
@@ -511,6 +590,27 @@ class AtlasForced:
         self.led.put(r["tag"], r)
         c["deleted" if r["deleted"] else "delete_retry"] += 1
 
+    def _gone(self, r, why, c):
+        """The server no longer has this task: 'collected' if its file was written after the task was sent (an earlier run
+        stopped between the delete and the ledger), else 'lost'."""
+        p, sent = self.raw / f"{r['tag']}.txt", r.get("submitted_utc") or r.get("adopted_utc")
+        if sent and p.exists() and time.time() - p.stat().st_mtime <= _age(sent) + 1 and looks_like_atlas(p.read_bytes()):
+            r.update(state="collected", collected_utc=_utc(p.stat().st_mtime), deleted=True, note="the task was gone, its file was here")
+            c["collected"] += 1
+        else:
+            r.update(state="lost", lost_utc=_utc(), reason=why)
+            c["lost"] += 1
+        self.led.put(r["tag"], r)
+
+    def _not_ours(self, r, d, c):
+        """A task for another position or window, taken over by an earlier version: its result is not stored, and it is not deleted."""
+        if _same_request(d, r["payload"]) is not False:
+            return False
+        r.update(state="failed", other_id=r.pop("id"), reason="the server task is for another position or window")
+        self.led.put(r["tag"], r)
+        c["failed"] += 1
+        return True
+
     def _collect(self, led):
         c = Counter()
         open_ = sorted((r for r in led.values() if r.get("state") == "queued"), key=lambda x: x["tag"])
@@ -524,12 +624,12 @@ class AtlasForced:
                 continue
             st, d = self._get(r["url"])
             if st == 404:
-                r.update(state="lost", lost_utc=_utc(), reason="task 404 before collection")
-                self.led.put(r["tag"], r)
-                c["lost"] += 1
+                self._gone(r, "task 404 before collection", c)
                 continue
             if not isinstance(d, dict):
                 c["task_read_failed"] += 1
+                continue
+            if self._not_ours(r, d, c):
                 continue
             if not d.get("finishtimestamp"):
                 c["running" if d.get("starttimestamp") else "queued_not_listed"] += 1
@@ -538,6 +638,7 @@ class AtlasForced:
             err, ru = d.get("error_msg"), d.get("result_url")
             if err or not ru:
                 r.update(state="failed", reason=f"server error_msg: {str(err)[:300]}" if err else "finished without result_url")
+                self.led.put(r["tag"], r)                 # before every delete: a stop in between must not lose the outcome
                 c["failed"] += 1
                 self._delete(r, c)
                 continue
@@ -546,6 +647,7 @@ class AtlasForced:
                 _write_bytes(self.raw / f"{r['tag']}.txt", x.body)
                 r.update(state="collected", collected_utc=_utc(), result_bytes=len(x.body),
                          result_rows=sum(1 for ln in x.body.decode("utf-8", "replace").splitlines()[1:] if ln.strip()))
+                self.led.put(r["tag"], r)
                 c["collected"] += 1
                 self._delete(r, c)
                 continue
@@ -553,6 +655,7 @@ class AtlasForced:
             r["download_problem"] = "oversize" if x.kind == "too_big" else "not ATLAS text" if x.status == 200 else f"http {x.status} {x.kind}"
             if x.status in (404, 410) or r["download_attempts"] >= 5:
                 r.update(state="failed", reason="result download: " + r["download_problem"])
+                self.led.put(r["tag"], r)
                 c["failed"] += 1
                 self._delete(r, c)
                 continue
@@ -564,43 +667,51 @@ class AtlasForced:
 
     def submit(self, targets, max_submit=100):
         """Send targets not yet in the ledger: at most max_submit POSTs, and only while the account has fewer than
-        max_queued unfinished tasks.  Returns counts."""
+        max_queued unfinished tasks.  Nothing is sent while the server's task list does not answer (listing_failed).
+        ValueError if a tag is known with another position or window.  Returns counts."""
         T = _targets(targets, ("mjd_min", "mjd_max"))
         if self.dry_run:
-            led = self.led.load()
+            led = self._checked(T)
             self._reconcile(led, T)
             return dict(self._submit(led, T, max_submit))
         with self.led.lock():
-            led = self.led.load()
-            c = self._reconcile(led, T) + self._submit(led, T, max_submit)
+            led = self._checked(T)
+            c = self._reconcile(led, T)
+            if not c["listing_failed"]:
+                c = c + self._submit(led, T, max_submit)
             self.led.log("submit: " + _fmt(c))
             return dict(c)
 
     def collect(self):
         """Fetch every finished task's result into raw/<tag>.txt and delete the task from the server.  Idempotent."""
         if self.dry_run:
-            undel = [r for r in self.led.load().values() if r.get("state") in ("collected", "failed") and r.get("id") and not r.get("deleted")]
+            undel = [r for r in self._load().values() if r.get("state") in ("collected", "failed") and r.get("id") and not r.get("deleted")]
             for r in undel:
                 self._client().request("DELETE", r["url"])
             return {"would_retry_delete": len(undel)}
         with self.led.lock():
-            c = self._collect(self.led.load())
+            c = self._collect(self._load(write=True))
             self.led.log("collect: " + _fmt(c))
             return dict(c)
 
     def cancel(self, force=False):
         """Delete this round's tasks that have not started (all unfinished ones if force); they become 'cancelled'."""
         c = Counter()
+        if self.dry_run:                                  # the server is not asked which have started: all queued ones are shown
+            for r in (r for r in self.led.load().values() if r.get("state") == "queued"):
+                self._client().request("DELETE", r["url"])
+                c["would_cancel"] += 1
+            return dict(c)
         with self.led.lock():
             for r in sorted((r for r in self.led.load().values() if r.get("state") == "queued"), key=lambda x: x["tag"]):
                 st, d = self._get(r["url"])
                 if st == 404:
-                    r.update(state="lost", lost_utc=_utc(), reason="task 404 at cancel")
-                    self.led.put(r["tag"], r)
-                    c["lost"] += 1
+                    self._gone(r, "task 404 at cancel", c)
                     continue
                 if not isinstance(d, dict):
                     c["task_read_failed"] += 1
+                    continue
+                if self._not_ours(r, d, c):
                     continue
                 if d.get("finishtimestamp") or (d.get("starttimestamp") and not force):
                     c["left_running_or_finished"] += 1
@@ -615,42 +726,67 @@ class AtlasForced:
             self.led.log("cancel: " + _fmt(c))
         return dict(c)
 
+    def retry(self, tag):
+        """Forget a target that ended without a light curve (failed, lost, rejected, cancelled) or whose file is no longer in
+        raw/: the next submit or run sends it again.  ValueError for any other state, and for a failed task still to be
+        deleted on the server (collect does it)."""
+        with self.led.lock():
+            r = self._load().get(tag) or {}
+            no_file = r.get("state") == "collected" and not (self.raw / f"{tag}.txt").exists()
+            if (r.get("state") not in ("failed", "lost", "rejected", "cancelled") and not no_file) or (r["state"] in ("failed", "collected") and r.get("id") and not r.get("deleted")):
+                raise ValueError(f"{tag}: {r.get('state', 'not in the ledger')}" + (", not yet deleted on the server: collect() first" if r.get("state") == "failed" or no_file else ""))
+            self.led.drop(tag)
+            self.led.log(f"retry {tag}: was {r['state']} ({r.get('reason', '')})")
+
     def status(self, targets=None):
-        """Counts from the ledger and raw/ only: no network, no token.  finished = nothing left to submit, wait for or delete."""
-        led = self.led.load()
-        tags = set(_targets(targets, ("mjd_min", "mjd_max")).tag) if targets is not None else set(led)
+        """Counts from the ledger and raw/ only: no network, no token.  finished = nothing left to submit, wait for or delete.
+        request_differs: targets whose tag is known with another position or window (never finished)."""
+        led = self._load()
+        T = _targets(targets, ("mjd_min", "mjd_max")) if targets is not None else None
+        tags = set(T.tag) if T is not None else set(led)
         st = Counter(r.get("state") for r in led.values())
         raw = {p.stem for p in self.raw.glob("*.txt")}
-        s = dict(targets=len(tags), unsubmitted=len(tags - set(led)), submitting_uncertain=st["submitting"], queued_or_running=st["queued"],
+        s = dict(targets=len(tags), unsubmitted=len(tags - set(led)), request_differs=0 if T is None else len(self._differs(led, T)), submitting_uncertain=st["submitting"], queued_or_running=st["queued"],
                  collected=st["collected"], failed=st["failed"], lost=st["lost"], rejected=st["rejected"], cancelled=st["cancelled"],
                  not_deleted_on_server=sum(r.get("state") in ("collected", "failed") and bool(r.get("id")) and not r.get("deleted") for r in led.values()),
                  raw_files=len(raw), collected_without_raw=sum(r.get("state") == "collected" and g not in raw for g, r in led.items()))
-        s["finished"] = s["unsubmitted"] == s["submitting_uncertain"] == s["queued_or_running"] == s["not_deleted_on_server"] == 0
+        s["finished"] = s["unsubmitted"] == s["request_differs"] == s["submitting_uncertain"] == s["queued_or_running"] == s["not_deleted_on_server"] == 0
         return s
 
     def results(self):
-        """{tag: path of the raw reply} for every collected target."""
-        return {r["tag"]: self.raw / f"{r['tag']}.txt" for r in self.led.load().values() if r.get("state") == "collected"}
+        """{tag: path of the raw reply} for every collected target.  A file for another position or window than the ledger's
+        (see retry) is left out with a warning."""
+        led, now = self.led.load(), self._load()
+        other = [g for g in led if led[g].get("state") == "collected" != now[g].get("state")]
+        if other:
+            warnings.warn(f"{len(other)} light curves in {self.raw} are for another position or window than their tag and are left out: {other[:10]}; retry(tag) sends the target again")
+        return {g: self.raw / f"{g}.txt" for g, r in now.items() if r.get("state") == "collected"}
 
     def run(self, targets, max_submit=100, cycle_s=300.0, max_hours=336.0):
-        """submit + collect in a loop until every target is collected or ended (failed / lost / rejected).
-        Returns 'finished' or 'max_hours' (run again to continue: nothing is sent twice)."""
+        """submit + collect in a loop until every target is collected or ended (failed / lost / rejected; a warning counts
+        those, retry(tag) sends one again).  Returns 'finished' or 'max_hours' (run again to continue: nothing is sent twice).
+        ValueError if a tag is known with another position or window."""
         T = _targets(targets, ("mjd_min", "mjd_max"))
         if self.dry_run:
             return dict(submit=self.submit(T, max_submit), collect=self.collect())
         t_end = time.time() + 3600.0 * max_hours
         with self.led.lock():
+            self._checked(T)
             self.led.log(f"run start: {len(T)} targets, max_queued {self.max_queued}, cycle {cycle_s:g} s")
-            self.led.log("reconcile: " + _fmt(self._reconcile(self.led.load(), T)))
+            listed = False                                # the whole list must answer once before anything is submitted
             while True:
                 led = self.led.load()
+                rc = self._reconcile(led, T, only_uncertain=listed)
+                listed = listed or not rc["listing_failed"]
                 cc = self._collect(led)
-                rc = self._reconcile(led, T, only_uncertain=True)
-                sc = self._submit(led, T, max_submit)
+                sc = self._submit(led, T, max_submit) if listed else Counter(waiting_for_the_task_list=1)
                 s = self.status(T)
                 self.led.log(f"collect: {_fmt(cc)} | submit: {_fmt(sc)}" + (f" | reconcile: {_fmt(rc)}" if rc else ""))
                 if s["finished"]:
                     self.led.log("finished: " + _fmt(s))
+                    none = {k: s[k] for k in ("failed", "lost", "rejected", "cancelled") if s[k]}
+                    if none:
+                        warnings.warn(f"{sum(none.values())} targets in {self.led.root} ended without a light curve ({_fmt(none)}); the ledger has the reasons, retry(tag) sends one again")
                     return "finished"
                 if time.time() > t_end:
                     self.led.log("stopped at max_hours; run again to continue (nothing is resubmitted)")
@@ -669,6 +805,8 @@ _LC_PATH = re.compile(r"/ztf/ops.+?lc\.txt\b")
 _LC_NAME = re.compile(r"batchfp_req\d+_lc\.txt")
 _EMPTY = {"", "none", "null", "nan", "-", "n/a", "na"}
 _POSTED = ("posting", "accepted", "ambiguous", "check", "complete")
+_UNCLEAR = ("posting", "ambiguous", "check")                       # the service may hold these jobs: only a person sends them again
+_UNSENT = ("planned", "refused", "failed", "retry_wait")           # these never reached the service
 
 
 class _Table(HTMLParser):
@@ -712,15 +850,20 @@ def parse_zfps_status(text):
     """The ZFPS status page ('All recent jobs') -> list of rows: ra, dec, startjd, endjd, reqid, ended, exitcode, lc
     (the light-curve path or None).  Only jobs the service has taken in are listed: queued requests do not appear.
     Checked on saved real pages."""
+    return _zfps_table(text)[1]
+
+
+def _zfps_table(text):
+    """(is there a job table on the page, its rows).  A page without the table is no answer, not an empty table."""
     tp = _Table()
     tp.feed(text)
-    rows = []
+    rows, found = [], False
     for tab in tp.tables:
         keys = [[re.sub(r"[^a-z0-9]", "", c["text"].lower()) for c in r] for r in tab]
         h = next((i for i, k in enumerate(keys) if "ra" in k and "dec" in k), None)
         if h is None:
             continue
-        cols = keys[h]
+        found, cols = True, keys[h]
 
         def col(*names):
             return next((cols.index(n) for n in names if n in cols), None)
@@ -741,7 +884,12 @@ def parse_zfps_status(text):
                     break
             rows.append(dict(ra=ra, dec=de, startjd=_num(cell("startjd")["text"]), endjd=_num(cell("endjd")["text"]), reqid=cell("reqid")["text"].strip(),
                              ended=cell("ended")["text"].strip(), exitcode=cell("exitcode")["text"].strip(), lc=lc))
-    return rows
+    return found, rows
+
+
+def _settled(p):
+    """A position of a batch with its light curve on disk, or ended without one."""
+    return bool(p.get("file") or (p.get("done") and (not p.get("lc") or p.get("no_file"))))
 
 
 def _row_done(r):
@@ -765,7 +913,7 @@ def match_rows(rows, ra, dec, jdstart, jdend, arcsec=1.0, jd_tol=0.05):
     for a, d in zip(ra, dec):
         sep = sky.separation(a, d, R[cand, 0], R[cand, 1])
         ok = np.flatnonzero(sep <= arcsec)
-        out.append(int(cand[max(ok, key=lambda i: (-sep[i], str(rows[cand[i]]["reqid"])))]) if len(ok) else -1)
+        out.append(int(cand[max(ok, key=lambda i: (-sep[i], _num(rows[cand[i]]["reqid"]) or -1.0))]) if len(ok) else -1)
     return out
 
 
@@ -784,15 +932,19 @@ class ZtfForced:
         z.plan(targets)     # tag, ra, dec, jdstart, jdend (or mjd_min, mjd_max); batches of <= 140, one window each
         z.run()             # poll the status page hourly, download every light curve offered, send the next batch
         z.status()          # submitted / on disk / no file / outstanding; no network
+        z.clear_hold()      # after a refusal: read log.txt, fix the cause, then this plans the refused batches again
 
     Rules learned the hard way, enforced here:
       * one jdstart / jdend per POST, at most per_post (140) positions per POST; jdstart >= JD 2458194.5 (the service
         refuses earlier ones) and jdend not in the future;
-      * the status page lists only jobs the service has taken in, never queued ones; so a POST without an answer becomes
-        'ambiguous' and is never re-sent by the code: it turns 'accepted' when its positions appear on the page, and only
-        retry(key, confirm=True) after a human check sends it again;
-      * a 4xx answer is a refusal: everything holds; a 5xx is retried at most twice, 30 min apart, and only if a fresh page
-        does not show the positions; a 200 whose echo (jd window, nra, ndec) does not match the request holds everything;
+      * the status page lists only jobs the service has taken in, never queued ones; so a POST without an answer, with a
+        5xx, or cut off by a crash becomes 'ambiguous' and is never re-sent by the code: it turns 'accepted' when its
+        positions appear on the page, and only retry(key, confirm=True) after a human check sends it again;
+      * a 200 whose echo (jd window, nra, ndec) does not match the request ('check') holds everything and is as unclear;
+      * a 4xx answer is a refusal: everything holds, and clear_hold() plans the batch again; a connection that was never
+        made is tried again at most twice, 30 min apart, then it holds too; discard(key) gives a batch up, and 30 days after
+        it was sent what never came;
+      * a status page without the job table (maintenance, an error with HTTP 200) is a failed query, not an empty account;
       * an account holds at most 15,000 positions (ours submitted + other rows on the page), and the same position is not
         sent again within 90 days (1 arcsec, against this ledger and the page);
       * at most one status query per 30 min (the table refreshes hourly); every position sent is followed until its light
@@ -842,9 +994,15 @@ class ZtfForced:
     def plan(self, targets, jd_floor=JD_FLOOR, same_arcsec=1.0, days=90.0):
         """Add targets to the plan as new batches (no network).  Refused, with the reason: tags already in the ledger,
         windows below the floor or in the future, two targets within same_arcsec, a position already planned, sent from
-        this ledger in the last `days` days or present on the saved status page.  Returns dict(new_batches, positions, refused DataFrame)."""
+        this ledger in the last `days` days, waiting to be sent, or present on the saved status page.  Returns
+        dict(new_batches, positions, refused DataFrame)."""
         T = _targets(targets, ("jdstart", "jdend"))
-        led = {**self.led.load(), **self._dry}
+        with self.led.lock():
+            return self._plan(T, jd_floor, same_arcsec, days)
+
+    def _plan(self, T, jd_floor, same_arcsec, days):
+        every = self._load()
+        led = {k: b for k, b in every.items() if b["state"] != "discarded"}
         why = pd.Series("", index=T.index)
         known = {g for b in led.values() for g in b["tags"]}
         why[T.tag.isin(known)] = "tag already in the ledger"
@@ -854,14 +1012,14 @@ class ZtfForced:
         u = sky.unit_vectors(T.ra, T.dec)
         for i, j in sorted(cKDTree(u).query_pairs(sky.chord(same_arcsec))):
             why[j] = why[j] or f"within {same_arcsec:g} arcsec of {T.tag[i]} in this list"
-        old = [(r, d) for b in led.values() if b["state"] == "planned" or (b.get("submitted_utc") and _age(b["submitted_utc"]) < days * 86400)
+        old = [(r, d) for b in led.values() if b["state"] in _UNSENT + _UNCLEAR or (b.get("submitted_utc") and _age(b["submitted_utc"]) < days * 86400)
                for r, d in zip(b["ra"], b["dec"])]
         old += [(r["ra"], r["dec"]) for r in self._page_rows()]
         if old:
             hit = _near(T.ra.to_numpy(), T.dec.to_numpy(), *np.array(old).T, same_arcsec) >= 0
             why[hit & (why == "")] = f"already planned, sent within {days:g} days, or on the status page"
         ok = T[why == ""]
-        n0 = max([int(k[1:]) for k in led] + [0])
+        n0 = max([int(k[1:]) for k in every] + [0])
         new = []
         for (js, je), g in ok.groupby(["jdstart", "jdend"], sort=False):
             for i in range(0, len(g), self.per_post):
@@ -877,6 +1035,19 @@ class ZtfForced:
         if not self.dry_run:
             self.led.log(f"plan: {len(new)} new batches, {len(ok)} positions, {int((why != '').sum())} refused")
         return dict(new_batches=new, positions=len(ok), refused=T.assign(reason=why)[why != ""][["tag", "reason"]].reset_index(drop=True))
+
+    def _load(self):
+        """The ledger (plus a dry run's batches) under the lock.  A batch still 'posting' belongs to a process that died
+        during its POST, and one with a 5xx may have created its jobs (earlier versions sent it again): both are unclear."""
+        led = {**self.led.load(), **self._dry}
+        for k, b in led.items():
+            tries = b["attempts"][b.get("tried_before", 0):]
+            if b["state"] == "posting" or (b["state"] in ("retry_wait", "failed") and any((a.get("http") or 0) >= 500 for a in tries)):
+                b.update(state="ambiguous", submitted_utc=b["attempts"][-1]["utc"], note=f"was {b['state']}: no clear answer to the POST")
+                self.led.put(k, b)
+            elif b["state"] in _POSTED and b["attempts"]:  # an earlier version left the time out when it found a cut-off POST on the page
+                b.setdefault("submitted_utc", b["attempts"][-1]["utc"])
+        return led
 
     # -------------------------------------------------------------- submit
     def _post(self, b, led, st):
@@ -896,34 +1067,32 @@ class ZtfForced:
             out = "accepted" if echo and not re.search(r"error|invalid|denied|exceed|unauthori[sz]ed|fail", txt, re.I) else "check"
         elif r.status is not None and 400 <= r.status < 500:
             out = "refused"
-        elif r.kind == "no_response":
-            out = "ambiguous"
+        elif r.kind == "connect_error":
+            out = "retry_wait"                         # the connection was never made: nothing was sent
         else:
-            out = "retry_wait"                         # 5xx, or the connection was never made
+            out = "ambiguous"                          # no answer, or a 5xx: the jobs may exist, and queued jobs are not on the page
         b["attempts"][-1].update(http=r.status, outcome=out, answer=txt[:300])
         b["state"] = out
         if out in ("accepted", "ambiguous", "check"):
             b["submitted_utc"] = b["attempts"][-1]["utc"]
-        if out == "retry_wait" and len(b["attempts"]) >= self.max_attempts:
+        if out == "retry_wait" and len(b["attempts"]) - b.get("tried_before", 0) >= self.max_attempts:
             b["state"] = out = "failed"
         if out in ("check", "refused", "failed"):
-            st["hold"] = f"batch {b['key']}: {out} (HTTP {r.status}); read work/log.txt, fix, then clear_hold()"
+            st["hold"] = f"batch {b['key']}: {out} (HTTP {r.status}); read work/log.txt, fix, then clear_hold()" + \
+                (f"; if the service did not take it in, retry({b['key']!r}, confirm=True)" if out == "check" else "")
         self.led.put(b["key"], b)
         self.led.save_state(st)
-        self.led.log(f"post {b['key']}: n={b['n']} http={r.status} outcome={out}")
+        self.led.log(f"post {b['key']}: n={b['n']} http={r.status} outcome={out}" + ("" if out == "accepted" else f" answer: {' '.join(txt.split())[:300]!r}"))
         return out
-
-    def _locked(self):
-        return contextmanager(lambda: (yield))() if self.dry_run else self.led.lock()
 
     def submit(self, max_posts=1):
         """Send the next planned batches (plan order; batches waiting for a retry first), at most max_posts.  Needs a
         status page fetched within fresh_s, so a batch already taken in by the service is recognised, not sent again."""
-        with self._locked():
+        with self.led.lock():
             return self._submit(max_posts)
 
     def _submit(self, max_posts):
-        st, led = self.led.state(), {**self.led.load(), **self._dry}
+        st, led = self.led.state(), self._load()
         if st.get("hold"):
             return {"held": st["hold"]}
         lp = st.get("last_poll") or {}
@@ -940,11 +1109,11 @@ class ZtfForced:
                 break
             seen = [r for r in rows if abs((r["startjd"] or b["jdstart"]) - b["jdstart"]) < 0.05 and abs((r["endjd"] or b["jdend"]) - b["jdend"]) < 0.05]
             if seen and (_near(b["ra"], b["dec"], [r["ra"] for r in seen], [r["dec"] for r in seen], 1.0) >= 0).any():
-                if not self.dry_run and b["attempts"]:      # an earlier POST did reach the service after all
+                if not self.dry_run and any(a.get("outcome") not in ("refused", "retry_wait") or (a.get("http") or 0) >= 500 for a in b["attempts"]):      # an unclear POST did reach the service after all
                     b.update(state="accepted", submitted_utc=b["attempts"][-1]["utc"], note="seen on the status page: not sent again")
                     self.led.put(k, b)
                 elif not self.dry_run:                      # never sent from here, yet on the account: a human must look
-                    st["hold"] = f"positions of planned batch {k} are already on the account's status page; check, then clear_hold()"
+                    st["hold"] = f"positions of planned batch {k} are already on the account's status page; check, discard({k!r}) if they are the same request, then clear_hold()"
                     self.led.save_state(st)
                 c["already_on_page"] += 1
                 break
@@ -964,25 +1133,62 @@ class ZtfForced:
                 self.sleep(10.0)
         return dict(c)
 
+    def _replan(self, b, why):
+        b.update(state="planned", tried_before=len(b["attempts"]), note=f"planned again {_utc()}: {why}")
+        b.pop("submitted_utc", None)
+        self.led.put(b["key"], b)
+
     def retry(self, key, confirm=False):
-        """A human checked that an 'ambiguous' (or 'check') batch did not reach the service: plan it again."""
+        """A human checked that an unclear batch ('ambiguous', 'check') did not reach the service: plan it again.  ValueError
+        for a batch the service has taken in."""
         if not confirm:
             raise ValueError("retry sends positions that may already be queued at IPAC; check the account first, then confirm=True")
-        led = self.led.load()
-        b = led[key]
-        b.update(state="planned", note=f"re-planned by hand {_utc()} after {b['state']}")
-        self.led.put(key, b)
+        with self.led.lock():
+            b = self._load()[key]
+            if b["state"] not in _UNCLEAR + _UNSENT:
+                raise ValueError(f"{key} is {b['state']}: the service has it" + ("; 30 days after it was sent, discard(key, confirm=True) frees what never came" if b["state"] == "accepted" else ""))
+            self._replan(b, f"by hand, was {b['state']}")
+
+    def discard(self, key, confirm=False):
+        """Give a batch up: it is not sent, and its tags and positions may be planned again (with another window, say).
+        For batches that never reached the service; an unclear one needs confirm=True after a look at the account.  So does
+        an accepted one that is not complete 30 days after it was sent, when its jobs have left the status page: positions
+        with a file, or ended without one, stay in the batch, and only the others are given up."""
+        with self.led.lock():
+            b = self._load()[key]
+            gone = b["state"] == "accepted" and _age(b["submitted_utc"]) > 30 * 86400
+            if b["state"] not in _UNSENT and not (confirm and (gone or b["state"] in _UNCLEAR)):
+                raise ValueError(f"{key} is {b['state']}" + ("; if the service did not take it in, confirm=True" if b["state"] in _UNCLEAR else "; if its jobs are gone from the account, confirm=True" if gone else ": the service has it"))
+            stay = [i for i, g in enumerate(b["tags"]) if gone and _settled(b["pos"].get(g, {}))]
+            b["note"], n = f"given up {_utc()}, was {b['state']}", b["n"] - len(stay)
+            if stay:
+                b.update({k: [b[k][i] for i in stay] for k in ("tags", "ra", "dec")}, n=len(stay), state="complete", given_up=[g for i, g in enumerate(b["tags"]) if i not in stay])
+                b["pos"] = {g: b["pos"][g] for g in b["tags"]}
+            else:
+                b["state"] = "discarded"
+            self.led.put(key, b)
+            self.led.log(f"discard {key}: {n} positions, {b['note']}")
 
     def clear_hold(self):
-        st = self.led.state()
-        st.pop("hold", None)
-        self.led.save_state(st)
+        """After reading log.txt and fixing the cause: lift the hold, and plan again the batches that never reached the
+        service (refused with a 4xx, or no connection).  Unclear ones wait for retry(key, confirm=True).  Returns the
+        keys planned again."""
+        with self.led.lock():
+            led = self._load()
+            again = [k for k in led if led[k]["state"] in ("refused", "failed")]
+            for k in again:
+                self._replan(led[k], f"hold cleared, was {led[k]['state']}")
+            st = self.led.state()
+            st.pop("hold", None)
+            self.led.save_state(st)
+            self.led.log(f"hold cleared; planned again: {', '.join(again) or 'nothing'}")
+            return again
 
     # -------------------------------------------------------------- poll and download
     def poll(self, download=True, force=False):
         """One status query (refused within min_poll_s of the last), rows matched to our batches by window and position
         (1 arcsec), then the light curves offered and not yet on disk are downloaded.  Returns counts."""
-        with self._locked():
+        with self.led.lock():
             return self._poll(download, force)
 
     def _poll(self, download, force):
@@ -996,21 +1202,23 @@ class ZtfForced:
         if self.dry_run:
             return {"dry_run": 1}
         txt = r.body.decode("utf-8", "replace")
-        zero = r.status == 400 and "Zero records returned" in txt       # an account with no job in 30 days: a valid empty table
-        st["last_poll"] = dict(utc=_utc(), http=r.status, ok=r.status == 200 or zero)
+        zero = r.status in (200, 400) and "Zero records returned" in txt       # an account with no job in 30 days: a valid empty table
+        table, rows = _zfps_table(txt) if r.status == 200 and r.kind == "ok" else (False, [])
+        st["last_poll"] = dict(utc=_utc(), http=r.status, ok=table or zero)
         if r.status in (401, 403):
             st["hold"] = f"status query refused (HTTP {r.status})"
-        if not st["last_poll"]["ok"]:
+        if not st["last_poll"]["ok"]:                      # a maintenance or login page may come with HTTP 200
+            why = "no job table on the page" if r.status == 200 else f"HTTP {r.status}" if r.status else r.kind
+            st["last_poll"]["why"] = why + ": " + " ".join(re.sub(r"<[^>]*>", " ", redact(txt)).split())[:200]
             self.led.save_state(st)
-            self.led.log(f"poll: HTTP {r.status} {r.kind}; nothing changed")
-            return {"poll_failed": r.status or r.kind}
+            self.led.log(f"poll failed, nothing changed: {st['last_poll']['why']}")
+            return {"poll_failed": why}
         _write_bytes(self.page, redact(txt).encode())
-        rows = parse_zfps_status(txt) if r.status == 200 else []
         cnt, mine = Counter(rows=len(rows)), set()
-        led = self.led.load()
+        led = self._load()
         for k in sorted(led):
             b = led[k]
-            if b["state"] not in _POSTED + ("retry_wait",):
+            if b["state"] not in _POSTED:                  # never sent: a row that matches is another request's, and submit() asks about it
                 continue
             for tag, i in zip(b["tags"], match_rows(rows, b["ra"], b["dec"], b["jdstart"], b["jdend"])):
                 if i < 0:
@@ -1018,7 +1226,7 @@ class ZtfForced:
                 mine.add(i)
                 x, p = rows[i], b["pos"].setdefault(tag, {})
                 p.update(reqid=x["reqid"], ended=x["ended"], exitcode=x["exitcode"], lc=x["lc"], done=_row_done(x))
-            if b["state"] in ("posting", "ambiguous", "retry_wait") and b["pos"]:
+            if b["state"] in _UNCLEAR and b["pos"]:
                 b["state"] = "accepted"
                 b["note"] = "seen on the status page after an unclear answer"
                 cnt["unclear_then_seen"] += 1
@@ -1065,8 +1273,9 @@ class ZtfForced:
 
     # -------------------------------------------------------------- status and loop
     def status(self):
-        """Counts from the ledger (no network): positions planned / submitted / on disk / no file / outstanding / unclear,
-        and warnings."""
+        """Counts from the ledger (no network): positions planned / submitted / on disk / no file / outstanding / unclear /
+        overdue_30_days (taken in, but not delivered) / not_sent (refused, or no connection), and warnings.  finished: every
+        position was sent, and is on disk or ended without a file."""
         led, st = self.led.load(), self.led.state()
         s = Counter()
         warn = []
@@ -1075,29 +1284,41 @@ class ZtfForced:
             if b["state"] == "planned":
                 s["planned"] += b["n"]
                 continue
+            if b["state"] == "discarded":
+                continue
             if b["state"] not in _POSTED:
                 s["not_sent_" + b["state"]] += b["n"]
+                s["not_sent"] += b["n"]
                 continue
             s["submitted"] += b["n"]
             disk = sum(bool(p.get("file")) for p in b["pos"].values())
-            nofile = sum(not p.get("file") and p.get("done") and (not p.get("lc") or p.get("no_file")) for p in b["pos"].values())
+            nofile = sum(_settled(p) for p in b["pos"].values()) - disk
             s["on_disk"] += disk
             s["no_file"] += nofile
             s["outstanding"] += b["n"] - disk - nofile
-            s["unclear"] += b["n"] if b["state"] in ("ambiguous", "posting") else 0
-            age = _age(b["submitted_utc"]) / 86400 if b.get("submitted_utc") else 0
+            s["unclear"] += b["n"] if b["state"] in _UNCLEAR else 0
+            sent = b.get("submitted_utc") or (b["attempts"][-1]["utc"] if b["attempts"] else None)
+            age = _age(sent) / 86400 if sent else 0
+            s["unclear_7_days"] += b["n"] if b["state"] in _UNCLEAR and not b["pos"] and age > 7 else 0
+            s["overdue_30_days"] += b["n"] - disk - nofile if b["state"] == "accepted" and age > 30 else 0
+            if b["state"] == "check":
+                warn.append(f"{k}: the service answered without repeating the request: {str(b['attempts'][-1].get('answer', ''))[:120]!r}; if it did not take it in, retry({k!r}, confirm=True)")
             if b["state"] != "complete" and age > 25:
-                warn.append(f"{k}: sent {age:.0f} days ago and not complete; jobs leave the status page after 30 days")
-            elif b["state"] in ("accepted", "ambiguous") and not b["pos"] and age > 7:
+                warn.append(f"{k}: sent {age:.0f} days ago and not complete; jobs leave the status page after 30 days" + (f"; discard({k!r}, confirm=True) then frees what never came" if b["state"] == "accepted" else ""))
+            elif b["state"] != "complete" and not b["pos"] and age > 7:
                 warn.append(f"{k}: sent {age:.0f} days ago and not yet on the status page")
-        out = {k: s[k] for k in ("planned", "submitted", "on_disk", "no_file", "outstanding", "unclear")}
-        out.update({k: v for k, v in s.items() if k not in out}, hold=st.get("hold"), last_poll=(st.get("last_poll") or {}).get("utc"), warnings=warn)
-        out["finished"] = not s["planned"] and not s["outstanding"] and not s["batches_retry_wait"]
+        lp = st.get("last_poll") or {}
+        if lp and not lp.get("ok"):
+            warn.append(f"the last status query failed: {lp.get('why') or lp.get('http')}")
+        out = {k: s[k] for k in ("planned", "submitted", "on_disk", "no_file", "outstanding", "unclear", "unclear_7_days", "overdue_30_days", "not_sent")}
+        out.update({k: v for k, v in s.items() if k not in out}, hold=st.get("hold"), last_poll=lp.get("utc"), warnings=warn)
+        out["finished"] = not s["planned"] and not s["outstanding"] and not s["not_sent"]
         return out
 
     def run(self, max_posts=1, cycle_s=3600.0, max_hours=None):
         """poll + submit every cycle_s until every planned position is sent and every one sent is on disk or ended without
-        a file.  Returns 'finished', 'held: ...', 'unclear ...' or 'max_hours' (run again to continue)."""
+        a file.  Returns 'finished', 'held: ...', 'unclear: ...', 'overdue: ...' (only positions sent more than 30 days ago
+        are missing) or 'max_hours' (run again to continue)."""
         if self.dry_run:
             return dict(poll=self.poll(force=True), submit=self.submit(max_posts))
         t_end = time.time() + 3600.0 * max_hours if max_hours else None
@@ -1110,8 +1331,12 @@ class ZtfForced:
                 return "held: " + s["hold"]
             if s["finished"]:
                 return "finished"
-            if s["outstanding"] and s["outstanding"] == s["unclear"] and any("not yet on the status page" in w for w in s["warnings"]):
+            if not s["planned"] and not s["outstanding"] and not s.get("batches_retry_wait"):
+                return f"held: {s['not_sent']} positions were never sent (refused, or no connection); clear_hold() plans them again, discard(key) gives them up"
+            if s["outstanding"] and s["outstanding"] == s["unclear"] and s["unclear_7_days"]:
                 return "unclear: only unanswered POSTs are left and none appeared in 7 days; check the account, then retry(key, confirm=True)"
+            if s["overdue_30_days"] and s["outstanding"] == s["unclear"] + s["overdue_30_days"] and not s["planned"] and not s.get("batches_retry_wait"):
+                return f"overdue: {s['overdue_30_days']} positions were sent more than 30 days ago and never came; check the account, then discard(key, confirm=True) frees them, see status()['warnings']"
             if t_end and time.time() > t_end:
                 return "max_hours"
             self.sleep(cycle_s)
@@ -1149,19 +1374,44 @@ def _tns_show(path, data):
     return line
 
 
+TNS_KEEP_S = 86400.0           # a cached 'nothing' or a record without a type is asked again after a day: both change
+
+
+def _tns_ask(endpoint, data, refresh):
+    """(answer, UTC time TNS gave it) from dossier.tns_post and its cache.  When TNS cannot be asked again, an old record
+    without a type is returned with a warning that holds its date; an old 'nothing' is not returned: SourceDown."""
+    D = _dossier()
+    p = query.cache_dir() / "www.wis-tns.org" / (hashlib.sha1((endpoint + json.dumps(data, sort_keys=True)).encode()).hexdigest() + ".json")
+    old = None
+    if p.exists() and not refresh and time.time() - p.stat().st_mtime > TNS_KEEP_S:
+        d = json.loads(p.read_bytes())["data"]
+        if not d or (isinstance(d, dict) and not (d.get("object_type") or {}).get("name")):
+            old, refresh = d, True
+    try:
+        d = D.tns_post(endpoint, data, refresh)
+    except SourceDown as e:
+        if not old:
+            raise
+        warnings.warn(f"TNS cannot be asked now ({e}); this record without a type is of {_utc(p.stat().st_mtime)}")
+        d = old
+    return d, _utc(p.stat().st_mtime) if p.exists() else _utc()
+
+
 def tns_object(name, spectra=True, refresh=False, dry_run=False):
     """TNS record of one object (get/object) -> dict, or None if TNS does not know the name.  Bot marker and key only
-    from the environment (TNS_API_KEY, TNS_TNS_ID, TNS_MARKER_TYPE, TNS_MARKER_NAME); cached by the public request."""
+    from the environment (TNS_API_KEY, TNS_TNS_ID, TNS_MARKER_TYPE, TNS_MARKER_NAME); cached by the public request.  A
+    cached record without a type is asked again after a day; one with a type stays (refresh=True for a new type or spectra)."""
     data = {"objname": _iau(name), "spectra": "1" if spectra else "0", "photometry": "0"}
     if dry_run:
         _tns_show("api/get/object", data)
         return None
-    return _dossier().tns_post("get/object", data, refresh)
+    return _tns_ask("get/object", data, refresh)[0]
 
 
 def tns_search(name=None, ra=None, dec=None, radius=5.0, internal=None, refresh=False, dry_run=False):
     """TNS get/search by designation, survey name (internal=...) or cone (ra, dec in deg, radius in arcsec) ->
-    DataFrame(objname, prefix, objid).  An empty table means TNS answered 'nothing'; a failure raises SourceDown."""
+    DataFrame(objname, prefix, objid).  An empty table means TNS answered 'nothing' at .attrs['asked_utc'], at most a day
+    ago; an answer with objects is cached for good (refresh=True asks again).  A failure raises SourceDown."""
     if ra is not None:
         data = {"ra": f"{float(ra):.6f}", "dec": f"{float(dec):+.6f}", "radius": f"{float(radius):g}", "units": "arcsec"}
     elif internal:
@@ -1173,20 +1423,23 @@ def tns_search(name=None, ra=None, dec=None, radius=5.0, internal=None, refresh=
     if dry_run:
         _tns_show("api/get/search", data)
         return None
-    d = _dossier().tns_post("get/search", data, refresh)
-    return pd.DataFrame(d or [], columns=["objname", "prefix", "objid"]) if not d else pd.DataFrame(d)
+    d, asked = _tns_ask("get/search", data, refresh)
+    t = pd.DataFrame(d or [], columns=["objname", "prefix", "objid"]) if not d else pd.DataFrame(d)
+    t.attrs["asked_utc"] = asked
+    return t
 
 
 def tns_spectra(name, refresh=False):
     """Public spectra TNS lists for one object -> DataFrame(obsdate, mjd, instrument, telescope, group, observer, public,
-    asciifile, fitsfile, remarks).  public is False while a proprietary period runs.  TNS gives no wavelength range."""
+    asciifile, fitsfile, remarks).  public is False while a proprietary period runs: up to the end of its last day in UTC.
+    TNS gives no wavelength range."""
     o = tns_object(name, True, refresh)
     if o is None:
         raise KeyError(f"TNS does not know {name}")
     rows, now = [], time.time()
     for s in o.get("spectra") or []:
         end = s.get("end_prop_period")
-        open_ = not end or str(end) in ("None", "") or time.mktime(time.strptime(str(end)[:10], "%Y-%m-%d")) < now
+        open_ = not end or str(end) in ("None", "") or calendar.timegm(time.strptime(str(end)[:10], "%Y-%m-%d")) + 86400 <= now
         rows.append(dict(obsdate=s.get("obsdate"), mjd=(float(s["jd"]) - 2400000.5) if s.get("jd") else np.nan,
                          instrument=(s.get("instrument") or {}).get("name"), telescope=(s.get("telescope") or {}).get("name"),
                          group=(s.get("source_group") or {}).get("name") or s.get("source_group_name"), observer=s.get("observer"),
@@ -1329,13 +1582,13 @@ def wiserep_objects(name=None, ra=None, dec=None, radius=10.0, limit=100, max_pa
 _SPEC_COLS = dict(id="spec_id", objid="objid", iauname_w_prefix="name", internal_names="internal_names", obj_type_name="type", redshift="redshift",
                   obsdate="obsdate", jd="jd", inst="instrument", tel_nick="telescope", lambdamin="wave_min", lambdamax="wave_max",
                   public="public", end_prop_period="end_prop_period", source_group_name="group", spectype_name="spectype",
-                  wl_medium_name="medium", units_name="flux_units", asciifile="asciifile", fitsfile="fitsfile", contrib="contrib", publish="bibcode")
+                  wl_medium_name="medium", wl_unit_name="wave_unit", units_name="flux_units", asciifile="asciifile", fitsfile="fitsfile", contrib="contrib", publish="bibcode")
 
 
 def wiserep_spectra(name=None, ra=None, dec=None, radius=10.0, public_only=True, limit=100, max_pages=10, refresh=False, dry_run=False):
     """WISeREP spectra of one object (exact name) or of the objects in a cone -> DataFrame(spec_id, name, mjd, obsdate,
-    instrument, telescope, wave_min, wave_max (as stored, usually A), public, end_prop_period, group, asciifile,
-    fitsfile, bibcode, ...).  public_only=False lists what WISeREP shows without a key (public=all), flag included;
+    instrument, telescope, wave_min, wave_max (in wave_unit, usually Angstrom), medium (Air / Vacuum), public,
+    end_prop_period, group, asciifile, fitsfile, bibcode, ...).  public_only=False lists what WISeREP shows without a key (public=all), flag included;
     no key is ever sent, and wiserep_download fetches public spectra only."""
     if ra is not None:
         objs = wiserep_objects(ra=ra, dec=dec, radius=radius, refresh=refresh, dry_run=dry_run)
@@ -1361,8 +1614,41 @@ def wiserep_spectra(name=None, ra=None, dec=None, radius=10.0, public_only=True,
     return t.sort_values(["name", "mjd"]).reset_index(drop=True)
 
 
+_WAVE_UNIT = (("angstrom", 1.0), ("nano", 10.0), ("nm", 10.0), ("micro", 1e4), ("um", 1e4), ("\u00b5m", 1e4))
+
+
+def _wis_label(t, r):
+    """Put WISeREP's own labels on a table from snspec.read_spectrum: medium where the file does not say it, wavelengths in
+    Angstrom, flux unit.  Where the file's header disagrees, the header is kept and the label noted."""
+    a = t.attrs
+    text = lambda k: "" if r.get(k) is None or r.get(k) != r.get(k) else str(r[k]).strip()
+    med = next((m for m in ("air", "vacuum") if text("medium").lower().startswith(m[:3])), None)
+    if med and a.get("medium") not in ("air", "vacuum"):
+        a.update(medium=med, medium_evidence="WISeREP label")
+    elif med and a["medium"] != med:
+        a["notes"].append(f"WISeREP labels the wavelengths {med}, the file says {a['medium']}: the file is followed")
+    unit = text("wave_unit")
+    k = next((v for p, v in _WAVE_UNIT if unit.lower().startswith(p)), None)
+    said, top = pd.to_numeric(r.get("wave_max"), errors="coerce"), t.wave_obs.max()
+    if unit and k is None:
+        a.update(wave_unit=unit)
+        a["notes"].append(f"wavelengths left as in the file: WISeREP's unit {unit!r} is not known here")
+    elif unit and k != 1:                                  # not when the reader has converted already (a FITS header with its unit)
+        if not (np.isfinite(said) and abs(np.log(top / (k * said))) < abs(np.log(top / said))):
+            t["wave_obs"] *= k
+            a["notes"].append(f"wavelengths x {k:g}: WISeREP gives them in {unit}")
+    flux = text("flux_units")
+    if flux and flux != "Other" and a.get("flux_unit") in (None, "", "unknown"):
+        a["flux_unit"] = flux
+    if "jy" in flux.lower() or "hz" in flux.lower():
+        a["notes"].append(f"flux is F_nu ({flux}), not F_lambda: multiply by c / wavelength^2 before slopes, colours or wide lines")
+    return t
+
+
 def wiserep_download(spectra, max_files=20, refresh=False):
-    """Download PUBLIC spectra (rows of wiserep_spectra) and read them with snspec.read_spectrum.
+    """Download PUBLIC spectra (rows of wiserep_spectra) and read them with snspec.read_spectrum.  WISeREP's labels go
+    along: attrs['medium'] is its Air / Vacuum label where the file does not say (vacuum read as air makes a velocity 83
+    km/s too low), wavelengths in nm or micron are converted to Angstrom, attrs['notes'] says so and warns of F_nu.
     -> list of (row dict, table or None, note).  Rows not public are refused, not fetched.  Files come in WISeREP's
     zip (asked with public=yes, ascii first, FITS where no ascii exists), cached, and unpacked under plain names."""
     from . import snspec
@@ -1397,7 +1683,7 @@ def wiserep_download(spectra, max_files=20, refresh=False):
                         if m.is_dir() or not base or base.lower().endswith(".json") or m.file_size > 50_000_000:
                             continue
                         dest = folder / base
-                        if not dest.exists():
+                        if refresh or not dest.exists():
                             _write_bytes(dest, z.read(m))
                         names[Path(m.filename).name] = dest
             for r in part:
@@ -1406,7 +1692,7 @@ def wiserep_download(spectra, max_files=20, refresh=False):
                     out.append((r, None, "not in WISeREP's public download"))
                     continue
                 try:
-                    out.append((r, snspec.read_spectrum(f), str(f)))
+                    out.append((r, _wis_label(snspec.read_spectrum(f), r), str(f)))
                 except (ValueError, OSError, IndexError) as e:
                     out.append((r, None, f"{f.name}: {type(e).__name__}: {e}"))
     return out

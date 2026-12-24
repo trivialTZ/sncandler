@@ -43,6 +43,19 @@ def pulls(truth, n, **kw):
     return np.array(P), np.array(D), np.array(U)
 
 
+def flat(lines, z=0.02, cont=1.0, noise=0.1, sig=60.0, fwhm=2.6, seed=0, lo=4750.0, hi=9300.0, step=1.25, draw=True):
+    """SYNTHETIC: flat continuum, Gaussian lines of observed flux F (doublet partners added) and intrinsic width sig (km/s), an
+    instrument of constant FWHM in A (MUSE, CALIFA, slit spectra), white noise (draw=False: only quoted, not added)."""
+    w = np.arange(lo, hi, step)
+    f = np.full(w.size, cont)
+    comps = list(lines.items()) + [("NII6548", lines.get("NII6584", 0) / H.R_NII), ("OIII4959", lines.get("OIII5007", 0) / H.R_OIII)]
+    for n, F in comps:
+        mu = float(H.air_to_vac(H.LAM[n])) * (1 + z)
+        f = f + F * H._gauss_pix(w - step / 2, w + step / 2, mu, np.hypot(mu * sig / H.C_KMS, fwhm / H.FWHM))
+    return H._table(w, f + draw * np.random.default_rng(seed).normal(0, noise, w.size), np.full(w.size, noise ** -2.0), np.full(w.size, fwhm),
+                    frame_in="vacuum", flux_unit=1e-17, source="SYNTHETIC")
+
+
 class Frames(unittest.TestCase):
     def test_air_vacuum(self):
         self.assertAlmostEqual(float(H.air_to_vac(6562.80)), 6564.61, 1)           # Halpha in vacuum
@@ -83,6 +96,60 @@ class Lines(unittest.TestCase):
         L, _ = H.fit_lines(t, 0.05, continuum=t0["flux"].to_numpy())
         p = np.array([(L.at[k, "flux"] - LINES[k]) / L.at[k, "err"] for k in NAMES])
         self.assertLess(np.abs(p).max(), 3.5)
+
+
+    def test_equivalent_width_error_holds_the_continuum(self):
+        """SYNTHETIC: EW 140 A on a continuum of S/N 2 per pixel; the photon error of the line alone is 4 times too small."""
+        p = []
+        for s in range(30):
+            L, _ = H.fit_lines(flat(dict(Halpha=286.0, NII6584=28.0), cont=2.0, noise=1.0, seed=s, lo=6500.0, hi=6900.0), 0.02, trough_ew=0.0, complexes=("red",))
+            p.append((L.at["Halpha", "ew"] - 286.0 / 2.0 / 1.02) / L.at["Halpha", "ew_err"])
+        self.assertTrue(0.7 < np.std(p) < 1.35, np.std(p))
+
+    def test_weak_blue_lines_get_their_own_instrumental_width(self):
+        """SYNTHETIC, constant FWHM in A: Halpha's width in km/s is 1.35 times too narrow at Hbeta and lost 10-13 % of the flux of a
+        line too weak to fit its own."""
+        for fwhm, sig in ((2.6, 40.0), (8.0, 80.0)):
+            t = flat(dict(Halpha=500.0, NII6584=50.0, Hbeta=100.0), z=0.01, cont=5.0, noise=10.0 / (fwhm / 2.6) ** 0.5, sig=sig, fwhm=fwhm, draw=False)
+            L, _ = H.fit_lines(t, 0.01, trough_ew=0.0)
+            self.assertIn("fixed", L.at["Hbeta", "flags"])
+            self.assertAlmostEqual(L.at["Hbeta", "flux"] / 100.0, 1.0, delta=0.02)
+            L, _ = H.fit_lines(t.assign(fwhm=np.nan), 0.01, trough_ew=0.0)                   # no resolution known: the width in km/s is all there is
+            self.assertLess(L.at["Hbeta", "flux"], 91.0)
+
+    def test_arms_of_very_different_resolution(self):
+        """SYNTHETIC: the width carried from Halpha to the blue arm stays inside the fit's bounds, also with one arm's FWHM unknown."""
+        t = flat(dict(Halpha=3000.0, NII6584=900.0, Hbeta=1000.0), cont=5.0, noise=2.0)
+        for blue, red, ok in ((45.0, 4.0, False), (2.0, 30.0, False), (np.nan, 2.6, True), (2.6, np.nan, True)):       # False: quoted wrong
+            L, _ = H.fit_lines(t.assign(fwhm=np.where(t.wave_vac < 6000.0, blue, red)), 0.02, trough_ew=0.0)
+            self.assertTrue(np.isfinite(L.at["Hbeta", "flux"]) and (ok or L.at["Hbeta", "flags"] == "sig_at_bound"))
+            if ok:
+                self.assertAlmostEqual(L.at["Hbeta", "flux"] / 1000.0, 1.0, delta=0.03)
+
+    def test_masked_pixels_on_a_line(self):
+        """SYNTHETIC, noise-free: pixels without data at a line's centre raise its error and move no flux (a neighbour
+        taken to be as wide as the gap loses up to 15 % of a strong Halpha).  With none left within 3 A there is no answer."""
+        true = dict(Halpha=300.0, NII6584=100.0, Hbeta=100.0)
+        t = flat(true, cont=10.0, step=0.8, fwhm=1.7, draw=False)
+        full, _ = H.fit_lines(t, 0.02, trough_ew=0.0)
+        for n in true:
+            d = np.abs(t["wave_vac"] / 1.02 - float(H.air_to_vac(H.LAM[n])))
+            for half in (0.5, 1.0, 2.0):
+                L, _ = H.fit_lines(t.assign(ivar=t["ivar"].where(d > half, 0.0)), 0.02, trough_ew=0.0)
+                self.assertTrue(all(abs(L.at[k, "flux"] / true[k] - 1) < 0.01 for k in true), (n, half))
+                self.assertGreater(L.at[n, "err"], full.at[n, "err"])
+            L, _ = H.fit_lines(t.assign(ivar=t["ivar"].where(d > 3.2, 0.0)), 0.02, trough_ew=0.0)
+            self.assertEqual(L.at[n, "flags"], "no_coverage")
+
+    def test_nothing_covered_is_an_answer(self):
+        t = flat({}, z=1.2, lo=3700.0, hi=7000.0)
+        L, C = H.fit_lines(t, 1.2)
+        self.assertTrue(L["flux"].isna().all() and not L["det"].any() and (L["flags"] == "no_coverage").all())
+        c = H.classify(L)
+        self.assertEqual((c["bpt"], c["whan"]), ("UNK", "UNK"))
+        self.assertEqual(H.balmer_ebv(L, C)["reason"], "Halpha and Hbeta not covered")
+        self.assertIn("not covered", H.sfr_halpha(L, C, 1.2)["reason"])
+        self.assertIn("not covered", H.metallicity(L, C, "D16")["reason"])
 
 
 class Derived(unittest.TestCase):
@@ -137,6 +204,54 @@ class Derived(unittest.TestCase):
         ha, hb = (L.at[k, "flux"] + L.at[k, "err"] * rng.normal(size=20000) for k in ("Halpha", "Hbeta"))
         mc = np.log10(ha) + 2.5 / 1.0738 * 0.4 * float(H.k_lambda(6562.8)) * np.log10(ha / hb / 2.86)
         self.assertAlmostEqual(r["err"] / mc.std(), 1.0, delta=0.05)
+
+    def test_sfr_error_does_not_shrink_where_the_dust_is_clipped(self):
+        """SYNTHETIC line fluxes just below and just above Case B: one dust term, one error; only the value is clipped."""
+        r = {}
+        for q in (0.97, 1.03):
+            L = self.L.copy()
+            L["flux"], L["err"] = [286.0 * q, 50.0, 100.0, 100.0, 30.0, 20.0], 10.0
+            r[q] = H.sfr_halpha(L, pd.DataFrame(np.diag(L["err"] ** 2), index=NAMES, columns=NAMES), 0.03)
+        self.assertAlmostEqual(r[0.97]["err"] / r[1.03]["err"], 1.0, delta=0.03)
+        self.assertGreater(r[0.97]["err"], 0.09)                                       # 2.36 x 10 % x 0.434 from Hbeta alone
+        self.assertIn("below Case B", r[0.97]["reason"])
+        self.assertLess(r[0.97]["log_sfr_unclipped"], r[0.97]["log_sfr"])
+        self.assertEqual(r[1.03]["log_sfr_unclipped"], r[1.03]["log_sfr"])
+        self.assertAlmostEqual(r[1.03]["log_sfr"] - r[0.97]["log_sfr_unclipped"], 3.36 * np.log10(1.03 / 0.97), 2)
+
+    def test_d16_is_not_extrapolated_by_its_fifth_power(self):
+        L = self.L.copy()
+        L["err"] = 1e-3
+        for n2ha, n2s2, finite in ((0.3, 1.0, True), (0.10, 0.25, True), (0.01, 0.10, False), (0.005, 0.05, False)):       # y = -0.14, -0.87, -1.53, -1.91
+            L.loc["NII6584", "flux"] = n2ha * L.at["Halpha", "flux"]
+            L.loc[["SII6716", "SII6731"], "flux"] = 0.5 * L.at["NII6584", "flux"] / n2s2
+            m = H.metallicity(L, pd.DataFrame(np.diag(L["err"] ** 2), index=NAMES, columns=NAMES), "D16")
+            self.assertEqual(np.isfinite(m["oh"]), finite, m)
+            self.assertEqual(m["reason"] == "", finite, m)
+            self.assertTrue(np.isfinite(m["index"]))
+
+    def test_halpha_not_observed_is_not_halpha_not_detected(self):
+        L = self.L.assign(ew_err=0.1)
+        L.loc["Halpha", "flux"] = 0.01
+        self.assertEqual(H.classify(L)["bpt"], "NOEM")
+        for k in ("Halpha", "NII6584"):
+            L.loc[k, ["flux", "err", "ew"]] = np.nan
+        c = H.classify(L)
+        self.assertEqual((c["bpt"], c["whan"]), ("UNK", "UNK"))
+
+    def test_whan_with_nitrogen_lost_in_the_noise(self):
+        """A starburst whose [N II] scatters below zero is not retired; where [N II] could still be strong the class is unknown."""
+        L = self.L.copy()
+        L.loc["Halpha", "ew"] = 94.0
+        for flux in (-0.01, 0.01):
+            L.loc["NII6584", "flux"] = flux
+            self.assertEqual(H.classify(L)["whan"], "SF")                              # upper limit 0.03 of Halpha
+            L.loc["NII6584", "err"] = 1.5
+            self.assertEqual(H.classify(L)["whan"], "UNK")
+            L.loc["NII6584", "err"] = 0.02
+        L.loc["Halpha", "ew"] = 2.0
+        self.assertEqual(H.classify(L)["whan"], "RETIRED_OR_PASSIVE")
+        self.assertEqual(list(H.whan_class([4.5, 2.0, np.nan], [np.nan] * 3)), ["UNK", "RETIRED_OR_PASSIVE", "UNK"])
 
     def test_classes(self):
         L = self.L.copy()

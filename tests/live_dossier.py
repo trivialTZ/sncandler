@@ -72,7 +72,7 @@ for k, r in S.iterrows():
     if V.get("salt_x1") is not None:
         o.update(dx1=V["salt_x1"] - r.x1, dc=V["salt_c"] - r.c, dt0=V["salt_t0"] - r.t0, x1=V["salt_x1"], c=V["salt_c"],
                  px1=(V["salt_x1"] - r.x1) / np.hypot(E["salt_x1"], r.x1_err), pc=(V["salt_c"] - r.c) / np.hypot(E["salt_c"], r.c_err),
-                 at_bound="not usable" in (d["values"]["salt_x1"].get("note") or ""))
+                 at_bound=V.get("salt_quality", "ok") != "ok")                    # a fit that is not usable has no salt_x1 at all
     rows.append(o)
     print(k, r.iau_name, {s: v for s, v in d["steps"].items()}, f"off {o.get('pos_off', np.nan):.2f}\" dz {o.get('dz', np.nan):+.4f} "
           f"dx1 {o.get('dx1', np.nan):+.2f} dc {o.get('dc', np.nan):+.3f}", flush=True)
@@ -90,7 +90,7 @@ print("log M (Taylor+11, ours) - DR2: median %+.3f NMAD %.3f n %d" % nmad(R.get(
 print(f"ZTF name found from the IAU name: {R.ztf_match.sum()} of {len(R)}")
 f = R[R.dx1.notna()] if "dx1" in R else R.iloc[:0]
 print(f"SALT fit converged: {len(f)} of {len(R)}; failed: " + str(R[R.get('dx1', pd.Series(np.nan, index=R.index)).isna()].salt_reason.value_counts().to_dict()))
-for lab, g in (("all converged", f), ("ours coverage pass, not at bound", f[(f.cov_ours == True) & (~f.at_bound)]),       # noqa: E712
+for lab, g in (("all converged", f), ("ours coverage pass, salt_quality ok", f[(f.cov_ours == True) & (~f.at_bound)]),       # noqa: E712
                ("and DR2 coverage + fit flags 1", f[(f.cov_ours == True) & (~f.at_bound) & (f.cov_dr2 == 1) & (f.fitq_dr2 == 1)])):      # noqa: E712
     print(f"  {lab}: n {len(g)}; dx1 %+.3f NMAD %.3f; dc %+.4f NMAD %.4f; dt0 %+.2f d NMAD %.2f; pull x1 NMAD %.2f, c NMAD %.2f"
           % (nmad(g.dx1)[0], nmad(g.dx1)[1], nmad(g.dc)[0], nmad(g.dc)[1], nmad(g.dt0)[0], nmad(g.dt0)[1], nmad(g.px1)[1], nmad(g.pc)[1]))

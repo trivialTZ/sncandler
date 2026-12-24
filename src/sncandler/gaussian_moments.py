@@ -25,7 +25,8 @@ def weighted_monomials(observed, covariance, axes, derivative):
     rowwise derivative for one tuple of nonnegative orders aligned with axes.
     For a constant unit weight, pass axes=() and derivative=lambda _: 1.0.
     The returned function takes a tuple with one index per polynomial factor,
-    in any order. An empty tuple gives the measured weight itself.
+    in any order. An empty tuple gives the measured weight itself. Each call
+    returns a new array, so a result may be changed in place.
     """
     o, v = np.asarray(observed, float), np.asarray(covariance, float)
     if o.ndim != 2 or v.shape != (len(o), o.shape[1], o.shape[1]):
@@ -56,7 +57,7 @@ def weighted_monomials(observed, covariance, axes, derivative):
         indices = tuple(sorted(indices))
         if indices and (indices[0] < 0 or indices[-1] >= d):
             raise ValueError("invalid monomial index")
-        return moment(indices, (0,) * len(axes))
+        return moment(indices, (0,) * len(axes)).copy()        # the cached array itself feeds all higher moments
 
     evaluate.cache_clear = moment.cache_clear
     return evaluate

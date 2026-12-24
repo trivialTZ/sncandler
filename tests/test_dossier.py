@@ -227,6 +227,31 @@ class Services(Env):
         with mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen", unknown):
             self.assertIsNone(D.tns_post("get/object", {"objname": "2099zzz"}))
 
+    def test_an_empty_or_untyped_tns_answer_is_asked_again_after_a_day(self):
+        import hashlib
+        data = {"objname": "2099abc"}
+        path = Path(self.tmp.name) / "www.wis-tns.org" / (hashlib.sha1(("get/object" + json.dumps(data, sort_keys=True)).encode()).hexdigest() + ".json")
+        path.parent.mkdir(parents=True)
+        old = {"objname": "2099abc", "object_type": {"name": None}}
+        asked = []
+
+        def post(endpoint, data, refresh=False, **k):
+            asked.append(refresh)
+            if self.down and refresh:
+                raise Q.SourceDown("SIMULATED outage")
+            return TNS_OBJ if refresh else json.loads(path.read_bytes())["data"]
+        for kept, age, down, want, note in ((old, 0, False, old, 0), (old, 2, False, TNS_OBJ, 0), (TNS_OBJ, 900, False, TNS_OBJ, 0), (old, 2, True, old, 1), ([], 2, True, None, 0)):
+            path.write_text(json.dumps({"data": kept}))
+            os.utime(path, (path.stat().st_mtime - 86400 * age,) * 2)
+            self.down, d = down, D.Dossier("SYNTHETIC")
+            with mock.patch.object(D, "tns_post", post):
+                if want is None:                                             # an old 'nothing' is no answer when TNS is down
+                    self.assertRaises(Q.SourceDown, D._tns, d, "get/object", data, False)
+                else:
+                    self.assertEqual(D._tns(d, "get/object", data, False), want)
+            self.assertEqual(asked[-1], age == 2)
+            self.assertEqual(len(d.notes), note)
+
     def run_build(self, fail=(), tns="answer", sesame=SESAME_XML, **kw):
         def tp(endpoint, data, refresh=False):
             if tns == "fail":
@@ -310,7 +335,7 @@ class Spectra(Env):
         if discovery:
             d.put("discovery_mjd", discovery)
         w = pd.DataFrame([dict(spec_id=i, mjd=m, instrument=f"I{i}", group="g", public=True) for i, m in enumerate(mjds)])
-        got = []
+        got, self.phases = [], {}
 
         def download(t, refresh=False):
             got.extend(int(i) for i in t.spec_id)
@@ -321,8 +346,9 @@ class Spectra(Env):
                 out.append((r, x, "SYNTHETIC"))
             return out
 
-        def measure(wave, flux, err, z, line, medium):
+        def measure(wave, flux, err, z, line, medium, phase):
             v, e = velocities[int(flux[0])]
+            self.phases[int(flux[0])] = phase
             return dict(v=v, v_err=e, v_err_rec=e, pew=100.0, reason="", flags="mc_unstable" if int(flux[0]) in unstable else "")
         with mock.patch.object(services, "wiserep_spectra", lambda **k: w), mock.patch.object(services, "wiserep_download", download), mock.patch.object(snspec, "measure_line", measure):
             D._spectra(d, 0.0, t_peak, True, False)
@@ -337,8 +363,10 @@ class Spectra(Env):
         self.assertIn("phase unknown (no maximum)", d.values["si6355_v"]["note"])
         self.assertIn("d after discovery", d.values["si6355_v"]["note"])
         self.assertTrue(all(r["phase"] is None for r in d.get("spectra_measured")))
+        self.assertEqual(set(self.phases.values()), {None})
         d, got = self.choose(55797 + days, v, t_peak=55797.0)                       # a known maximum: the nearest one, as before
         self.assertEqual((got[0], d.get("si6355_v")), (0, 10000.0))
+        self.assertEqual([self.phases[i] for i in range(6)], [0.0, 1.0, 2.0, 3.0, 4.0, 5.0])        # measure_line refuses phases without a silicon line
 
     def test_a_stable_velocity_goes_before_an_unstable_one(self):
         v = {0: (6100.0, 300.0), 1: (10300.0, 400.0)}
@@ -526,6 +554,147 @@ class FitSalt(unittest.TestCase):
         np.testing.assert_allclose(r["cov_fit"][2:, 2:], r["cov"][1:, 1:])
 
 
+def curve(first=-14, last=42, bands=("ztfg", "ztfr"), noise=0.02, seed=0):
+    """SYNTHETIC two-band light curve (a skewed Gaussian of 1000 at MJD 59000), zp 25."""
+    rng, out = np.random.default_rng(seed), []
+    for b in bands:
+        t = np.arange(first, last, 3.0)
+        f = 1000 * np.exp(-0.5 * (t / np.where(t < 0, 8, 16)) ** 2)
+        out.append(pd.DataFrame(dict(mjd=59000 + t, band=b, flux=f + rng.normal(0, 1000 * noise, len(t)), flux_err=1000 * noise, zp=25.0)))
+    return pd.concat(out, ignore_index=True)
+
+
+FITTED = dict(converged=True, quality="ok", reason="", t0=59000.0, t0_err=0.1, x0=1e-3, x1=0.3, c=0.05, mB=17.8, cov=np.diag([0.03, 0.1, 0.03]) ** 2, chi2=20.0, ndof=18, n=22,
+              bands_dropped=[], at_bound=False, bound_params=[])
+
+
+class LightCurve(Env):
+    """dossier._lightcurve on SYNTHETIC files, with fit_salt replaced: which keys are written, and what is said when it goes wrong."""
+
+    def step(self, t, fit=None, **kw):
+        from sncandler import lightcurves as L
+        d = D.Dossier("SYNTHETIC")
+        path = Path(self.tmp.name) / "lc.csv"
+        if isinstance(t, pd.DataFrame):
+            t.to_csv(path, index=False)
+        else:
+            path = t
+        if "discovery" in kw:
+            d.put("discovery_mjd", kw["discovery"], None, "MJD", "SYNTHETIC")
+        with mock.patch.object(L, "fit_salt", mock.Mock(side_effect=fit) if isinstance(fit, Exception) else mock.Mock(return_value=fit or FITTED)):
+            d.t0 = D._lightcurve(d, "", 10.0, 5.0, 0.03, 0.05, str(path), None, ("salt3", None), False)
+        return d, D.flat(json.loads(json.dumps(d.as_dict())))
+
+    def test_a_value_that_is_not_usable_is_not_under_its_own_key(self):
+        d, r = self.step(curve())
+        self.assertEqual((r["salt_quality"], r["salt_x1"], r["salt_x1_err"]), ("ok", 0.3, 0.1))
+        C = np.array(FITTED["cov"])
+        C[1], C[:, 1] = np.nan, np.nan
+        for q, kw in (("at_bound:x1", dict(at_bound=True, bound_params=["x1"], x1=5.0, cov=C)), ("t0_ambiguous;no_point_near_maximum", {})):
+            d, r = self.step(curve(), FITTED | dict(quality=q) | kw)
+            self.assertEqual(r["salt_quality"], q)
+            self.assertFalse({f"salt_{k}{e}" for k in ("t0", "x0", "x1", "c", "mB", "cov_mB_x1_c") for e in ("", "_err")} & set(r), q)
+            self.assertIn("salt_x1_rejected", r)
+            self.assertIn("NOT usable", d.values["salt_mB_rejected"]["note"])
+            self.assertTrue(any("NOT usable" in n for n in d.notes))
+            self.assertIn("NOT usable", d.card("en"))
+        self.assertNotIn("salt_x1_rejected_err", self.step(curve(), FITTED | dict(quality="at_bound:x1", at_bound=True, x1=5.0, cov=C))[1])
+        d, r = self.step(curve(), FITTED | dict(quality="poor_fit"))                 # doubtful: kept, and said in the column
+        self.assertEqual((r["salt_quality"], r["salt_x1"]), ("poor_fit", 0.3))
+        r = self.step(curve(), dict(converged=False, quality="no_fit", reason="one band (ztfg)"))[1]
+        self.assertEqual(r["salt_quality"], "no_fit")
+
+    def test_a_maximum_that_nobody_saw(self):
+        t = curve()
+        d, r = self.step(t[(t.mjd - 59000).abs() > 4.5])
+        self.assertIn("no_snr5_within_3d_of_tmax", r["peak_quality_ztfg"])
+        self.assertIn("dm15_ztfg_rejected", r)
+        self.assertFalse([k for k in r if k.startswith(("dm15_", "t_max_", "peak_mag_")) and "_rejected" not in k])
+        r = self.step(curve())[1]
+        self.assertEqual(r["peak_quality_ztfg"], "ok")
+        self.assertAlmostEqual(r["t_max_ztfg"], 59000, delta=3)
+
+    def test_a_fit_that_could_not_run_is_a_failure_and_is_tried_again(self):
+        import urllib.error
+        for e in (urllib.error.URLError("SIMULATED: no network"), ImportError("No module named 'sncosmo'"), ValueError("bands sncosmo does not know: g")):
+            d, r = self.step(curve(), e)
+            got = next(a for a in d.asked if a["service"] == "SALT fit")
+            self.assertEqual(got["status"], D.FAILED, e)
+            self.assertIn(type(e).__name__, got["note"])
+            old = json.loads(json.dumps(d.as_dict()))
+            old["input"]["list_key"] = "k"
+            self.assertIsNone(D._resume_record(old, "k"))
+        d, _ = self.step(curve(), dict(converged=False, quality="no_fit", reason="one band (ztfg)"))        # the data do not allow it: no failure
+        self.assertEqual(next(a for a in d.asked if a["service"] == "SALT fit")["status"], D.NONE)
+
+    def test_zero_level(self):
+        rng = np.random.default_rng(1)
+        empty = pd.DataFrame(dict(mjd=58300 + 3.0 * np.arange(200), band="ztfg", flux=rng.normal(0, 20, 200), flux_err=20.0, zp=25.0))
+        forced = pd.concat([empty, curve()], ignore_index=True)
+        self.assertGreater((forced.flux < 0).mean(), 0.3)
+        self.assertEqual(self.step(forced)[0].notes, [])                                # half of the empty epochs are negative: that is noise
+        self.assertIn("not zero", self.step(forced.assign(flux=forced.flux - 40))[0].notes[0])
+        alerts = curve().assign(flux=lambda t: t.flux - 700)
+        alerts = alerts[alerts.flux.abs() > 5 * alerts.flux_err]
+        d, r = self.step(alerts)
+        self.assertIn("reference image probably contains", d.notes[0])
+        self.assertEqual((r["salt_quality"], r["salt_x1_rejected"]), ("zero_level", 0.3))          # the table says it, and has no usable number
+        self.assertFalse([k for k in r if k.startswith(("salt_x1", "salt_c", "salt_mB", "dm15_", "peak_mag_")) and "_rejected" not in k and "chi2" not in k and "cov" not in k])
+        r = self.step(forced.assign(flux=forced.flux - 40))[1]
+        self.assertEqual((r["salt_quality"], r["salt_x1"], r["peak_quality_ztfg"]), ("zero_level", 0.3, "zero_level"))         # a small offset: doubtful
+        self.assertIn("dm15_ztfg", r)
+        self.assertNotIn("salt_x1", self.step(forced.assign(flux=forced.flux + 300))[1])                      # a host never subtracted, .3 of the peak
+        d, r = self.step(pd.concat([empty.assign(band="ztfi", flux=empty.flux - 40), curve()], ignore_index=True))
+        self.assertEqual((d.notes, r["salt_quality"]), ([], "ok"))                       # a band that never saw the supernova is not in the fit
+        shallow = empty.assign(flux=empty.flux * 6, flux_err=120.0)                      # errors a tenth of the peak
+        d, r = self.step(pd.concat([shallow[shallow.flux > 0], curve()], ignore_index=True).assign(flux_err=lambda t: 0.5 * t.flux_err))
+        self.assertIn("left out of this table", d.notes[0])                              # not an offset: the values stay, marked doubtful
+        self.assertEqual((r["salt_quality"], r["salt_x1"]), ("zero_level", 0.3))
+
+    def test_a_zero_point_per_epoch(self):
+        t, want = curve(), self.step(curve())[1]
+        zp = 25 + np.random.default_rng(2).normal(0, 0.1, len(t))
+        r = self.step(t.assign(flux=t.flux * 10 ** (0.4 * (zp - 25)), flux_err=t.flux_err * 10 ** (0.4 * (zp - 25)), zp=zp))[1]
+        self.assertAlmostEqual(r["t_max_ztfg"], want["t_max_ztfg"], 3)
+        self.assertAlmostEqual(r["peak_mag_ztfg"], want["peak_mag_ztfg"], 3)
+
+    def test_bad_rows_and_empty_files(self):
+        d, r = self.step(pd.concat([curve(), pd.DataFrame([dict(mjd=59000.0, band="ztfg", flux=np.nan, flux_err=1.0, zp=25.0)])]))
+        self.assertIn("rows dropped: not finite 1", d.values["lc_points"]["note"])
+        d, r = self.step(curve().assign(flux_err=0.0))
+        self.assertEqual(d.status("lightcurve"), D.FOUND)
+        self.assertIn("every row was dropped", next(a["note"] for a in d.asked if a["service"] == "usable points"))
+        self.assertNotIn("lc_points", r)
+
+    def test_snana_text_gzipped_or_with_a_long_header(self):
+        import gzip
+        t = curve()
+        body = "".join(f"OBS: {r.mjd} {r.band} {r.flux} {r.flux_err}\n" for r in t.itertuples())
+        for name, head in (("long.dat", "COMMENT: SYNTHETIC\n" + "".join(f"KEY{i}: {i}\n" for i in range(900))), ("short.dat.gz", "SNID: x\n")):
+            text = head + "VARLIST: MJD BAND FLUXCAL FLUXCALERR\n" + body
+            p = Path(self.tmp.name) / name
+            p.write_bytes(gzip.compress(text.encode()) if name.endswith("gz") else text.encode())
+            got, src = D.read_lc(p)
+            self.assertEqual((len(got), src), (len(t), "SNANA text file"), name)
+
+
+class Hosts(Env):
+    def test_no_host_is_not_found_whatever_else_lies_near(self):
+        from types import SimpleNamespace
+        r = SimpleNamespace(host=None, klass="no_host", p_none=0.9, review_flags=[], nearby_spectra=[])
+        for bad, want in (({}, D.NONE), ({"sdss": "SIMULATED outage"}, D.FAILED)):
+            d = D.Dossier("SYNTHETIC")
+            with mock.patch.object(Q, "find_host", return_value=(r, bad, {"ls": pd.DataFrame(dict(ra=[1.0, 2.0]))})):
+                D._host(d, 10.0, 5.0, 0.03, None, 0.3, False)
+            self.assertEqual(d.status("host"), want)
+
+    def test_chance_alignment_of_a_bright_host(self):
+        """Bloom+02 by hand for r = 12: Hogg counts 5e-7 per square arcsec; the local count alone gave .5 at 60 arcsec."""
+        self.assertAlmostEqual(D.bloom_chance(60.0, 20.0, 12.0), np.pi * (60 ** 2 + 4 * 20 ** 2) * 10 ** (0.334 * (12 - 22.963) + 4.32) / 3600 ** 2 / (0.334 * np.log(10)), 4)
+        self.assertLess(D.bloom_chance(60.0, 20.0, 12.0), 0.02)
+        self.assertGreater(D.bloom_chance(5.0, 1.0, 24.0), 0.3)
+
+
 class Output(Env):
     def test_json_card_row_and_resume(self):
         d = D.Dossier("SN test")
@@ -549,6 +718,16 @@ class Output(Env):
             rows = D.table_rows(lst)
             self.assertEqual(rows[0], {"name": "SN 2011fe", "ra": 210.774, "dec": 54.274})
             self.assertEqual(rows[1], {"name": "SN 2014J"})
+            lst2 = Path(tmp) / "sexagesimal.csv"
+            lst2.write_text("name,ra,dec,z\nmine,14:03:05.7,-00:16:25,0.02\nother,nan,,\n")
+            rows = D.table_rows(lst2)
+            self.assertAlmostEqual(rows[0]["ra"], 210.77375)
+            self.assertAlmostEqual(rows[0]["dec"], -(16 / 60 + 25 / 3600))
+            self.assertEqual(rows[1], {"name": "other"})
+            for cells, column in (("210.7,54.2,about 0.02", "z"), ("210.7,54.2,-9", "z"), ("14:99:05,54.2,0.02", "ra"), ("210.7,99,0.02", "dec")):
+                lst2.write_text(f"name,ra,dec,z\nmine,{cells}\n")
+                with self.assertRaisesRegex(ValueError, f"mine: {column} = "):
+                    D.table_rows(lst2)
             one = Path(tmp) / "one.csv"
             one.write_text("name\nSN 2019ein\n2020adv\n")
             self.assertEqual(D.table_rows(one), [{"name": "SN 2019ein"}, {"name": "2020adv"}])
@@ -562,7 +741,10 @@ class Output(Env):
             with mock.patch.object(D, "build", fake):
                 self.assertEqual(D.run_list(lst, Path(tmp) / "out"), (2, 2))
                 self.assertEqual(D.run_list(lst, Path(tmp) / "out"), (0, 2))       # resumed: nothing asked again
-            self.assertEqual(len(calls), 2)
+                self.assertEqual(len(calls), 2)
+                with mock.patch.object(D, "_code", lambda: "SIMULATED: a rule was changed"):          # the version number is the same
+                    self.assertEqual(D.run_list(lst, Path(tmp) / "out"), (2, 2))
+                    self.assertEqual(D.run_list(lst, Path(tmp) / "out"), (0, 2))
             self.assertEqual(len(pd.read_csv(Path(tmp) / "out" / "summary.csv")), 2)
 
 
@@ -587,6 +769,62 @@ class Cli(Env):
         self.assertEqual(got["kw"]["salt"], ("salt2", "2.4"))
         self.assertIn("public archives", err.getvalue())
         self.assertIn("SN 2011fe", out.getvalue())
+
+    def test_what_is_typed_goes_before_the_table(self):
+        import contextlib, io
+        from sncandler import cli
+        got = []
+
+        def fake(name, ra=None, dec=None, z=None, z_err=None, **kw):
+            got.append((ra, dec, z, z_err))
+            x = D.Dossier(name)
+            x.put("name", name)
+            return x
+        tab = Path(self.tmp.name) / "mine.csv"
+        tab.write_text("name,ra,dec,z,z_err\nSN 2011fe,210.774,54.274,0.0008,0.0001\n")
+        with mock.patch.object(D, "build", fake), contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            cli.main(["sn", "2011fe", "--table", str(tab), "--z", "0.05", "--ra", "10", "--dec", "5"])
+            cli.main(["sn", "2011fe", "--table", str(tab), "--z", "0.05"])
+            cli.main(["sn", "2011fe", "--table", str(tab)])
+            tab.write_text("name,ra,dec\nSN 2011fe,here,there\n")
+            with self.assertRaisesRegex(SystemExit, "ra = 'here'"):
+                cli.main(["sn", "2011fe", "--table", str(tab)])
+        self.assertEqual(got, [(10.0, 5.0, 0.05, None), (210.774, 54.274, 0.05, None), (210.774, 54.274, 0.0008, 0.0001)])
+        self.assertEqual([cli._salt(x) for x in ("salt3", "salt2-2.4", "salt3-nir", "salt2-extended-h17", "salt3-nir-1.0")],
+                         [("salt3", None), ("salt2", "2.4"), ("salt3-nir", None), ("salt2-extended-h17", None), ("salt3-nir", "1.0")])
+
+    def test_archive_failures_are_messages(self):
+        from sncandler import cli, closeout
+        root = Path(self.tmp.name) / "p"
+        (root / "exp").mkdir(parents=True)
+        (root / "exp" / "a.txt").write_text("SYNTHETIC")
+        try:
+            closeout.pack(root, "exp", root / "archive" / "x")
+        except ImportError as e:
+            self.skipTest(str(e))
+        end = ["--root", str(root)]
+        for error in (OSError("exp: 1 packed files are damaged"), FileNotFoundError("exp: the bundle is not on this disk"), KeyError("b.txt not in exp")):
+            for what, name in ((["restore", "exp"], "restore"), (["show", "exp", "b.txt"], "read")):
+                with mock.patch.object(closeout, name, mock.Mock(side_effect=error)), self.assertRaises(SystemExit) as got:
+                    cli.main(["archive", *what, *end])
+                self.assertEqual(str(got.exception), error.args[0])
+        with self.assertRaisesRegex(SystemExit, "name the file"):
+            cli.main(["archive", "show", "exp", *end])
+        for bad, said, unsaid in ((["(damaged or missing in the bundle: a.txt)"], "damaged or missing in the bundle: a.txt", "changed"), (["(draft).txt", "b"], "2 files changed or added", "damaged"),
+                                  (["b", "(read-only folder: .)"], "1 files changed or added.*read-only folder", "damaged"), (["(no bundle)"], "no bundle", "changed")):
+            with mock.patch.object(closeout, "clear", mock.Mock(return_value=bad)), self.assertRaises(SystemExit) as got:
+                cli.main(["archive", "clear", "exp", *end])
+            self.assertRegex(str(got.exception), "nothing deleted: .*" + said)
+            self.assertNotIn(unsaid, str(got.exception))
+
+    def test_traps_fit_the_terminal(self):
+        import contextlib, io
+        from sncandler import cli
+        for columns, most in (("60", 60), ("200", 110)):
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"COLUMNS": columns}), contextlib.redirect_stdout(out):
+                cli.main(["traps", "SNANA"])
+            self.assertTrue(most - 15 < max(map(len, out.getvalue().splitlines())) <= most, columns)
 
     def test_theme_reaches_the_picture(self):
         import contextlib, io

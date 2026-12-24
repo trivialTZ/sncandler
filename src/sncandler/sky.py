@@ -8,12 +8,14 @@ from __future__ import annotations
 import numpy as np
 
 C_KMS = 299792.458
+# Legacy Surveys RELEASE values observed by BASS / MzLS; all others (5000, 7000, 8000, 9010, 9012, 10000, 10002, 11010) are DECam
+LS_NORTH_RELEASES = (4000, 6000, 8001, 9011, 11011)       # www.legacysurvey.org/release
 
 
 # ------------------------------------------------------------------ positions
 def unit_vectors(ra, dec):
-    """Unit vectors (n, 3) for positions in degrees."""
-    r, d = np.radians(np.atleast_1d(np.asarray(ra, float))), np.radians(np.atleast_1d(np.asarray(dec, float)))
+    """Unit vectors (n, 3) for positions in degrees; one of the two may be a single value."""
+    r, d = np.broadcast_arrays(np.radians(np.atleast_1d(np.asarray(ra, float))), np.radians(np.atleast_1d(np.asarray(dec, float))))
     return np.c_[np.cos(d) * np.cos(r), np.cos(d) * np.sin(r), np.sin(d)]
 
 
@@ -62,7 +64,9 @@ class Cosmology:
         return 5 * np.log10(self.luminosity_mpc(z_cmb, z_hel)) + 25
 
     def kpc_per_arcsec(self, z):
-        z = np.maximum(np.asarray(z, float), 1e-6)
+        """Proper kpc per arcsec; nan where z <= 0 (a missing-value code, or a galaxy whose redshift is no distance)."""
+        z = np.asarray(z, float)
+        z = np.where(z > 0, z, np.nan)
         return self.comoving_mpc(z) / (1 + z) * 1e3 * np.radians(1 / 3600.0)
 
 

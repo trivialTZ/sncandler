@@ -9,10 +9,13 @@ What is written (Dossier keys; each with error, unit, source and a note that say
   which galaxy      host_class, host_p_host, host_name, ... (dossier._host; hosts.py decides)
   photometry        host_photometry ('images' for a large nearby galaxy: bigphot, one ellipse for every band, a measured
                     distance; else 'catalogues': Legacy Surveys model totals, GALEX, SDSS u; hostsed.assemble), host_bands
-  mass              host_logm (Bayesian SED fit, hostsed.fit, Kroupa/Chabrier-like; error = statistical and systematic),
-                    host_logm_grade, host_logm_colour and host_logm_w1 (two quick cross-checks from the catalogue row)
+  mass              host_logm (Bayesian SED fit, hostsed.fit, Kroupa/Chabrier-like; error = statistical, systematic and distance:
+                    the measured one's error, else 300 km/s of peculiar velocity, 0.09 dex at z 0.01 and 0.03 at 0.03),
+                    host_logm_scale (whose log M: 'hostsed' or 'taylor11', names of measure.MASS_SCALES; host_p_logm_above_10 is on
+                    the same scale), host_logm_grade, host_logm_colour and host_logm_w1 (two quick cross-checks from the catalogue row)
   star formation    host_log_sfr, host_log_ssfr, host_p_passive, host_log_sfr_grade; host_log_sfr_uvir (FUV + 22 micron, no
-                    fit) where both exist; host_log_sfr_halpha (the centre fibre's Halpha carried to the whole galaxy)
+                    fit) where 22 micron is detected (3 sigma; from catalogues also 12 micron, with a sane ratio); host_log_sfr_halpha
+                    (the centre fibre's Halpha carried to the whole galaxy)
   age               host_log_age_lw (photometry only: a ranking, not a date), host_log_age_lw_grade;
                     hostspec_log_age_lw_fibre (fibre photometry + the spectrum's indices: the centre, far better constrained)
   size, site        host_re_arcsec / host_re_kpc / host_q, host_size_source; sn_d_dlr, sn_r_kpc, sn_light_inside, v_esc_sn
@@ -29,11 +32,14 @@ photometry by position (several archives, 10-60 s; a large nearby galaxy 1-4 min
 with the built-in starlight fit.  'full': also a Sersic fit on the images (morph.from_legacy) and pPXF where installed.
 
 What was checked is in docs/VALIDATION.md (sections on hostsed, bigphot, hostspectra and the end-to-end comparison with
-published host tables).  Scales: masses here are about 0.05 dex above Taylor+11 colour masses and near GSWLC / z0MGS.
+published host tables).  Scales: a mass from the fit is about 0.16 dex above the Taylor+11 colour mass of the same galaxy (0.1 at
+z 0.1-0.3) and near GSWLC / z0MGS; measure.convert_mass moves one to the other.  A table can hold both: read host_logm_scale.
 """
 from __future__ import annotations
 
+import json
 import math
+import textwrap
 from types import SimpleNamespace
 
 import numpy as np
@@ -82,6 +88,19 @@ def _tractor_row(hd):
     return None
 
 
+def _row_at(d, ra, dec):
+    """quick mode at a galaxy's own position, where no host search has brought the rows: the Legacy Surveys row hostsed.assemble would take."""
+    from . import hostsed
+    try:
+        t = hostsed._ls_rows(ra, dec, 30.0)
+    except SourceDown as e:
+        d.ask("host", "Legacy Surveys", FAILED, e)
+        return None
+    near = t[(t.sep <= 2.0) & (t.type.astype(str).str.strip() != "DUP")] if len(t) else t
+    d.ask("host", "Legacy Surveys", FOUND if len(near) else NONE, "nearest source within 2\"" if len(near) else "no source within 2\" of the position")
+    return hostsed._fold(near.iloc[0], t)[0] if len(near) else None
+
+
 def _grade_put(d, key, value, err, unit, source, note, grade, why):
     """Write a graded quantity: under its own key unless the grade is bad (then <key>_rejected, with the reason)."""
     d.put(f"{key}_grade", grade, source=source, note=why if grade != "ok" else "")
@@ -92,6 +111,13 @@ def _grade_put(d, key, value, err, unit, source, note, grade, why):
         return False
     d.put(key, float(value), err, unit, source, note + (f"; grade weak: {why}" if grade == "weak" and why else ""))
     return True
+
+
+def _above(d, logm, err, scale):
+    """P(log M > 10) and the scale that 10 is on: the same galaxy is 0.16 dex lighter on 'taylor11' than on 'hostsed'."""
+    from . import measure as M
+    d.put("host_logm_scale", scale, source="measure.MASS_SCALES", note="of host_logm and host_p_logm_above_10; measure.convert_mass moves a mass to another scale")
+    d.put("host_p_logm_above_10", float(M.prob_above(logm, err)), None, "", "measure.prob_above", f"from host_logm and its error; 10 on the scale '{scale}'")
 
 
 def _why(flags, codes=None, levels=("bad",)):
@@ -109,6 +135,46 @@ def _quick(d, row, z_hel, z_cmb):
           "Taylor+11 g-i colour mass, Chabrier IMF, from the catalogue row: a cross-check (wrong for galaxies the catalogue splits)")
     d.put("host_logm_w1", m["logm_w1"], None, "log10 Msun", "measure.mass_from_tractor", "W1 light x 0.7 M/L: a cross-check, no error")
     return m
+
+
+def _uv_ir(p, z_cmb, z_hel, big, dist=None):
+    """(log SFR, error in dex, 'FUV + W4' or 'NUV + W4') from hostsed.sfr_uv_ir, or a text that says why there is none.  Raises
+    SourceDown when the archive with the 22 micron flux did not answer: that is a failure, not a galaxy without dust.
+
+    Only with a detected 22 micron flux: 3 sigma, and from catalogues (forced photometry, often not the galaxy's) the rule of
+    hostsed.ir_luminosity: 12 micron detected too, W4/W3 within hostsed.W4_PER_W3.  Positive noise times 3.89 is not a rate: SYNTHETIC,
+    dust-free at z .06 with the median Legacy Surveys noise, it turned log SFR -1.0 into -0.4."""
+    from . import hostsed
+    T = p.table
+    flux = {}
+    for b in ("galex_fuv", "galex_nuv", "wise_w3", "wise_w4"):
+        r = T[(T.band == b) & (T.status == "ok")]
+        flux[b] = (_f(r.flux.iloc[0]), _f(r.err_total.iloc[0])) if len(r) else (None, None)
+    sn = {b: f / e if f is not None and e else 0.0 for b, (f, e) in flux.items()}
+    if flux["wise_w4"][0] is None:
+        r = T[T.band == "wise_w4"]
+        st = str(r.status.iloc[0]) if len(r) else ""
+        why = json.loads(r["flags"].iloc[0]) if len(r) and "flags" in r else {}
+        why = f": {textwrap.shorten(str(why['why']), 200, placeholder=' ...')}" if isinstance(why, dict) and why.get("why") else ""
+        if st == "source_down":
+            raise SourceDown("22 micron" + why)
+        return "22 micron not detected (upper limit)" if st == "limit" else f"22 micron flux {st.replace('_', ' ')}{why}" if st not in ("", "ok") else "no 22 micron flux"
+    if sn["wise_w4"] <= 3:
+        return f"22 micron not detected (S/N {sn['wise_w4']:.1f})"
+    if not big:
+        lo, hi = hostsed.W4_PER_W3
+        if sn["wise_w3"] <= 3:
+            return f"22 micron without 12 micron (S/N {sn['wise_w3']:.1f}): forced photometry of something else"
+        if not lo <= (x := flux["wise_w4"][0] / flux["wise_w3"][0]) <= hi:
+            return f"22 over 12 micron is {x:.2g}, outside {lo}-{hi}: not a galaxy's dust"
+    s = hostsed.sfr_uv_ir(p, z_cmb, z_hel)
+    b = next((b for b in ("fuv", "nuv") if _f(s.get(f"log_sfr_{b}_w4")) is not None), None)
+    if b is None:
+        return "no ultraviolet flux"
+    v = float(s[f"log_sfr_{b}_w4"])
+    uv = min(10 ** (_f(s.get(f"log_sfr_{b}")) - v), 1.0) if _f(s.get(f"log_sfr_{b}")) is not None else 0.0          # the ultraviolet's share of the rate
+    e = [uv / sn[f"galex_{b}"] if uv else 0.0, (1 - uv) / sn["wise_w4"], 2 * dist["err_mpc"] / dist["mpc"] if dist else 0.0]
+    return v, float(math.hypot(*[x / math.log(10) for x in e], 0.15)), f"{b.upper()} + W4"
 
 
 def _sed(d, h, z_hel, z_cmb):
@@ -155,7 +221,10 @@ def _sed(d, h, z_hel, z_cmb):
         d.ask("host", "SED fit", NOT_ASKED, "no redshift: mass, SFR and age need one")
         return p, None
     try:
-        o = bigphot.fit(p, z_hel, p.host.get("distance")) if big else hostsed.fit(p, z_hel, z_cmb if _f(z_cmb) is not None else z_hel)
+        dist = p.host.get("distance") if big else None
+        if dist is None:                              # the Hubble flow; its error is 300 km/s of peculiar velocity: 0.09 dex in log M at z 0.01
+            dist = bigphot.distance(h.ra, h.dec, z_cmb if _f(z_cmb) is not None else hostsed._z_cmb(p, z_hel)[0], sources=(), z_hel=z_hel)
+        o = bigphot.fit(p, z_hel, dist)
     except ValueError as e:
         d.ask("host", "SED fit", NONE, str(e))
         return p, None
@@ -171,13 +240,15 @@ def _sed(d, h, z_hel, z_cmb):
     uvir = None
     if "galex_fuv" in used or "galex_nuv" in used or big:
         try:
-            s = hostsed.sfr_uv_ir(p, o.get("z_cmb_equiv", z_cmb if _f(z_cmb) is not None else z_hel), z_hel)
-            uvir = next(((s[k], k) for k in ("log_sfr_fuv_w4", "log_sfr_nuv_w4") if _f(s.get(k)) is not None), None)
-        except Exception:
-            uvir = None
+            uvir = _uv_ir(p, o.get("z_cmb_equiv", z_cmb if _f(z_cmb) is not None else z_hel), z_hel, big, dist)
+            if isinstance(uvir, str):
+                d.ask("host", "UV + infrared star formation", NONE, uvir)
+                uvir = None
+        except Exception as e:
+            d.ask("host", "UV + infrared star formation", FAILED, e if isinstance(e, SourceDown) else f"{type(e).__name__}: {e}")
     passive = (_f(o.get("p_passive")) or 0.0) > 0.5
     if uvir is not None:
-        d.put("host_log_sfr_uvir", uvir[0], None, "log10 Msun/yr", "hostsed.sfr_uv_ir", f"{uvir[1][8:].replace('_', ' + ').upper()} hybrid (Hao+11), no fit; calibration scatter ~0.15 dex not included"
+        d.put("host_log_sfr_uvir", uvir[0], uvir[1], "log10 Msun/yr", "hostsed.sfr_uv_ir", f"{uvir[2]} hybrid (Hao+11), no fit; error: fluxes, distance, 0.15 dex calibration"
               + ("; an UPPER bound here: in a galaxy the fit calls passive, old stars heat the dust seen at 22 micron" if passive else ""))
         dv = _f(o.get("log_sfr_p50"))
         if not passive and g["log_sfr"] == "ok" and dv is not None and abs(dv - uvir[0]) > SFR_DISAGREE:
@@ -188,13 +259,13 @@ def _sed(d, h, z_hel, z_cmb):
         lo, hi = o.get(f"{k}_p16_tot", o.get(f"{k}_p16")), o.get(f"{k}_p84_tot", o.get(f"{k}_p84"))
         return 0.5 * (hi - lo) if _f(lo) is not None and _f(hi) is not None else None
     scale = "Bayesian SED fit, Kroupa-like IMF (BC03); error = fit and systematic"
-    if _grade_put(d, "host_logm", o.get("logm_p50"), tot("logm"), "log10 Msun", src, scale + (", distance error included" if big else ""), g["logm"], why["logm"]):
-        from . import measure as M
-        d.put("host_p_logm_above_10", float(M.prob_above(o["logm_p50"], max(tot("logm") or 0.1, 0.05))), None, "", "measure.prob_above", "from host_logm and its error")
+    if _grade_put(d, "host_logm", o.get("logm_p50"), tot("logm"), "log10 Msun", src, scale + (", distance error included" if big else ", 300 km/s of peculiar velocity"), g["logm"], why["logm"]):
+        _above(d, o["logm_p50"], max(tot("logm") or 0.1, 0.05), "hostsed")
     ok_sfr = _grade_put(d, "host_log_sfr", o.get("log_sfr_p50"), tot("log_sfr"), "log10 Msun/yr", src, "averaged over the last 100 Myr", g["log_sfr"], why["log_sfr"])
     if ok_sfr:
         lo, hi = o.get("log_ssfr_p16"), o.get("log_ssfr_p84")
-        d.put("host_log_ssfr", o.get("log_ssfr_p50"), 0.5 * (hi - lo) if _f(lo) is not None and _f(hi) is not None else None, "log10 1/yr", src, "statistical error only")
+        d.put("host_log_ssfr", o.get("log_ssfr_p50"), 0.5 * (hi - lo) if _f(lo) is not None and _f(hi) is not None else None, "log10 1/yr", src,
+              "statistical error only" + (f"; weak like host_log_sfr: {why['log_sfr']}" if g["log_sfr"] == "weak" else ""))
         if _f(o.get("p_passive")) is not None:
             d.put("host_p_passive", float(o["p_passive"]), None, "", src, "P(sSFR < 0.2 / age of the universe at z)")
     _grade_put(d, "host_log_age_lw", o.get("log_age_lw_p50"), tot("log_age_lw"), "log10 Gyr", src,
@@ -257,8 +328,9 @@ def _site(d, hd, row, p, sn_ra, sn_dec, z_hel, z_cmb, pos_err, mode):
     if _f(pp.re_kpc) is None:
         d.ask("host", "supernova position", NONE, f"host model {typ} has no size")
         return
-    d.put("host_re_kpc", pp.re_kpc, pp.re_kpc * (r_err / r_half if r_err else np.log(10) * e_dex), "kpc", src,
-          "half-light semi-major axis" + ("" if big else "; error 0.075 dex (Tractor vs Euclid, z < 0.1)") + ("; at the measured distance" if dist else ""))
+    e_dist = dist["err_mpc"] / dist["mpc"] if dist else 300.0 / sky.C_KMS / zk          # kpc go with the distance; without a measured one: peculiar velocity
+    d.put("host_re_kpc", pp.re_kpc, pp.re_kpc * math.hypot(r_err / r_half if r_err else np.log(10) * e_dex, e_dist), "kpc", src,
+          "half-light semi-major axis; " + ("" if big else "error 0.075 dex (Tractor vs Euclid, z < 0.1) and ") + ("at the measured distance, with its error" if dist else "300 km/s of peculiar velocity"))
     d.put("host_q", pp.q, None, "", "catalogued ellipse" if big else "Legacy Surveys shape_e1/e2", "axis ratio; no error")
     if bool(HP.is_disc([typ], [sersic], [pp.q], [r_half])[0]) and not big:
         i, _ = HP.inclination(pp.q)
@@ -266,9 +338,13 @@ def _site(d, hd, row, p, sn_ra, sn_dec, z_hel, z_cmb, pos_err, mode):
     if not has_sn:
         return
     d.ask("host", "supernova position", FOUND, "hostparams.sn_position")
+    if dist and _f(d.get("host_sep_kpc", None)) is not None:                  # find_host had only the redshift, which puts M101 a quarter too near
+        kpc = _f(d.get("host_sep_arcsec")) * float(sky.COSMO.kpc_per_arcsec(zk))
+        d.put("host_sep_kpc", kpc, kpc * e_dist, "kpc", "find_host", "at the measured distance, with its error")
     note = "errors: SN position, half-light radius" + (" (image)" if big else " 0.075 dex (Euclid check)") + ", e1/e2 0.03 (assumed)"
     d.put("sn_d_dlr", pp.d_dlr, pp.get("d_dlr_err"), "", "hostparams.sn_position", note)
-    d.put("sn_r_kpc", pp.r_sn_kpc, pp.get("r_sn_kpc_err"), "kpc", "hostparams.sn_position", "d_DLR x R_e, in the sky plane")
+    d.put("sn_r_kpc", pp.r_sn_kpc, math.hypot(_f(pp.get("r_sn_kpc_err")) or 0.0, pp.r_sn_kpc * e_dist), "kpc", "hostparams.sn_position",
+          "semi-major axis of the ellipse through the supernova: the radius in the plane of a disc seen at an angle; distance error included")
     d.put("sn_light_inside", pp.light_inside, pp.get("light_inside_err"), "", "hostparams.sn_position",
           "share of host light inside the SN's ellipse" + (" (exponential profile assumed)" if big else ""))
     if bool(pp.measured):
@@ -307,24 +383,25 @@ def body(d, hd, sn_ra, sn_dec, z_hel, z_cmb, pos_err, mode="standard"):
     given_host(ra, dec)).  sn_ra, sn_dec None: the galaxy alone.  Writes into the Dossier d; never raises for a failed archive."""
     if mode not in MODES:
         raise ValueError(f"mode: one of {MODES}")
-    row = _tractor_row(hd)
+    row, h = _tractor_row(hd), hd["decision"].host
+    if mode == "quick" and h.catalog == "given":
+        row = _row_at(d, h.ra, h.dec)
     zok = _f(z_hel) is not None and z_hel > 0
     quick = _quick(d, row, z_hel, z_cmb if _f(z_cmb) is not None else z_hel) if row is not None and zok else None
     p = o = None
     if mode != "quick":
-        p, o = _sed(d, hd["decision"].host, z_hel, z_cmb)
+        p, o = _sed(d, h, z_hel, z_cmb)
     if "host_logm_grade" not in d.values:            # quick mode, or the photometry archives failed: the colour mass stands in
         if quick is not None:
-            from . import measure as M
             nearby = (_f(row.get("shape_r")) or 0) > 20 or z_hel < 0.003
             why = ("large nearby galaxy: the catalogue often splits it, so this mass can be far too small; run mode 'standard'" if nearby
                    else "colour mass from one catalogue row, no SED fit")
             if _grade_put(d, "host_logm", quick["logm"], quick["sig_total"], "log10 Msun", "measure.mass_from_tractor (Legacy Surveys)",
                           "Taylor+11 g-i colour mass, Chabrier IMF", "bad" if nearby and mode == "quick" and (_f(row.get("shape_r")) or 0) > 60 else "weak", why):
-                d.put("host_p_logm_above_10", float(M.prob_above(quick["logm"], quick["sig_total"])), None, "", "measure.prob_above", "on the Taylor+11 scale")
+                _above(d, quick["logm"], quick["sig_total"], "taylor11")
             d.ask("host", "stellar mass", FOUND, f"colour mass, bands {quick['bands']}")
         elif mode == "quick":
-            d.ask("host", "stellar mass", NONE if zok else NOT_ASKED, "the host has no Legacy Surveys row" if zok else "no redshift")
+            d.ask("host", "stellar mass", NONE if zok else NOT_ASKED, "no Legacy Surveys row with the bands for a colour mass" if zok else "no redshift")
     elif quick is not None and _f(d.get("host_logm", None)) is not None and abs(d.get("host_logm") - quick["logm"]) > 0.5:
         d.notes.append(f"the catalogue colour mass ({quick['logm']:.2f}) and the SED mass ({d.get('host_logm'):.2f}) differ by more than 0.5 dex: "
                        "the catalogue row is probably a piece of the galaxy; host_logm is the one to use")
@@ -441,6 +518,9 @@ def spectra(d, hd, sn_ra, sn_dec, z_hel, z_cmb, ebv_sf11, templates=None, mode="
         d.ask("hostspec", "combine", FAILED, f"{type(e).__name__}: {e}")
         return m
     d.extra["hostspec_best"] = best
+    said = [f"{x['what']}: {x['text']}" for r in use.itertuples() for x in (r.flags if isinstance(getattr(r, "flags", None), list) else []) if x["level"] in ("check", "bad")]
+    if said:
+        d.put("hostspec_flags", list(dict.fromkeys(said)), source="hostspectra.measure", note="indices, populations: a group of numbers")
     for b in best.itertuples():
         hit = next(((kk, u) for q, kk, u in SPEC_KEYS if q == b.quantity), None)
         if hit is None or _f(b.value) is None or b.represents not in REGION:
@@ -448,11 +528,17 @@ def spectra(d, hd, sn_ra, sn_dec, z_hel, z_cmb, ebv_sf11, templates=None, mode="
         aps = ", ".join(f"{a:g}\"" for a in sorted({float(x) for x in (b.apertures or []) if _f(x) is not None}))
         con = f"; spectra contradict each other: {b.contradictions}" if len(b.contradictions or []) else ""
         d.put(f"hostspec_{hit[0]}{REGION[b.represents]}", float(b.value), _f(b.err), hit[1], "hostspectra.combine",
-              f"{b.represents}, {int(b.n)} spectr{'um' if b.n == 1 else 'a'}" + (f", aperture radius {aps}" if aps else "") + ("; flagged: check the spectrum's flags" if b.flag == "check" else "") + con)
+              f"{b.represents}, {int(b.n)} spectr{'um' if b.n == 1 else 'a'}" + (f", aperture radius {aps}" if aps else "") + ("; flagged: see hostspec_flags" if b.flag == "check" else "") + con)
+    for end, what in (("lower", "95 % LOWER limit, no dust correction: Halpha is seen, Hbeta is not, so the dust is unknown"), ("upper", "95 % UPPER limit for no dust: Halpha below S/N 3")):
+        q = f"log_sfr_ha_ap_{end}"
+        for r in use[use[q].notna()].sort_values("snr_per_A", ascending=False).itertuples() if q in use else ():
+            at = REGION.get(r.represents)
+            if at is not None and not {f"hostspec_log_sfr_ha_ap{at}", f"hostspec_{q}{at}"} & set(d.values):            # a measured rate goes before a limit, the best spectrum before the others
+                d.put(f"hostspec_{q}{at}", float(getattr(r, q)), None, "log10 Msun/yr", "hostspectra.measure", f"{what}; {r.survey} {r.id}, inside the aperture only")
     if has_sn and len(c) and _f(bestrow.aperture_arcsec) is not None:
         sep_sn = float(sky.separation(sn_ra, sn_dec, float(bestrow.ra), float(bestrow.dec))) if _f(getattr(bestrow, "ra", None)) is not None else _f(bestrow.sep_sn_arcsec)
         if sep_sn is not None:
-            d.put("hostspec_sn_light_in_fibre", float(H.fibre_capture(sep_sn, float(bestrow.aperture_arcsec))), None, "", "hostspec.fibre_capture",
+            d.put("hostspec_sn_light_in_fibre", round(float(H.fibre_capture(sep_sn, float(bestrow.aperture_arcsec))), 4), None, "", "hostspec.fibre_capture",
                   f"share of a point source at the SN position ({sep_sn:.1f}\" from the aperture centre) that the aperture collects, 1.5\" seeing")
     sd = c[(c.survey.astype(str) == "SDSS") & (c.aperture_arcsec.astype(float).sub(1.5).abs() < 0.05) & c.flux_calibrated.astype(bool)] if len(c) else c
     if len(sd):

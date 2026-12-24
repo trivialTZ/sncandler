@@ -57,8 +57,8 @@ SN: 2006X 64 0.006 -0.1000 0.0400 0.9000 0.0300 15.0000 0.0300 53786.20 VOID
 FITRES_B = FITRES_A.replace("-1.7203", "-1.7303").replace("2006X", "2007af")
 
 M0DIF = """# Reference cosmology params for MUDIF:
-#   REF   Omega_DE:  0.685
-#   FIT         M0:  -30.0 +- 0.01
+#   REF Omega_L     :  0.685 
+#   FIT alpha0      :  0.1405 +- 0.0100 
 VARNAMES: ROW  zHDMIN zHDMAX   zHD        MUDIF  MUDIFERR   MUREF  NFIT
 """ + "".join(f"ROW: {i+1} {0.1*i:.5f} {0.1*(i+1):.5f} {0.1*i+0.05:.5f} {0.01*i:.5f} {0.02+0.002*i:.5f} 36.0 {0 if i == 5 else 20+i}\n" for i in range(8))
 
@@ -180,6 +180,70 @@ class Chunks(unittest.TestCase):
         self.assertEqual(lg["rc"], 0)
         self.assertIn("hello world", (Path(self.d) / "job.LOG").read_text())
 
+    def test_preparing_again_never_returns_the_earlier_fit(self):
+        exe, W = fake_exe(self.d), Path(self.d) / "w"
+        def prepare(sig, n=3): return S.prepare_fit(NML, W, self.ids, n, data_path="/data", version="V1", overrides={"FITINP": {"PRIOR_MJDSIG": sig}})
+        S.run_local(prepare(10), exe=exe); plan = prepare(20, 2); t, rep = S.merge_fits(plan)                       # prepared, not run
+        self.assertEqual((len(t), rep["ok"], len(rep["missing"])), (0, False, 11)); self.assertIn("no FITRES table", " ".join(rep["problems"]))
+        old = Path(plan["moved_aside"]); self.assertEqual(len(list(old.rglob("*.FITRES.TEXT"))), 3); self.assertIn("= 10", (old / "nml/FIT_c002.nml").read_text())     # kept, with the settings that made it
+        S.run_local(plan, exe=exe); self.assertTrue(S.merge_fits(plan)[1]["ok"]); self.assertIsNone(S.prepare_fit(NML, Path(self.d) / "w2", self.ids, 1)["moved_aside"])
+        os.utime(plan["chunks"][0]["prefix"] + ".FITRES.TEXT", (1e9, 1e9)); t, rep = S.merge_fits(plan)                 # a table older than its namelist
+        self.assertEqual((len(t), rep["ok"], len(rep["missing"])), (5, False, 6)); self.assertIn("older than its namelist", " ".join(rep["problems"]))
+
+    def text_run(self, heads):
+        """SYNTHETIC text light curves with these headers; the stand-in fit drops every supernova whose file name holds 'lost'."""
+        import gzip
+        src = Path(self.d) / "lc"; src.mkdir(); names = []
+        for i, h in enumerate(heads):
+            fn = h[0] + (".DAT.gz" if i % 2 else ".DAT"); names.append(fn); body = h[1] + "RA: 1.0\nVARLIST: MJD FLT FLUXCAL\nOBS: 57000 g 1.0\n"
+            (src / fn).write_bytes(gzip.compress(body.encode()) if i % 2 else body.encode())
+        exe = Path(self.d) / "fake_text"
+        exe.write_text(f"#!{sys.executable}\n" + r"""
+import gzip, re, sys
+from pathlib import Path
+t = open(sys.argv[1]).read(); g = lambda k: re.findall(r"^ *" + k + r" = '([^']+)'", t, re.M)[-1]
+V = Path(g("PRIVATE_DATA_PATH"), g("VERSION_PHOTOMETRY")); pre = g("TEXTFILE_PREFIX")
+n = [x for x in (V / (V.name + ".LIST")).read_text().split() if "lost" not in x]
+def cid(x):
+    p = V / x; b = p.read_text() if p.exists() else gzip.open(str(p) + ".gz", "rt").read()
+    return (re.findall(r"SNID: *(\S+)", b) or [x[:-4]])[0]
+open(pre + ".FITRES.TEXT", "w").write("VARNAMES: CID x1 c\n" + "".join(f"SN: {cid(x)} 0.1 0.0\n" for x in n)); print("ENDING PROGRAM GRACEFULLY")
+"""); exe.chmod(0o755)
+        plan = S.prepare_fit(NML.replace("USE_MINOS      = T", "SNCID_LIST_FILE = '/old/list.cids'"), Path(self.d) / "w", names, 2, kind="text", text_dir=src)
+        self.assertNotIn("SNCID_LIST_FILE", S.read_namelist(Path(plan["chunks"][0]["nml"]))["SNLCINP"]); S.run_local(plan, exe=str(exe))
+        return plan
+
+    def test_text_run_names_the_lost_supernovae(self):
+        plan = self.text_run([(f"f{i}{'lost' if i in (1, 4) else ''}", f"SURVEY: X\nSNID:   SN{i}\n") for i in range(6)])
+        t, rep = S.merge_fits(plan); self.assertEqual((rep["missing"], rep["n_expected"], len(t), rep["unexpected"]), (["SN1", "SN4"], 6, 4, [])); self.assertTrue(rep["ids_checked"])
+
+    def test_text_run_without_ids_says_that_rows_are_missing(self):
+        plan = self.text_run([(f"f{i}{'lost' if i in (1, 4) else ''}", f"SNID: SN{i}\n" if i else "") for i in range(6)])
+        t, rep = S.merge_fits(plan); self.assertEqual((rep["ids_checked"], rep["ok"], rep["missing"]), (False, False, ["SN1", "SN4"])); self.assertIn("6 files gave 4 rows", " ".join(rep["problems"]))
+
+    def test_chunks_with_other_columns_are_joined_by_name(self):
+        plan = S.prepare_fit(NML, Path(self.d) / "w", self.ids[:4], 2, data_path="/data", version="V1")
+        for r, cols in zip(plan["chunks"], ("CID x1 c mB", "CID c x1 zHD")):
+            Path(r["prefix"] + ".FITRES.TEXT").write_text(f"VARNAMES: {cols}\n" + "".join(f"SN: {i} " + " ".join({"x1": "1.5", "c": "0.1", "mB": "15", "zHD": "0.02"}[q] for q in cols.split()[1:]) + "\n" for i in Path(r["ids_file"]).read_text().split()))
+        out = Path(self.d) / "m.txt"; t, rep = S.merge_fits(plan, out=out)
+        for x in (t, S.read_fitres(out)): self.assertEqual((x.x1.tolist(), x.c.tolist(), "mB" in x), ([1.5] * 4, [0.1] * 4, False))
+        self.assertFalse(rep["ok"]); self.assertIn("VARNAMES differ", " ".join(rep["problems"])); self.assertIn("mB", " ".join(rep["problems"]))
+
+    def test_refusals_that_were_silent(self):
+        with self.assertRaises(ValueError): S.prepare_fit(NML, Path(self.d) / "w", [], 3)
+        for v in ("/my data/x", "$ROOT/my data"):
+            with self.assertRaises(ValueError): S.quote(v)
+        self.assertEqual(S.quote("g -8 r -8"), "'g -8 r -8'")                                                   # text, not a path
+        for f in (S.read_namelist, S.read_bbc_params, S.read_genpdf, S.read_m0dif, S.check_genpdf, lambda x: S.edit_sim_input(x, {"A": 1}), lambda x: S.prepare_fit(x, self.d, ["a"])):
+            with self.assertRaises(FileNotFoundError): f("no_such_file.input")
+
+    def test_command_script_with_a_relative_path(self):
+        was = os.getcwd()
+        try:
+            os.chdir(self.d); os.mkdir("jobs"); p, _ = S.command_script(["echo", "hi"], "jobs/sim.sh"); os.chdir("/")
+            self.assertEqual(subprocess.run(["bash", p], capture_output=True).returncode, 0); self.assertEqual(S.read_log(Path(self.d) / "jobs/sim.LOG")["rc"], 0)
+        finally: os.chdir(was)
+
 
 class Tables(unittest.TestCase):
     def test_compare_fitres(self):
@@ -193,12 +257,14 @@ class Tables(unittest.TestCase):
         dup = FITRES_A + "SN: 2004ef 15 0.03 0 0 0 0 0 0 0 X\n"
         r2, _ = S.compare_fitres(dup, FITRES_A, on=("CID", "IDSURVEY"))
         self.assertEqual((r2["n_ours"], r2["n_dup_ours"], r2["n_only_ours"]), (4, 0, 1))
+        for a, b in ((dup, FITRES_A), (FITRES_A, dup)):                                                   # a supernova twice, with other values
+            self.assertFalse(S.compare_fitres(a, b, all_columns=True)[0]["identical"])
 
     def test_m0dif(self):
         t = S.read_m0dif(M0DIF)
         self.assertEqual(len(t), 8)
         self.assertFalse(t.ok[5])
-        self.assertEqual(t.attrs["header"]["FIT M0"], (-30.0, 0.01))
+        self.assertEqual(t.attrs["header"], {"REF Omega_L": (0.685, None), "FIT alpha0": (0.1405, 0.01)})       # as SALT2mu writes it: blanks before the colon
         new = M0DIF.replace(" 0.07000 ", " 0.08000 ")              # bin 8 moves by +10 mmag
         o = S.compare_m0dif(M0DIF, new, near=slice(0, 3), far=(0.6, 0.8))
         self.assertAlmostEqual(o["table"].delta_mmag.iloc[7], 10.0, 6)
@@ -206,6 +272,30 @@ class Tables(unittest.TestCase):
         self.assertAlmostEqual(o["delta_q_mmag"], 10.0 * w[1] / w.sum(), 6)
         with self.assertRaises(ValueError):
             S.compare_m0dif(M0DIF, new, near=slice(4, 6), far=slice(6, 8))   # bin 6 is empty
+        with self.assertRaisesRegex(ValueError, "both near and far"):
+            S.m0dif_contrast(M0DIF.replace(" 0\n", " 25\n"), slice(0, 5), slice(3, 8))
+
+    def test_m0dif_with_another_reference_cosmology(self):
+        from astropy.cosmology import FlatLambdaCDM
+        def m0(om, z=np.arange(8) * 0.1 + 0.05, head="Omega_L     ", muref=True, moved=0.0):               # SYNTHETIC: the same distances (Om .315, plus 'moved' in the last bin)
+            mu, ref = FlatLambdaCDM(70, 0.315).distmod(z).value, FlatLambdaCDM(70, om).distmod(z).value; mu[-1] += moved
+            return (f"#   REF {head}:  {1 - om:.3f} \n#   REF w0          :  -1.000 \n" if head else "") + f"VARNAMES: ROW  zHDMIN zHDMAX zHD MUDIF MUDIFERR {'MUREF ' * muref}NFIT\n" + "".join(
+                f"ROW: {i + 1} {0.1 * i:.5f} {0.1 * (i + 1):.5f} {z[i]:.5f} {mu[i] - ref[i]:.5f} 0.02 {f'{ref[i]:.5f} ' * muref}30\n" for i in range(8))
+        two = dict(near=slice(0, 2), far=slice(5, 8)); z2 = np.arange(8) * 0.1 + 0.05 + 0.001
+        for head in ("Omega_L     ", "  Omega_DE", ""):                                                                # told by the header, or by MUREF at the same redshifts
+            o = S.compare_m0dif(m0(0.315, head=head), m0(0.35, head=head), **two); self.assertAlmostEqual(o["delta_q_mmag"], 0.0, 1); self.assertLess(o["table"].delta_mmag.abs().max(), 0.05); self.assertIn("MUREF", o["reference"])
+        self.assertAlmostEqual(S.compare_m0dif(m0(0.315), m0(0.35, moved=0.03), **two)["table"].delta_mmag.iloc[-1], 30.0, 1)
+        for bad in (m0(0.35, muref=False), m0(0.35, z=z2), m0(0.35, z=z2, head="  Omega_DE")):                                       # no MUREF, or other mean redshifts: MUREF would differ for that reason too
+            with self.assertRaisesRegex(ValueError, "reference"): S.compare_m0dif(m0(0.315), bad)
+        o = S.compare_m0dif(m0(0.315), m0(0.315, z=z2), **two); self.assertEqual(o["reference"], "same"); self.assertAlmostEqual(o["delta_q_mmag"], 0.0, 1)    # one reference: MUDIF as it is
+
+    def test_a_blinded_reference_is_not_read_as_the_open_one(self):
+        import re
+        blind = lambda t: t.replace("0.685", "0.6850 + 0.0600*cos(23434.000000)")                              # SYNTHETIC numbers in the words of a blinded SALT2mu run
+        h = S.read_m0dif(blind(M0DIF)).attrs["header"]; self.assertEqual(h["REF Omega_L"], ("0.6850 + 0.0600*cos(23434.000000)", None)); self.assertEqual(h["FIT alpha0"], (0.1405, 0.01))
+        self.assertEqual(S.compare_m0dif(blind(M0DIF), blind(M0DIF))["reference"], "same")
+        self.assertIn("different", S.compare_m0dif(M0DIF, blind(M0DIF))["reference"])                          # MUDIF + MUREF, at equal mean redshifts
+        with self.assertRaisesRegex(ValueError, "different reference cosmologies"): S.compare_m0dif(M0DIF, re.sub(r"(ROW: \d+ \S+ \S+ 0\.\d)5", r"\g<1>6", blind(M0DIF)))
 
     def test_bbc_params(self):
         p = S.read_bbc_params("#  alpha0         =    0.15200 +-  0.00800  \n# FITPAR:  sigint = 0.10000 +- 0.00000 \n#  M0_01-<M0avg>  =  0.1 +- 0.2 (0.01 < z < 0.02, N=3)\n")
@@ -230,6 +320,19 @@ CUTWIN_SNRMAX:   9.0  gri  1   -20. 80.
 """
 
 
+class Refused(unittest.TestCase):
+    def test_a_refused_plan_leaves_the_earlier_fit_in_place(self):
+        with tempfile.TemporaryDirectory() as d:                                # SYNTHETIC ids and fitter
+            exe = Path(d, "fake"); exe.write_text(FAKE_FIT.format(py=sys.executable)); exe.chmod(0o755); W = Path(d, "w")
+            S.run_local(S.prepare_fit(NML, W, ["a", "b", "c"], n_chunks=2, drop_yaml=True), exe=str(exe))
+            for bad, err in ((dict(overrides={"SNLCINP": {"X": "bare"}}), ValueError), (dict(kind="text"), ValueError), (dict(kind="text", text_dir=d), FileNotFoundError), (dict(data_path="/a b"), ValueError)):
+                self.assertRaises(err, S.prepare_fit, NML, W, ["x", "y", "z"], n_chunks=2, drop_yaml=True, **bad)
+                t, r = S.merge_fits(W); self.assertEqual((sorted(t.CID), r["ok"], (W / "old").exists()), (["a", "b", "c"], True, False), bad)
+
+    def test_a_template_without_the_block(self):
+        self.assertRaisesRegex(ValueError, "SNLCINP", S.edit_namelist, "a header\nand no block\n", {"SNLCINP": {"X": 1}})
+
+
 class Simulation(unittest.TestCase):
     def test_sim_input(self):
         env = {"SNDATA_ROOT": "/x"}
@@ -248,6 +351,14 @@ class Simulation(unittest.TestCase):
             S.edit_sim_input(SIM, {"CUTWIN_SNRMAX": 5})
         self.assertEqual(S.sim_command("in.input", {"GENVERSION": "V", "GENRANGE_REDSHIFT": [0.01, 0.1]}),
                          ["snlc_sim.exe", "in.input", "GENVERSION", "V", "GENRANGE_REDSHIFT", "0.01", "0.1"])
+
+    def test_indented_keys_are_keys(self):
+        t = SIM.replace("GENVERSION:   TEST", "  GENVERSION:   TEST"); self.assertEqual(S.check_sim_input(t, env={"SNDATA_ROOT": "/x"}), [])
+        self.assertEqual([v for k, v, _ in S.read_sim_input(S.edit_sim_input(t, {"GENVERSION": "NEW"})) if k == "GENVERSION"], ["NEW"])
+
+    def test_genpdf_blank_line_and_uneven_step(self):
+        t = "VARNAMES: SALT2c PROB\n\nPDF: 0 1\nPDF: 0.1 2\nPDF: 0.2 1\n\n"; self.assertEqual((S.check_genpdf(t), [len(m) for m in S.read_genpdf(t)["maps"]]), ([], [3]))
+        with self.assertRaises(ValueError): S.asym_gauss_map("SALT2x1", -3, 3, 0.7, 0, 1, 1)
 
     def test_genpdf_round_trip_and_checks(self):
         x1 = S.asym_gauss_map("SALT2x1", -3, 3, 0.1, 0.4, 1.4, 0.7)
@@ -280,6 +391,16 @@ class Simulation(unittest.TestCase):
         self.assertAlmostEqual(r["pdf_mean"], -0.05 + np.sqrt(2 / np.pi) * 0.06, 3)
         self.assertLess(S.population_check(v + 0.02, m)["ks_p"], 1e-6)
 
+    def test_population_check_on_a_coarse_map(self):
+        from scipy import integrate
+        rng = np.random.default_rng(5); x = np.arange(9) * 0.1; tri = np.array([-0.3, 0.0, 0.3])
+        for x, p in ((x, np.exp(-x / 0.1)), (tri, np.array([0.0, 1.0, 0.0])), (np.arange(-6, 7) * 0.05, np.exp(-0.5 * np.arange(-6, 7) ** 2.0))):
+            u, w = rng.uniform(x[0], x[-1], 400000), rng.uniform(0, p.max(), 400000); v = u[w < np.interp(u, x, p)][:6000]     # SYNTHETIC draws by rejection from the linear PROB
+            order = rng.permutation(len(x)); r = S.population_check(v, pd.DataFrame({"c": x[order], "PROB": p[order]}))         # the order of the rows does not matter
+            I = [integrate.quad(lambda q: q ** k * np.interp(q, x, p), x[0], x[-1], points=list(x[1:-1]), limit=200)[0] for k in range(3)]
+            self.assertGreater(r["ks_p"], 0.02); self.assertAlmostEqual(r["pdf_mean"], I[1] / I[0], 7); self.assertAlmostEqual(r["pdf_sd"], np.sqrt(I[2] / I[0] - (I[1] / I[0]) ** 2), 7)
+            self.assertLess(S.population_check(v + 0.02, pd.DataFrame({"c": x, "PROB": p}))["ks_p"], 1e-4)
+
     def test_truth(self):
         d = tempfile.mkdtemp()
         fr = write(Path(d) / "sim.FITRES", "VARNAMES: CID x1 x1ERR c cERR mB mBERR SIM_x1 SIM_c SIM_mB\n" +
@@ -300,6 +421,15 @@ class Simulation(unittest.TestCase):
         rows, s = S.truth_residuals(write(Path(d) / "f.FITRES", "VARNAMES: CID x1 x1ERR\nSN: 7 0.6 0.1\nSN: 8 -1.1 0.1\n"),
                                     truth=h.rename(columns={"SIM_SALT2x1": "SIM_x1"}))
         np.testing.assert_allclose(rows.d_x1, [0.1, -0.1], atol=1e-6)
+
+    def test_truth_from_head_files_and_repeated_ids(self):
+        fr = "VARNAMES: CID x1 x1ERR c cERR mB mBERR zHD\nSN: 1 0.5 0.1 0.0 0.03 20 0.1 0.10\nSN: 2 0.7 0.1 0.1 0.03 21 0.1 0.20\nSN: 3 0.7 0.1 0.0 0.03 22 0.1 0.30\n"          # SYNTHETIC
+        head = pd.DataFrame({"CID": ["1", "2"], "SIM_SALT2x1": [0.4, 0.6], "SIM_SALT2c": [0.0, 0.1], "SIM_SALT2mB": [20.0, 21.0], "SIM_REDSHIFT_CMB": [0.1, 0.2]})
+        with self.assertWarnsRegex(UserWarning, "1 .*no truth"): rows, s = S.truth_residuals(fr, head)
+        self.assertEqual(sorted(s), ["c", "mB", "x1", "zHD"]); np.testing.assert_allclose(rows.d_x1, [0.1, 0.1]); self.assertEqual(rows.attrs["n_no_truth"], 1)
+        with self.assertRaisesRegex(ValueError, "twice"): S.truth_residuals(fr, pd.concat([head, head.iloc[:1]]))
+        with self.assertWarnsRegex(UserWarning, "no truth"): r2, _ = S.truth_residuals(fr, pd.concat([head] + [head.iloc[:1].assign(CID="0")] * 2))      # a repeat among events that were never fitted
+        np.testing.assert_allclose(r2.d_x1, rows.d_x1)
 
 
 if __name__ == "__main__":

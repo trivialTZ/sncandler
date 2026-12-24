@@ -19,7 +19,7 @@ Find what you want to do; the second column is what to call. Every module's docs
 | Mass, star formation, age and dust | `hostsed.assemble`, `hostsed.fit` | GALEX to WISE, Bayesian, systematic errors included |
 | A quick mass from one catalogue row | `measure.mass_from_tractor`, `prob_above`, `convert_mass` | Colour mass after Taylor et al. 2011; wrong for large galaxies |
 | Size and shape from images | `morph.from_legacy`, `fit_sersic`, `star_psf` | Measures the seeing from stars in the image; small galaxies become upper limits |
-| Where the supernova sits | `hostparams.sn_position` | Distance in kpc and in galaxy radii, enclosed light, angle to the major axis |
+| Where the supernova sits | `hostparams.sn_position` | Distance in kpc and in galaxy radii, enclosed light, angle to the major axis, escape speed of the stars |
 | Star-forming or passive; rates; density; tilt | `hostparams.p_passive`, `sfr_*`, `density`, `inclination`; `measure.escape_speed` | `uncertain` is a possible answer |
 | Your own photometry on survey images | `imphot`, `measure.local_flux` | Cut-outs, matched seeing, masks, and noise measured on empty sky |
 | Every public spectrum of a host | `hostspectra.search`, `fetch`, `measure`, `combine` | SDSS, DESI, LAMOST, GAMA, 6dFGS, 2dFGRS, OzDES; lists MaNGA, CALIFA and MUSE cubes |
@@ -33,23 +33,29 @@ Find what you want to do; the second column is what to call. Every module's docs
 | You want | Use | Good to know |
 |---|---|---|
 | Everything public on one supernova | `dossier.build`, `run_list`, `sncandler sn` | Says for every archive whether it answered |
-| To read a light curve | `lightcurves.read_*` | SNANA, ZTF DR2, ZTF and ATLAS forced photometry; one table format in flux |
-| To clean forced photometry and fit SALT | `lightcurves.clean_ztf_forced`, `fit_salt` | Baseline, error scaling, full covariance of mB, x1 and c |
+| To read a light curve | `lightcurves.read_*`, `good_rows` | SNANA (text and FITS), ZTF DR2, ZTF and ATLAS forced photometry; one table format in flux; bad rows are counted |
+| To clean forced photometry and fit SALT | `lightcurves.clean_ztf_forced`, `fit_salt` | Baseline, error scaling, full covariance of mB, x1 and c; `quality` says whether the fit can be used |
 | Peak, Δm15, second maximum, tail | `lcparams` | No light-curve model |
-| Photometry on public ZTF images | `ztfimg.light_curve`, `centroid`, `recover`, `bias_table` | Plants fake supernovae to measure its own bias |
-| Line velocities and widths, stacks | `snspec` | Si II with calibrated errors; Na I D; synthetic magnitudes |
-| Extinction laws and colour distributions | `dustlaw` | Always names the law and the scale of an R_V |
-| One label from many classifications | `labels.family`, `merge`, `compare` | Shows where sources disagree |
+| Photometry on public ZTF images | `ztfimg.light_curve`, `centroid`, `recover`, `bias_table` | Plants fake supernovae to measure its own bias; select rows with `usable` |
+| Line velocities and widths, stacks | `snspec` | Si II with calibrated errors, and nan where it cannot be trusted; Na I D; synthetic magnitudes |
+| Extinction laws and colour distributions | `dustlaw.band_extinction`, `one_law`, `fit_core_tail`, `fit_joint_core_tail` | Always names the law and the scale of an R_V |
+| One label from many classifications | `labels.family`, `merge`, `compare` | Shows where sources disagree, and which labels it could not read |
 | To find the same supernova in several surveys | `samples.merge_supernovae` | By name, position, redshift and date |
 
 ## Statistics
 
 | You want | Use | Good to know |
 |---|---|---|
-| A brightness step or slope with host property | `standardize.fit_tripp`, `bootstrap_tripp`, `effect` | Errors in all variables; resamples hosts |
-| The likelihood behind it | `eiv.fit`, `eiv.wald` | With gradient |
+| A brightness step or slope with host property | `standardize.fit_tripp`, `bootstrap_tripp` | Errors in all variables; `groups=` for several surveys; resamples hosts |
+| The step survey by survey | `standardize.tripp_by_group`, `tripp_leave_one_out` | Look here before the pooled number |
+| How much of a step is grey, dust, width or colour | `popfit.fit`, `decompose`, `bootstrap` | One likelihood with the survey's magnitude limit inside. Two kinds of host, or a continuous variable, or several. Read `notes`; fit again with `dust_shape=2` and quote the change |
+| To know whether one survey's result predicts another | `popfit.transfer` | All parameters frozen; says which quantity fails |
+| A SYNTHETIC survey with a known answer | `popfit.world`, `popfit.simulate` | Known dust, step and magnitude limit |
 | To know whether your method is biased | `standardize.recovery` | Puts a known step, or none, into SYNTHETIC samples |
-| To know whether a new variable really helps | `compare.cv_gain`, `leave_one_group_out` | Held-out hosts, everything refitted in each draw |
+| To know whether a host variable changes the brightness | `compare.cv_eiv`, `eiv.lr_test` | Read `gain_brightness`. The host may shape width and colour in both models |
+| To know whether a new variable predicts better | `compare.cv_gain`, `leave_one_group_out` | Held-out hosts, everything refitted in each draw; also rewards a variable that only tells the width |
+| A slope of any score, by least squares | `standardize.effect`, `by_group` | Not with a measured width or colour as a column |
+| The likelihood behind `fit_tripp` | `eiv.fit`, `eiv.covariance` | Hold a parameter with `fixed={"gamma": 0}` |
 
 ## Cosmology and SNANA
 
@@ -63,7 +69,7 @@ Find what you want to do; the second column is what to call. Every module's docs
 | You want | Use | Good to know |
 |---|---|---|
 | Any public catalogue, politely and cached | `query` | Legacy Surveys, Pan-STARRS, SDSS, DESI, Gaia, NED, any VizieR table |
-| Forced photometry, TNS and WISeREP | `services.AtlasForced`, `ZtfForced`, `tns_*`, `wiserep_*` | Runs under your account; `dry_run=True` first |
+| Forced photometry, TNS and WISeREP | `services.AtlasForced`, `ZtfForced`, `tns_*`, `wiserep_*` | Runs under your account; `dry_run=True` first. Never sends an unclear request twice by itself |
 | Redshift frames, Milky Way dust, air and vacuum | `frames` | Planck 2018 dipole; SFD98 maps read directly |
 | Which public datasets exist, and their traps | `sources`, `sncandler data` | Your private table can be merged in |
 | Known mistakes on a topic | `sources.traps`, `sncandler traps` | Each with a remedy |
@@ -72,8 +78,8 @@ Find what you want to do; the second column is what to call. Every module's docs
 
 | You want | Use | Good to know |
 |---|---|---|
-| Which files a figure script really opens | `closeout.trace` | Runs the script and lists its input |
-| To pack finished folders and still search them | `closeout`, `sncandler archive` | Checks every file before anything is removed |
+| Which files a figure script really opens | `closeout.trace` | Runs the script, lists its input, and refuses writes into the project |
+| To pack finished folders and still search them | `closeout`, `sncandler archive` | Checks every file before anything is removed, and again on the way back |
 | To search and extend a long experiment log | `logbook`, `sncandler log` | Appends whole tagged blocks |
 
 ## Balance, bounds and delay times

@@ -14,7 +14,7 @@ from scipy.ndimage import gaussian_filter
 from scipy.optimize import nnls
 from scipy.special import gamma, gammainc, gammaincc, ndtr
 
-from .sky import C_KMS, COSMO
+from .sky import C_KMS, COSMO, LS_NORTH_RELEASES
 
 DATA = Path(__file__).parent / "data" / "sed"
 FLOOR_MAG = {"g": 0.02, "r": 0.02, "i": 0.02, "z": 0.02, "w1": 0.03, "w2": 0.03}
@@ -120,13 +120,14 @@ def stellar_mass(flux, flux_err, z_hel, z_cmb=None, z_err=0.0, system="south", n
     """Stellar mass from Legacy Surveys fluxes.
 
     flux, flux_err   dicts keyed g, r, i, z, w1 (nanomaggies, ALREADY corrected for Milky Way dust)
-    system           'south' (DECam, release >= 10000 or 9012) or 'north' (BASS / MzLS, release 9010, 9011)
+    system           'north' (BASS / MzLS) for a release in sky.LS_NORTH_RELEASES (9011 in DR9 and DR10), else 'south' (DECam;
+                     9010 too)
     Returns rest colours, absolute magnitudes, logm (Taylor+11), logm_bell, logm_w1 and an error budget in dex:
     sig_phot (noise + 0.02 mag floor), sig_templ (template choice), sig_dist (redshift and 300 km/s), sig_ml, sig_total.
     Needs g and at least three optical bands; otherwise logm is nan.
 
     Scale: compare masses only after putting them on one system, see MASS_SCALES.
-    When to use (1,158 REAL COSMOS galaxies, i < 22.5, zCOSMOS redshifts; docs/VALIDATION.md): below z 0.5
+    When to use (own check on 1,158 REAL COSMOS galaxies, i < 22.5, zCOSMOS redshifts): below z 0.5
     it agrees with hostsed.fit on the same Legacy Surveys bands to 0.05-0.08 dex NMAD (0.1 dex lower below z 0.3, flat in
     colour and mass); above z 0.5 rest i lies beyond the z band and it scatters 0.2-0.26 dex, reading red galaxies up to
     0.4 dex heavier: use hostsed.fit (W1, W2 reach rest near-infrared) there.
@@ -185,16 +186,22 @@ def mass_from_tractor(row, z_hel, z_cmb=None, **kw):
             continue
         if iv > 0 and t > 0 and n > 0:
             f[b], e[b] = v / t, 1 / np.sqrt(iv) / t
-    return stellar_mass(f, e, z_hel, z_cmb, system="north" if int(row["release"]) in (9010, 9011) else "south", **kw)
+    return stellar_mass(f, e, z_hel, z_cmb, system="north" if int(row["release"]) in LS_NORTH_RELEASES else "south", **kw)
 
 
 # The mass a system calls 10.0, expressed on one Bagpipes scale (continuity history, Kroupa IMF; 'bagpipes').
 # Two respected systems differ by 0.28 dex: a "step at 10" is at a different galaxy in each.  Say whose 10 it is.
-MASS_SCALES = {"ztf_dr2": 10.167, "des_sn5yr": 10.156, "gswlc_x2_kroupa": 9.887, "bagpipes": 10.0}
+# Our own: 'hostsed' (hostsed.fit, median -0.004 dex from Bagpipes, 25 galaxies) and 'taylor11' (stellar_mass and mass_from_tractor
+# logm, 0.156 +- 0.011 dex below hostsed.fit; 59 REAL galaxies, 0.01 < z < 0.12, log M 9.5-10.5, scatter 0.07; about 0.1 at z 0.1-0.3).
+# The table does not close better than 0.06 dex: it puts hostsed.fit 0.12 below GSWLC-X2, a direct comparison 0.05 (114 galaxies).
+MASS_SCALES = {"ztf_dr2": 10.167, "des_sn5yr": 10.156, "gswlc_x2_kroupa": 9.887, "bagpipes": 10.0, "hostsed": 10.004, "taylor11": 10.160}
 
 
 def convert_mass(logm, source, target):
-    """Move a mass between released systems by its offset near log M = 10.  Good near the threshold, not over the whole range."""
+    """Move a mass between systems (MASS_SCALES) by its offset near log M = 10.  Good near the threshold, not over the whole range.
+
+    Own masses at a survey's threshold: prob_above(convert_mass(logm, 'hostsed', 'ztf_dr2'), sigma) is P(ZTF DR2 would say > 10).
+    """
     return np.asarray(logm, float) + MASS_SCALES[source] - MASS_SCALES[target]
 
 
@@ -273,6 +280,7 @@ def local_flux(image, variance, x, y, radius_arcsec, pixscale, fwhm, fwhm_target
 
 
 def local_radius(kpc, z, fwhm_target):
-    """(aperture radius in arcsec, resolved).  Never smaller than half the PSF; resolved is False where the PSF sets it."""
+    """(aperture radius in arcsec, resolved).  Never smaller than half the PSF; resolved is False where the PSF sets it.
+    Without a redshift above 0 the radius is nan."""
     r = kpc / COSMO.kpc_per_arcsec(z)
     return max(float(r), 0.5 * fwhm_target), bool(r >= 0.5 * fwhm_target)

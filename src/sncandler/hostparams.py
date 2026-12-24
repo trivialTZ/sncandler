@@ -11,7 +11,9 @@ Lessons (read before using a number):
   Tractor's formal size errors are ~0.0004 dex against 0.07 dex true scatter: never propagate the ivar error alone.
   REX hosts are round by construction; R_e/PSF < 0.5 reads 0.06 dex small; 31 radii stuck at 13.4-14" were 0.25 dex too large.
 - d_DLR divides by R_e, so a size error enters d_DLR and any size term with opposite signs and can fake a relation between the two.
-  r_SN = d_DLR * R_e does not carry that shared error.
+  r_SN, the in-plane radius in kpc, holds no size and does not carry that shared error.
+- The d_DLR of the host vote (hosts.dlr_vote) has a floor of 0.5" on R_e.  Do not multiply that one by R_e, or pass it to escape_terms:
+  for a host of 0.2" it puts the supernova 2.5 times too close.  sn_position's d_dlr has no floor.
   ZTF DR2's released d_dlr is NOT this one: ours is 0.18 dex larger (0.25 dex below r_half 2", 0.06 above
   8"; NMAD 0.17, 2,459 hosts).  Never mix the two.  Tractor R_e against Simard+11 Sersic: -0.014 dex, NMAD 0.09 (28 hosts).
 - The SED p_passive is a ranking, not a calibrated probability below 0.85; without WISE the passive calls collapse.  The
@@ -53,11 +55,12 @@ def p_passive(lssfr_draws, z, uv_detected=None):
 
     lssfr_draws  array (..., n_draws).  uv_detected: FUV or NUV at S/N >= 3; without it p is
     flagged 'prior_limited', because the SED's sSFR floor then comes from the prior (floors -9.83 griz, -10.32 with WISE, -11.5 with UV).
+    A draw without star formation (-inf) counts as passive; nan draws are left out, and p is nan if all are.
     Returns (p, flag).  Use host_class for the label; p is a ranking (see the module lessons), not odds.
     """
     d = np.asarray(lssfr_draws, float)
     thr = np.asarray(passive_threshold(z), float)[..., None]
-    ok = np.isfinite(d)
+    ok = ~np.isnan(d)
     p = np.where(ok.sum(-1) > 0, ((d < thr) & ok).sum(-1) / np.maximum(ok.sum(-1), 1), np.nan)
     flag = None if uv_detected is None else np.where(np.asarray(uv_detected, bool), "ok", "prior_limited")
     return p, flag
@@ -168,11 +171,11 @@ def tilt(q):
 
 
 def inclination(q, q0=0.2):
-    """(i in degrees, sec i) for a thin disc of intrinsic axis ratio q0 (Hubble 1926); sec i capped at 5.  Meaningful for discs
-    only: a round elliptical is not face-on."""
+    """(i in degrees, sec i) for a thin disc of intrinsic axis ratio q0 (Hubble 1926).  i is 90 for q <= q0; sec i is capped at 5
+    (i above 78.5 deg).  Meaningful for discs only: a round elliptical is not face-on."""
     q = np.asarray(q, float)
-    cosi = np.sqrt(np.clip((np.clip(q, q0, 1.0) ** 2 - q0 ** 2) / (1 - q0 ** 2), 0.04, 1.0))
-    return np.where(np.isfinite(q), np.degrees(np.arccos(cosi)), np.nan), np.where(np.isfinite(q), 1 / cosi, np.nan)
+    cosi = np.sqrt((np.clip(q, q0, 1.0) ** 2 - q0 ** 2) / (1 - q0 ** 2))
+    return np.degrees(np.arccos(cosi)), 1 / np.maximum(cosi, 0.2)
 
 
 # ------------------------------------------------------------------ size and density
@@ -184,13 +187,22 @@ def size_kpc(shape_r_arcsec, z):
 
 def density(logm, re_kpc, q=None):
     """Compactness terms: X = log M - log R_e, Xc = log M - log(R_e sqrt q) (circularised),
-    logS = log M - 2 log R_e - log 2 pi (mean surface density inside R_e, Msun/kpc^2)."""
+    logS = log M - log(2 pi q R_e^2) (mean surface density inside the half-light ellipse, Msun/kpc^2).
+
+    re_kpc is the semi-major axis (size_kpc, sn_position) and q the axis ratio b/a.  Without q the galaxy is taken as round, so
+    logS then needs the circularised R_e: with the semi-major axis it is too low by -log10(q), 0.3 dex at b/a 0.5."""
     m, lr = np.asarray(logm, float), np.log10(np.asarray(re_kpc, float))
-    out = {"X": m - lr, "logS": m - 2 * lr - np.log10(2 * np.pi)}
+    lq = 0.0 if q is None else _log_q(q)
+    out = {"X": m - lr, "logS": m - 2 * lr - lq - np.log10(2 * np.pi)}
     if q is not None:
-        qq = np.asarray(q, float)
-        out["Xc"] = m - np.log10(np.asarray(re_kpc, float) * np.sqrt(np.where((qq > 0) & (qq <= 1), qq, np.nan)))
+        out["Xc"] = m - lr - 0.5 * lq
     return out
+
+
+def _log_q(q):
+    """log10 b/a; nan outside (0, 1]."""
+    q = np.asarray(q, float)
+    return np.log10(np.where((q > 0) & (q <= 1), q, np.nan))
 
 
 def sigma1(logm, re_kpc, n, q):
@@ -203,14 +215,16 @@ def sigma1(logm, re_kpc, n, q):
     return np.asarray(logm, float) + _log(f1) - np.log10(np.pi)
 
 
-def sersic_density(logm, re_kpc, n, r_kpc):
+def sersic_density(logm, re_kpc, n, r_kpc, q=1.0):
     """log projected stellar surface density Sigma(r) (Msun/kpc^2) of a Sersic profile at radius r, constant M/L,
-    b_n = 2n - 1/3 + 0.009876/n, n in [0.6, 8].  At the supernova's radius
-    it measures the stars under the supernova."""
+    b_n = 2n - 1/3 + 0.009876/n, n in [0.6, 8].  At the supernova's radius (sn_position's r_sn_kpc, with its re_kpc, n and q)
+    it measures the stars under the supernova.
+    q is the axis ratio b/a of the isophotes, for semi-major radii.  The default 1 is right for a round galaxy, or when R_e and r
+    are circularised; with semi-major radii it leaves out -log10(q), 0.5 dex at b/a 0.3."""
     M, Re, r = 10 ** np.asarray(logm, float), np.asarray(re_kpc, float), np.asarray(r_kpc, float)
     n = np.clip(np.asarray(n, float), 0.6, 8.0)
     b = 2 * n - 1 / 3 + 0.009876 / n
-    return np.log10(M * b ** (2 * n) / (2 * np.pi * n * Re ** 2 * gamma(2 * n))) - b * (r / Re) ** (1 / n) / np.log(10)
+    return np.log10(M * b ** (2 * n) / (2 * np.pi * n * Re ** 2 * gamma(2 * n))) - b * (r / Re) ** (1 / n) / np.log(10) - _log_q(q)
 
 
 def mass_trend_residual(y, logm, degree=2, weights=None, pivot=10.0):
@@ -232,8 +246,11 @@ def light_fraction(d, n):
 
 
 def escape_terms(logm, re_kpc, n, d_dlr):
-    """(v_SN, v_Re, dv) in km/s: stellar escape speed at r_SN = d_DLR R_e, at R_e, and their difference (a split
-    into compactness and position; dv > 0 inside R_e)."""
+    """(v_SN, v_Re, dv) in km/s: stellar escape speed at the supernova's radius, at R_e, and their difference (a split
+    into compactness and position; dv > 0 inside R_e).
+
+    d_dlr is that radius in units of the SAME re_kpc, as in sn_position.  A d_DLR with a floor on the size gives a v_SN that is too
+    high (136 instead of 86 km/s for log M 9.5, R_e 0.2", z 0.1, 2" away)."""
     v = escape_speed(logm, re_kpc, n, d_dlr)
     h = escape_speed(logm, re_kpc, n, np.ones_like(np.asarray(d_dlr, float)))
     return v, h, v - h
@@ -243,15 +260,17 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
                 sigma_pos_arcsec=0.0, sigma_logre=0.0, sigma_e=0.0, n_mc=0, seed=0):
     """Where the supernova sits in its host, from the Tractor ellipse (PA north through east, sky.tractor_ellipse).
 
-    Returns a DataFrame: sep_arcsec, sep_kpc, d_dlr (separation over the half-light ellipse radius toward the SN; a is
-    floored at 0.5"), re_kpc, r_sn_kpc = d_DLR R_e (in-plane radius, no 3-D deprojection), q, measured (ellipse
+    Returns a DataFrame: sep_arcsec, sep_kpc, d_dlr (separation over the fitted half-light ellipse radius toward the SN; no floor
+    on the size), re_kpc, r_sn_kpc = d_DLR R_e (semi-major axis of the ellipse through the SN: the radius in the disc plane, no
+    3-D deprojection; no size enters it, and it is never below sep_kpc), q, measured (ellipse
     fitted), angle_major (0 = along the major axis, 90 = minor; nan unless measured), angle_plane (in the
     disc plane, tan = tan(angle)/q; meaningful for discs), n, light_inside (light_fraction at d_DLR) and, with logm,
-    v_sn, v_re, dv.  With n_mc > 0 adds *_err columns (SD over draws of SN position, log R_e and e1/e2).  Defaults for the
-    errors are zero; sigma(log R_e) is 0.075 dex against Euclid at z < 0.1, and Tractor's ivar is
+    v_sn, v_re, dv.  Everything in kpc or km/s is nan where z <= 0.  With n_mc > 0 adds *_err columns (SD over draws of SN
+    position, log R_e and e1/e2).  Defaults for the errors are zero; sigma(log R_e) is 0.075 dex against Euclid at z < 0.1, and Tractor's ivar is
     ~100 times too small.  The same z sets kpc for every row: use the distance redshift.  When the position error is
     comparable to the DLR, d_DLR near the centre is biased high (it is a length) and its SD error under-covers (tests).
-    PSF and DUP hosts get nan here; hosts.dlr_vote floors them at 0.5" instead.
+    PSF and DUP hosts get nan here; hosts.dlr_vote floors them at 0.5" instead.  A catalogued R_e below 0.5" is itself uncertain:
+    r_sn_kpc does not use it and v_sn hardly depends on it well outside the galaxy, but v_re does.
     """
     dx, dy = offsets(np.asarray(sn_ra, float), np.asarray(sn_dec, float), host_ra, host_dec)
     t = np.char.strip(np.atleast_1d(np.asarray(type_, dtype=str)))
@@ -263,19 +282,20 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
     kpa = COSMO.kpc_per_arcsec(z)
 
     def one(dx, dy, r, a1, a2):
-        a, q, pa, meas = tractor_ellipse(t, r, a1, a2)
+        q, pa, meas = tractor_ellipse(t, r, a1, a2)[1:]
         good = np.isfinite(r) & (r > 0) & ~np.isin(t, ["PSF", "DUP", ""])
-        d = np.where(good, ellipse_radius(dx, dy, a, q, pa), np.nan)
+        arc = np.where(good, ellipse_radius(dx, dy, 1.0, q, pa), np.nan)       # semi-major axis of the ellipse through the SN, arcsec
         ux, uy = np.sin(pa), np.cos(pa)
         u, v = dx * ux + dy * uy, -dx * uy + dy * ux
         ang = np.where(meas, np.degrees(np.arctan2(np.abs(v), np.abs(u))), np.nan)
         plane = np.degrees(np.arctan(np.tan(np.radians(ang)) / np.where(meas, q, np.nan)))
-        return d, q, meas, ang, plane
-    d, q, meas, ang, plane = one(dx, dy, r, a1, a2)
-    re = np.where(np.isfinite(d), r * kpa, np.nan)
+        return arc, q, meas, ang, plane
+    arc, q, meas, ang, plane = one(dx, dy, r, a1, a2)
+    re = np.where(np.isfinite(arc), r * kpa, np.nan)
     with np.errstate(all="ignore"):
+        d = arc / r
         out = pd.DataFrame({"sep_arcsec": np.hypot(dx, dy), "sep_kpc": np.hypot(dx, dy) * kpa, "d_dlr": d, "re_kpc": re,
-                            "r_sn_kpc": d * re, "q": q, "measured": meas, "angle_major": ang, "angle_plane": plane, "n": n,
+                            "r_sn_kpc": arc * kpa, "q": q, "measured": meas, "angle_major": ang, "angle_plane": plane, "n": n,
                             "light_inside": light_fraction(d, n)})
         if logm is not None:
             out["v_sn"], out["v_re"], out["dv"] = escape_terms(logm, re, n, d)
@@ -288,12 +308,16 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
 def _mc_errors(out, rng, one, dx, dy, r, a1, a2, kpa, n, logm, sp, sr, se, n_mc):
     with np.errstate(all="ignore"):
         sh = (n_mc,) + dx.shape
-        D, _, _, A, _ = one(dx + rng.normal(0, sp, sh), dy + rng.normal(0, sp, sh), r * 10 ** (dr := rng.normal(0, sr, sh)),
+        arc, _, _, A, _ = one(dx + rng.normal(0, sp, sh), dy + rng.normal(0, sp, sh), r * 10 ** (dr := rng.normal(0, sr, sh)),
                             a1 + rng.normal(0, se, sh) * (a1 != 0), a2 + rng.normal(0, se, sh) * (a2 != 0))
-        R = r * 10 ** dr * kpa
-        cols = [("d_dlr", D), ("r_sn_kpc", D * R), ("angle_major", A), ("light_inside", light_fraction(D, n))]
+        D, R = arc / (r * 10 ** dr), r * 10 ** dr * kpa
+        cols = [("d_dlr", D), ("r_sn_kpc", arc * kpa), ("angle_major", A), ("light_inside", light_fraction(D, n))]
         if logm is not None:
             V = escape_speed(logm, R, n, D)
             cols += [("v_sn", V), ("dv", V - escape_speed(logm, R, n, np.ones_like(D)))]
         for k, v in cols:
-            out[k + "_err"] = np.where(np.isfinite(out[k]), np.nanstd(np.where(np.isfinite(v), v, np.nan), 0), np.nan)
+            keep = np.isfinite(out[k].to_numpy()) & np.isfinite(v).any(axis=0)
+            err = np.full(len(out), np.nan)
+            draws = v[:, keep]
+            err[keep] = np.nanstd(np.where(np.isfinite(draws), draws, np.nan), axis=0)
+            out[k + "_err"] = err

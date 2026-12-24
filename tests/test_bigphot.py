@@ -1,11 +1,11 @@
 """Offline tests of bigphot on SYNTHETIC images and tables (no network).  python -B -m unittest tests.test_bigphot"""
-import json
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
 
-from sncandler import bigphot as BP, hostsed as HS, sky
+from sncandler import bigphot as BP, frames, hostsed as HS, query, sky
 
 
 def disc(n=401, ps=1.0, h=15.0, q=0.5, pa_deg=30.0, total=1e4, sky_level=0.3, grad=2e-4, noise=0.05, seed=1):
@@ -150,6 +150,7 @@ class Distances(unittest.TestCase):
         self.assertAlmostEqual(d["mpc"], float(sky.COSMO.luminosity_mpc(0.02, 0.02)), places=6)
         self.assertGreater(d["mu_err"], 0)
         self.assertIsNone(BP.distance(0.0, -89.9, None, sources=()))
+        self.assertAlmostEqual(BP.distance(0.0, -89.9, 0.02, sources=(), z_hel=0.019)["mpc"], float(sky.COSMO.luminosity_mpc(0.02, 0.019)), places=6)
 
     def test_z_cmb_for_distance_round_trip(self):
         for zh, D in ((0.0008, 6.85), (0.005, 22.6), (0.03, 140.0)):
@@ -165,7 +166,7 @@ class PhotometryContract(unittest.TestCase):
         bands = {}
         for b, m in mags.items():
             f = 10 ** (-0.4 * (m - 22.5))
-            bands[b] = dict(status="ok", flux_nmgy=f, err_nmgy=0.01 * f, layer="SYNTHETIC", ab_offset=BP.BANDS[b][2], flags=[], r50=40.0, r50_err=1.0)
+            bands[b] = dict(status="ok", flux_nmgy=f, err_nmgy=0.01 * f, layer="ls-dr10" if b in "griz" else "SYNTHETIC", ab_offset=BP.BANDS[b][2], flags=[], r50=40.0, r50_err=1.0)
         return dict(galaxy=g, aperture_arcsec=240.0, aperture_a25=2.0, bands=bands, flags=[], layers={}, ls_names=BP.SOUTH, seconds=0.0)
 
     def test_assemble_feeds_hostsed_fit(self):
@@ -189,6 +190,61 @@ class PhotometryContract(unittest.TestCase):
         self.assertAlmostEqual(o["logm_p50"], base["logm_p50"], places=6)
         self.assertAlmostEqual(o["dist_dex_in_mass"], 0.04)
 
+    def assembled(self, z, dist="auto", ra=150.0, dec=2.0):
+        """SYNTHETIC galaxy at (ra, dec) through assemble(), with no catalogue distance."""
+        def fm(*a, **k):
+            r = self.fake_measure()
+            r["galaxy"].update(ra=ra, dec=dec)
+            return r
+        with mock.patch.object(BP, "measure", fm), mock.patch.object(BP, "cf4", return_value=None), \
+                mock.patch.object(BP, "z0mgs", return_value=pd.DataFrame()), mock.patch.object(BP, "s4g", return_value=pd.DataFrame()):
+            return BP.assemble(ra, dec, z, ebv_sfd=0.02, dist=dist, fallback=False)
+
+    def test_flow_distance_is_taken_in_the_cmb_frame(self):
+        """SYNTHETIC galaxies toward and away from the CMB apex: D = (1 + z_hel) D_M(z_cmb), 12 % from the heliocentric one at z 0.01."""
+        for ra, dec, sign in ((168.0, -7.0, 1), (348.0, 7.0, -1)):
+            for z in (0.01, 0.03):
+                d = self.assembled(z, ra=ra, dec=dec).host["distance"]
+                self.assertEqual(d["kind"], "hubble")
+                self.assertAlmostEqual(d["mpc"], float(sky.COSMO.luminosity_mpc(frames.zcmb(z, ra, dec), z)), places=6)
+                self.assertGreater(sign * (d["mpc"] / float(sky.COSMO.luminosity_mpc(z, z)) - 1), 0.12 if z == 0.01 else 0.035)
+
+    def test_no_distance_is_said(self):
+        """SYNTHETIC: 300 km/s away from the CMB apex is a negative redshift in the CMB frame: no distance, no mass, and the reason."""
+        p = self.assembled(0.001, ra=348.0, dec=7.0)
+        self.assertNotIn("distance", p.host)
+        self.assertIn("no_distance", [f["code"] for f in p.checks["flags"]])
+        o = BP.fit(p, 0.001, p.host.get("distance"), n_sfh=300)
+        self.assertNotIn("logm_p50", o)
+        self.assertIn("no_redshift", [f["code"] for f in o["flags"]])
+
+    def test_fit_without_a_distance_uses_the_flow_and_its_error(self):
+        p = self.assembled(0.01, dist=None, ra=168.0, dec=-7.0)
+        o = BP.fit(p, 0.01, None, n_sfh=300, systematics=False)
+        self.assertAlmostEqual(o["dist_mpc"], float(sky.COSMO.luminosity_mpc(frames.zcmb(0.01, 168.0, -7.0), 0.01)), places=6)
+        self.assertGreater(o["dist_dex_in_mass"], 0.05)
+
+    def test_distance_error_is_in_every_interval_and_draw(self):
+        """SYNTHETIC: a Tully-Fisher distance (0.4 mag = 0.16 dex) must widen the interval with systematics too, and the draws."""
+        p = self.assembled(0.005, dist=None)
+        s = 0.16
+        for mu_err, grade in ((0.4, "ok"), (0.8, "weak")):
+            dist = dict(mpc=20.0, err_mpc=4.0, mu=31.5, mu_err=mu_err, source="SYNTHETIC", kind="tf_fp", note="")
+            o, D = BP.fit(p, 0.005, dist, n_sfh=300, systematics="table", return_draws=True)
+            self.assertEqual((o["grade"]["logm"], o["grade_logm"]), (grade, grade))
+            if mu_err != 0.4:
+                continue
+            base, D0 = HS.fit(p, 0.005, BP.z_cmb_for_distance(20.0, 0.005), n_sfh=300, systematics="table", return_draws=True)
+            for k in ("logm", "log_sfr"):
+                for q, n in (("p16", 1), ("p84", 1), ("p2.5", 2), ("p97.5", 2)):
+                    w = lambda r, key: abs(r[key] - r[f"{k}_p50"])
+                    self.assertAlmostEqual(w(o, f"{k}_{q}_tot"), np.hypot(w(base, f"{k}_{q}_tot"), n * s), places=9)
+                    self.assertGreaterEqual(w(o, f"{k}_{q}_tot"), w(o, f"{k}_{q}"))
+                    self.assertEqual(o[f"{k}_{q}_tot_nodist"], base[f"{k}_{q}_tot"])
+            self.assertGreater(o["log_ldust_p84"] - o["log_ldust_p16"], base["log_ldust_p84"] - base["log_ldust_p16"])
+            self.assertAlmostEqual(np.std(D.logm), np.hypot(np.std(D0.logm), s), delta=0.02)
+            np.testing.assert_allclose(D.log_ssfr, D0.log_ssfr)
+
     def test_failed_bands_are_rows_with_status(self):
         def fm(*a, **k):
             r = self.fake_measure()
@@ -207,6 +263,47 @@ class PhotometryContract(unittest.TestCase):
         self.assertEqual(t.loc["decam_z", "status"], "rejected")
         self.assertFalse(t.loc["decam_z", "fit"])
         self.assertTrue(any(f["code"] == "impossible_colour" for f in p.checks["flags"]))
+
+
+class BackgroundFilter(unittest.TestCase):
+    """The unWISE W3 / W4 coadds lose the light of galaxies larger than half a box of their background filter."""
+
+    def viewer(self, ra, dec, layer, bands, ps, npix, timeout=0):
+        """SYNTHETIC viewer: an exponential disc in noise on the grid that cutout() returns."""
+        from astropy.wcs import WCS
+        w = WCS(naxis=2)
+        w.wcs.ctype, w.wcs.crval, w.wcs.cdelt, w.wcs.crpix = ["RA---TAN", "DEC--TAN"], [ra, dec], [-ps / 3600, ps / 3600], [(npix + 1) / 2] * 2
+        yy, xx = np.mgrid[0:npix, 0:npix] - (npix - 1) / 2
+        im = 100 * np.exp(-np.hypot(xx, yy) * ps / (self.a25 / 4)) + np.random.default_rng(1).normal(0, 0.1, (npix, npix))
+        return dict(image=np.array([im] * len(bands)), bands=list(bands), wcs=w, pixscale=ps, layer=layer)
+
+    def assemble(self, a25, z0):
+        self.a25 = a25
+        g = dict(name="SYN", pgc=np.nan, ra=150.0, dec=2.0, a25=a25, q=1.0, pa_deg=0.0, source="SYNTHETIC", parent=None, others=pd.DataFrame(), down=[], r50_r=np.nan)
+        with mock.patch.object(BP, "cutout", self.viewer), mock.patch.object(BP, "gaia_stars", return_value=pd.DataFrame(columns=["ra", "dec", "g", "plx_snr", "pm_snr"])), \
+                mock.patch.object(BP, "z0mgs", side_effect=z0), mock.patch.object(BP, "_twomass", return_value=(None, None)):
+            p = BP.assemble(150.0, 2.0, 0.005, g=g, ebv_sfd=0.0, dist=None, bands=("W1", "W3", "W4"), max_pixels=200)
+        return p.table.set_index("band"), [f["code"] for f in p.checks["flags"]]
+
+    def test_large_galaxies_do_not_use_filtered_coadds(self):
+        none = lambda *a, **k: pd.DataFrame()
+        for a25, w3, w4 in ((41.0, "ok", "ok"), (150.0, "rejected", "ok"), (300.0, "rejected", "rejected")):
+            t, codes = self.assemble(a25, none)
+            self.assertEqual((t.status["wise_w1"], t.status["wise_w3"], t.status["wise_w4"]), ("ok", w3, w4), a25)
+            self.assertEqual("wise_background_filter" in codes, a25 > 100)
+            self.assertEqual("psf_aperture" in codes, a25 < 100)                    # W3 stars have 5-13 % of their light beyond 60"
+
+    def test_published_totals_replace_them_and_an_outage_is_said(self):
+        z0 = pd.DataFrame([dict(pgc_name="SYN", flux_wise3=0.5, std_flux_wise3=0.01, flux_wise4=0.9, std_flux_wise4=0.02)])
+        t, codes = self.assemble(150.0, lambda *a, **k: z0)
+        self.assertEqual((t.source["wise_w3"], t.flux["wise_w3"]), ("z0MGS_DR1", 5e5))
+        self.assertTrue(t.source["wise_w4"].startswith("IMG_"))
+
+        def down(*a, **k):
+            raise query.SourceDown("SYNTHETIC outage")
+        t, codes = self.assemble(150.0, down)
+        self.assertEqual(t.status["wise_w3"], "rejected")
+        self.assertIn("z0mgs_down", codes)
 
 
 if __name__ == "__main__":

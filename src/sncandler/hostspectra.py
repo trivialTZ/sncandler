@@ -20,7 +20,9 @@ when known), 'whole galaxy' (an aperture holding most of the light, or fibre_to_
 supernova), 'off-centre' (anything else).  combine never mixes these.
 
 Units.  Line fluxes in the spectrum's flux unit x A (attrs['flux_unit'] erg/s/cm2/A or None = relative); EWs rest A, emission
-positive; log SFR in Msun/yr (Kroupa, Kennicutt & Evans 2012) inside the aperture; E(B-V) mag (CCM89, Case B 2.86); 12+log O/H on
+positive; log SFR in Msun/yr (Kroupa, Kennicutt & Evans 2012) inside the aperture, or a 95 % limit without dust correction: log_sfr_ha_ap_upper
+(Halpha not detected) or _lower (Halpha detected, Hbeta not: the dust is unknown); log_sfr_ha_ap_unclipped lets the dust correction go
+below zero with the noise (for means over many galaxies); E(B-V) mag (CCM89, Case B 2.86); 12+log O/H on
 named calibrations; indices in rest-air A (Dn4000 dimensionless) at zero velocity dispersion and 2.51 A FWHM when a stellar
 model exists (dn4000, hda, hbeta_abs, mgfe; the measured values as *_raw); ages log10 yr, [Z/H] dex, light-weighted over the
 fitted range.  Every quantity q has q_err and q_flag (worst level of its flags); the flags column lists dict(what, code, text, level).
@@ -172,9 +174,8 @@ def _rows(t, **const):
 
 # ------------------------------------------------------------------ sources
 def _sdss(ra, dec, radius):
-    a, b, c, d = query._box(ra, dec, radius)
-    t = _sql(f"SELECT specObjID, plate, mjd, fiberID, run2d, survey, instrument, ra, dec, z, zErr, zWarning, class, snMedian, sciencePrimary, wavemin, wavemax "
-             f"FROM SpecObj WHERE ra BETWEEN {a:.6f} AND {b:.6f} AND dec BETWEEN {c:.6f} AND {d:.6f} AND class <> 'STAR'", "plate")
+    t = _sql("SELECT specObjID, plate, mjd, fiberID, run2d, survey, instrument, ra, dec, z, zErr, zWarning, class, snMedian, sciencePrimary, wavemin, wavemax "
+             f"FROM SpecObj WHERE {query._where(ra, dec, radius)} AND class <> 'STAR'", "plate")
     if not len(t):
         return pd.DataFrame(columns=COLUMNS)
     boss = t.run2d.astype(str).str.startswith("v")
@@ -190,11 +191,14 @@ def _sdss(ra, dec, radius):
 
 def _sparcl_find(ra, dec, radius, releases=("DESI-DR1", "DESI-EDR")):
     a, b, c, d = query._box(ra, dec, radius)
+    spans = [(0.0, 360.0)] if b - a >= 360 else [(a % 360, 360.0), (0.0, b % 360)] if a < 0 or b > 360 else [(a, b)]      # one RA range a request
     out = ["sparcl_id", "targetid", "ra", "dec", "redshift", "redshift_err", "redshift_warning", "spectype", "data_release", "survey", "program",
            "specprimary", "healpix", "wavemin", "wavemax"]
-    body = {"outfields": out, "search": [["ra", f"{a:.6f}", f"{b:.6f}"], ["dec", f"{c:.6f}", f"{d:.6f}"], ["data_release"] + list(releases)]}
-    r = json.loads(_post(SPARCL + "/find/?limit=500", body, _json_list))
-    return pd.DataFrame(r[1:]) if len(r) > 1 else pd.DataFrame(columns=out)
+    rows = []
+    for a, b in spans:
+        body = {"outfields": out, "search": [["ra", f"{a:.6f}", f"{b:.6f}"], ["dec", f"{c:.6f}", f"{d:.6f}"], ["data_release"] + list(releases)]}
+        rows += json.loads(_post(SPARCL + "/find/?limit=500", body, _json_list))[1:]
+    return pd.DataFrame(rows) if rows else pd.DataFrame(columns=out)
 
 
 def _desi(ra, dec, radius):
@@ -212,7 +216,7 @@ def _desi(ra, dec, radius):
 
 
 def _datacentral(ra, dec, radius):
-    b = query.fetch(DATACENTRAL, {"POS": f"{ra:.6f},{dec:.6f}", "SIZE": f"{2 * radius / 3600:.6f}", "REQUEST": "queryData", "MAXREC": "500"}, _vot_ok, suffix="xml", timeout=90)
+    b = query.fetch(DATACENTRAL, {"POS": f"{query._ra(ra)},{dec:.6f}", "SIZE": f"{2 * radius / 3600:.6f}", "REQUEST": "queryData", "MAXREC": "500"}, _vot_ok, suffix="xml", timeout=90)
     t = _votable(b)
     if not len(t):
         return pd.DataFrame(columns=COLUMNS)
@@ -234,7 +238,7 @@ def _datacentral(ra, dec, radius):
 
 
 def _lamost(ra, dec, radius):
-    b = query.fetch(LAMOST + "/voservice/conesearch", {"ra": f"{ra:.6f}", "dec": f"{dec:.6f}", "sr": f"{radius / 3600:.6f}"}, _vot_ok, suffix="xml", timeout=90)
+    b = query.fetch(LAMOST + "/voservice/conesearch", {"ra": query._ra(ra), "dec": f"{dec:.6f}", "sr": f"{radius / 3600:.6f}"}, _vot_ok, suffix="xml", timeout=90)
     t = _votable(b)
     if not len(t):
         return pd.DataFrame(columns=COLUMNS)
@@ -251,9 +255,8 @@ def _lamost(ra, dec, radius):
 
 
 def _manga(ra, dec, radius):
-    a, b, c, d = query._box(ra, dec, radius + 20.0)
     t = _sql("SELECT plateifu, plate, ifudsgn, mangaid, objra, objdec, ifura, ifudec, ifudesignsize, nsa_z, z, drp3qual, rfwhm, mngtarg1, mngtarg3 FROM mangaDrpAll "
-             f"WHERE ifura BETWEEN {a:.6f} AND {b:.6f} AND ifudec BETWEEN {c:.6f} AND {d:.6f}", "plateifu")
+             f"WHERE {query._where(ra, dec, radius + 20.0, ('ifura', 'ifudec'))}", "plateifu")
     if not len(t):
         return pd.DataFrame(columns=COLUMNS)
     size = t.ifudesignsize.astype(int).where(t.ifudesignsize > 0, (t.ifudsgn // 100).astype(int))
@@ -300,7 +303,7 @@ def _muse(ra, dec, radius, sn=None):
 
 def _ned(ra, dec, radius):
     t = query.tap("ned", "SELECT prefname, ra, dec, prefphytype FROM NEDTAP.objdir WHERE "
-                  f"CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra:.6f}, {dec:.6f}, {max(radius, 3.0) / 3600:.6f})) = 1", "prefname")
+                  f"CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {query._ra(ra)}, {dec:.6f}, {max(radius, 3.0) / 3600:.6f})) = 1", "prefname")
     t = t[t.prefphytype.astype(str).str.strip().isin(["G", "QSO", "AGN"])] if len(t) else t      # not pairs or groups: their names hold no spectra
     if not len(t):
         return pd.DataFrame(columns=COLUMNS)
@@ -539,23 +542,33 @@ def _represents(kind, sep_c, sep_sn, ap):
     return "off-centre"
 
 
+def _oiii_agrees(lines):
+    """May young stars make a detected [O III]?  The border falls with [N II]/Halpha, so a limit on [N II] tests all below it."""
+    f = lambda k: lines.at[k, "flux"] if lines.at[k, "snr"] >= 3 else lines.at[k, "upper"]                    # noqa: E731
+    if not lines.at["OIII5007", "snr"] >= 3 or not np.isfinite(f("Hbeta")):
+        return True
+    return H.bpt_class([np.log10(f("NII6584") / f("Halpha"))], [np.log10(f("OIII5007") / f("Hbeta"))], [True], [9.0])[0] == "SF"
+
+
 def _class(c, ew, dn, lines, ew_err=np.nan):
-    """One word for the spectrum.  'passive' needs EW(Halpha) measured below 3 A: with an error too large to rule out 3 A
-    (2 sigma) and no line detected the answer is 'unknown' (a DESI spectrum of S/N 0.6 per A was once called passive)."""
+    """One word for the spectrum.  'passive' needs EW(Halpha) measured below 3 A.  'unknown' where the error is too large to rule
+    out 3 A (2 sigma) and the lines give no class, where Halpha was not observed at all (z > 0.49 in DESI, 0.40 in SDSS), and
+    where it stands on no positive continuum.  'star-forming' includes Halpha emitters whose [N II] is not seen but whose 95 %
+    upper limit lies below log [N II]/Ha = -0.4, the WHAN border.  Without all four lines a detected [O III] must agree: 'unknown'
+    where [O III]/Hbeta, with the 95 % limit of an Hbeta that is not seen, lies above the BPT border of star formation at that [N II]
+    (an AGN with weak [N II], or metal-poor gas in a spectrum too poor to tell)."""
     b, w = c["bpt"], c["whan"]
-    if b not in ("SEY", "LINER", "COMP", "SF", "N2SF") and np.isfinite(ew) and ew < 3 and np.isfinite(ew_err) and ew + 2 * ew_err >= 3:
+    if not np.isfinite(ew):
         return "unknown"
     if b in ("SEY", "LINER") or (b == "N2UNK" and w in ("SAGN", "WAGN")):
-        return "AGN" if (np.isfinite(ew) and ew >= 3) else "passive"
+        return "AGN" if ew >= 3 else "passive"
     if b == "COMP":
         return "composite"
-    if b in ("SF", "N2SF") and np.isfinite(ew) and ew >= 3:
-        return "star-forming"
-    if w == "RETIRED_OR_PASSIVE" or b == "NOEM" or (np.isfinite(ew) and ew < 3):
-        return "passive" if not (np.isfinite(dn) and dn < 1.45) else "unknown"
-    if b == "WEAK":
+    if ew >= 3:
+        return "star-forming" if b == "SF" or ((b == "N2SF" or (b == "WEAK" and w == "SF")) and _oiii_agrees(lines)) else "unknown"
+    if b not in ("SF", "N2SF") and np.isfinite(ew_err) and ew + 2 * ew_err >= 3:
         return "unknown"
-    return "unknown"
+    return "passive" if not (np.isfinite(dn) and dn < 1.45) else "unknown"
 
 
 def measure(spectra, z=None, z_cmb=None, ebv_mw="auto", templates_file="emiles", method="auto", populations=True, n_draws=20,
@@ -641,7 +654,7 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
     for n in LINES:
         if n in L.index:
             out[f"f_{n}"], out[f"f_{n}_err"] = L.at[n, "flux"], L.at[n, "err"]
-    has_ha = "flux" in L and np.isfinite(L.at["Halpha", "flux"])
+    has_ha = np.isfinite(L.at["Halpha", "flux"])
     out["ew_ha"], out["ew_ha_err"] = (L.at["Halpha", "ew"], L.at["Halpha", "ew_err"]) if has_ha else (np.nan, np.nan)
     if not has_ha:
         F.append(flag("lines", "no_halpha_coverage", "Halpha not covered (or not fitted)", "note"))
@@ -653,7 +666,7 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
     if np.isfinite(dv) and abs(dv) > 250:
         F.append(flag("z", "redshift_offset", f"lines or stars sit {dv:+.0f} km/s from the redshift used: check z (or a second galaxy)", "check"))
     # dust, SFR, metallicity, class
-    be = H.balmer_ebv(L, C) if "flux" in L else dict(ebv=np.nan, err=np.nan, reason="no lines")
+    be = H.balmer_ebv(L, C)
     out["ebv_balmer"], out["ebv_balmer_err"] = be["ebv"], be["err"]
     if not calib:
         F.append(flag("ebv_balmer", "relative_flux", "relative flux: the Balmer decrement spans 1700 A of unknown response", "bad"))
@@ -663,34 +676,44 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
         F.append(flag("ebv_balmer", "local_continuum", "no stellar model: Hbeta absorption under-corrected (Ha/Hb +0.145 dex on SDSS)", "bad"))
     dn = H.dn4000(*H.rest_frame(t, zz))
     ew = out["ew_ha"]
-    c = H.classify(L) if "flux" in L else dict(bpt="UNK", whan="UNK", log_n2ha=np.nan, log_o3hb=np.nan)
-    out.update(bpt=c["bpt"], whan=c["whan"], log_n2ha=c["log_n2ha"], log_o3hb=c["log_o3hb"])
+    c = H.classify(L)
+    out.update(bpt=c["bpt"], whan=c["whan"])
+    for q, pair in (("log_n2ha", ("NII6584", "Halpha")), ("log_o3hb", ("OIII5007", "Hbeta"))):
+        out[q], out[q + "_err"], _ = H.log_combo(L, C, {pair[0]: 1, pair[1]: -1})
+        if np.isfinite(out[q]) and (why := H._missing(L, pair)):
+            F.append(flag(q, "line_undetected", f"{why}: the ratio is noise", "bad"))
     out["class"] = _class(c, ew, dn["value"], L, out["ew_ha_err"])
-    if "flux" in L:
-        s = H.sfr_halpha(L, C, zc, zz, dust=True, flux_unit=a.get("flux_unit") or 1e-17)
-        out["log_sfr_ha_ap"], out["log_sfr_ha_ap_err"] = s["log_sfr"], s["err"]
-        if not calib:
-            F.append(flag("log_sfr_ha_ap", "relative_flux", "relative flux: no SFR", "bad"))
-        elif out["class"] in ("AGN", "composite"):
-            F.append(flag("log_sfr_ha_ap", "agn_halpha", f"{out['class']}: part of Halpha is not from young stars (an upper limit)", "check"))
-        elif not np.isfinite(s["log_sfr"]) and np.isfinite(L.at["Halpha", "upper"]) and L.at["Halpha", "upper"] > 0:
-            s0 = H.sfr_halpha(L.assign(flux=L["upper"], err=L["upper"] / 10), C, zc, zz, dust=False, flux_unit=a.get("flux_unit") or 1e-17)
-            out["log_sfr_ha_ap_upper"] = s0["log_sfr"]
-            F.append(flag("log_sfr_ha_ap", "halpha_undetected", "Halpha below S/N 3: 95 % upper limit, no dust correction, in log_sfr_ha_ap_upper", "note"))
-        if s.get("reason"):
-            F.append(flag("log_sfr_ha_ap", "sfr_note", s["reason"], "note"))
-        F.append(flag("log_sfr_ha_ap", "aperture_only", "SFR inside the fibre / aperture only: fibre_to_total for the whole galaxy", "note"))
-        for name_ in oh:
-            m = H.metallicity(L, C, name_, star_forming=out["class"] == "star-forming")
-            k = "oh_" + name_.lower()
-            out[k], out[k + "_err"] = m["oh"], m["err"]
-            if m.get("reason"):
-                F.append(flag(k, "oh_not_measured" if not np.isfinite(m["oh"]) else "oh_range", m["reason"], "note" if not np.isfinite(m["oh"]) else "check"))
-        if not calib:
-            F.append(flag("oh_d16", "relative_flux", "[S II] / Halpha is close in wavelength: fine without flux calibration", "note"))
+    unit = a.get("flux_unit") or 1e-17
+    s = H.sfr_halpha(L, C, zc, zz, dust=True, flux_unit=unit)
+    out["log_sfr_ha_ap"], out["log_sfr_ha_ap_err"], out["log_sfr_ha_ap_unclipped"] = s["log_sfr"], s["err"], s["log_sfr_unclipped"]
+    bare = lambda f: H.sfr_halpha(L.assign(flux=f, err=f / 10), C, zc, zz, dust=False, flux_unit=unit)["log_sfr"] if f > 0 else np.nan   # noqa: E731
+    if not calib:
+        F.append(flag("log_sfr_ha_ap", "relative_flux", "relative flux: no SFR", "bad"))
+    elif not zc > 0:
+        F.append(flag("log_sfr_ha_ap", "no_distance", f"z_cmb = {zc:g} is no distance: no SFR (for a nearby galaxy give the z_cmb of its distance)", "bad"))
+    elif out["class"] in ("AGN", "composite"):
+        F.append(flag("log_sfr_ha_ap", "agn_halpha", f"{out['class']}: part of Halpha is not from young stars (an upper limit)", "check"))
+    elif has_ha and not np.isfinite(s["log_sfr"]) and not L.at["Halpha", "snr"] >= 3:
+        out["log_sfr_ha_ap_upper"] = bare(L.at["Halpha", "upper"])
+        F.append(flag("log_sfr_ha_ap", "halpha_undetected", "Halpha below S/N 3: 95 % upper limit in log_sfr_ha_ap_upper, for no dust only (dust raises it)", "note"))
+    elif has_ha and not np.isfinite(s["log_sfr"]) and out["class"] != "passive":   # Halpha seen, Hbeta not: often a dusty galaxy
+        out["log_sfr_ha_ap_lower"] = bare(2 * L.at["Halpha", "flux"] - L.at["Halpha", "upper"])
+        F.append(flag("log_sfr_ha_ap", "hbeta_undetected", f"Halpha detected, {s['reason']}: dust unknown; 95 % LOWER limit (no dust correction) in log_sfr_ha_ap_lower"
+                      + ("" if out["class"] == "star-forming" else ", if young stars make all of Halpha (class unknown)"), "check"))
+    if s.get("reason") and zc > 0:
+        F.append(flag("log_sfr_ha_ap", "sfr_note", s["reason"], "note"))
+    F.append(flag("log_sfr_ha_ap", "aperture_only", "SFR inside the fibre / aperture only: fibre_to_total for the whole galaxy", "note"))
+    for name_ in oh:
+        m = H.metallicity(L, C, name_, star_forming=out["class"] == "star-forming")
+        k = "oh_" + name_.lower()
+        out[k], out[k + "_err"] = m["oh"], m["err"]
+        if m.get("reason"):
+            F.append(flag(k, "oh_not_measured" if not np.isfinite(m["oh"]) else "oh_range", m["reason"], "note" if not np.isfinite(m["oh"]) else "check"))
+    if not calib:
+        F.append(flag("oh_d16", "relative_flux", "[S II] / Halpha is close in wavelength: fine without flux calibration", "note"))
     # absorption indices on the emission-cleaned spectrum
     lam, f, var, good = H.rest_frame(t, zz)
-    fc = f - (_gauss_model(lam, L) if "flux" in L and L.at["Hbeta", "det"] else 0.0)
+    fc = f - (_gauss_model(lam, L) if L.at["Hbeta", "det"] else 0.0)
     if cont is not None:                                        # [N I] 5198/5200 in the Mg b red band: the stellar model there
         cr = cont * (np.gradient(t["wave_vac"].to_numpy(float)) / np.gradient(lam))
         nmask = (np.abs(lam - 5199.1) < 8.0) & np.isfinite(cr)
@@ -700,12 +723,12 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
     if not calib:
         F.append(flag("dn4000", "relative_flux", "relative flux: Dn4000 depends on the unknown response across 4000 A", "check"))
     hda, hda_e = R["HdA"]["value"], R["HdA"]["err"]
-    if "flux" in L and L.at["Hbeta", "det"] and np.isfinite(R["HdA"]["cont"]):
+    if L.at["Hbeta", "det"] and np.isfinite(R["HdA"]["cont"]):
         inf = H.hdelta_infill(L.at["Hbeta", "flux"], be["ebv"] if np.isfinite(be["ebv"]) else 0.0, R["HdA"]["cont"])
         hda, hda_e = hda + inf, float(np.hypot(hda_e, inf * L.at["Hbeta", "err"] / max(L.at["Hbeta", "flux"], 1e-30)))
         F.append(flag("hda", "infill_added", f"Hdelta emission from Hbeta (Case B, Balmer dust) added: {inf:+.2f} A", "note"))
     hb, hb_e = R["Hb"]["value"], R["Hb"]["err"]
-    if "flux" in L and L.at["Hbeta", "det"] and np.isfinite(R["Hb"]["cont"]):
+    if L.at["Hbeta", "det"] and np.isfinite(R["Hb"]["cont"]):
         hb_e = float(np.hypot(hb_e, L.at["Hbeta", "err"] / R["Hb"]["cont"]))
         F.append(flag("hbeta_abs", "emission_removed", f"fitted Hbeta emission removed ({L.at['Hbeta', 'flux'] / R['Hb']['cont']:.2f} A)", "note"))
     mg, mg_e = _mgfe(R)
@@ -874,11 +897,13 @@ def site(cube, sn_ra, sn_dec, z, host=None, radius_kpc=1.0, radius_arcsec=None, 
     """Spectrum of an IFU cube at the supernova, measured like any other (represents 'supernova site'), and at the host centre.
 
     cube: a search() row of kind 'ifu' (downloaded when size_mb <= max_mb), or a hostspec.read_cube dict.  The aperture is a
-    circle of radius_arcsec, or radius_kpc at z (flat LCDM 70 / 0.3), but never smaller than half the PSF FWHM (MaNGA, CALIFA
-    about 2.5": a 1 kpc site is out of reach below z of about 0.02 for MaNGA, and is flagged).  register=True aligns the cube
+    circle of radius_arcsec, or radius_kpc at z (flat LCDM 70 / 0.3; z <= 0 is no distance: ValueError without radius_arcsec),
+    but never smaller than half the PSF FWHM (MaNGA, CALIFA about 2.5": a 1 kpc site is out of reach below z of about 0.02 for MaNGA, and is flagged).  register=True aligns the cube
     with the Legacy Surveys r image first (starpop.register_cube; archive MUSE WCS was off by 0.4-2.9").  Returns dict(site,
     centre: measure rows or None, registration, radius_arcsec, coverage, flags)."""
     from . import imphot, starpop as SP
+    if radius_arcsec is None and not z > 0:
+        raise ValueError(f"site: z = {z} gives no distance, so radius_kpc has no size on the sky: give radius_arcsec")
     F = []
     if not isinstance(cube, dict) or "data" not in cube:
         r = cube._asdict() if hasattr(cube, "_asdict") else dict(cube)
@@ -984,6 +1009,8 @@ def fibre_to_total(row, fibre_fraction, fibre_fraction_err=None, colour_out=None
     cls = row.get("class", "")
     if cls != "star-forming":
         F.append(flag("log_sfr_total", "not_star_forming", f"centre classed {cls}: Halpha does not trace the star formation", "bad"))
+    if not np.isfinite(s):
+        F.append(flag("log_sfr_total", "no_aperture_sfr", "no SFR in the fibre (Halpha or Hbeta not detected or not covered)", "bad"))
     if str(row.get("log_sfr_ha_ap_flag", "")) == "bad":
         F.append(flag("log_sfr_total", "aperture_sfr_bad", "the fibre SFR itself is flagged bad", "bad"))
     q = min(float(r_ap_over_re), 1.0) if r_ap_over_re is not None and np.isfinite(r_ap_over_re) else np.nan

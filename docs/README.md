@@ -8,7 +8,7 @@
 - [The host galaxy](host-galaxy.md): `sncandler host`, grades, and how to read a match
 
 **Build your own**
-- [Python recipes](python.md)
+- [Python recipes](python.md), among them: is a host step grey or dust?
 - [Examples](../examples/README.md): the scripts behind the pictures
 - [Modules](modules.md): every tool and where it lives
 

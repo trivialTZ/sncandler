@@ -7,8 +7,8 @@ description: >
   star formation, ages, UV-IR SED fits, matched-ellipse nearby-galaxy image photometry, and host spectra; reading ZTF / ATLAS /
   SNANA light curves, SALT fits, dm15, forced photometry, photometry and fake-supernova injection on ZTF images; supernova
   spectra (Si II velocity, Na I D); dust laws, R_V vs beta, Milky Way E(B-V), CMB redshift; type labels and merging samples;
-  mass steps, errors-in-variables Tripp fits, held-out model comparison, cosmology shifts, SNANA cluster runs; public dataset
-  registry and known pitfalls; archiving or slimming a research folder.
+  mass steps, errors-in-variables Tripp fits, whether a host step is grey or dust (popfit), held-out model comparison,
+  cosmology shifts, SNANA cluster runs; public dataset registry and known pitfalls; archiving or slimming a research folder.
 ---
 
 # sncandler
@@ -40,17 +40,19 @@ records what was empirically benchmarked. Another environment or cluster: `pip i
 | Every public spectrum of a host | `hostspectra.search(ra, dec, sn=...)`, `fetch`, `measure(tabs, z)`, `combine`; `fibre_to_total` (SDSS 3" fibre to whole galaxy), `site` (IFU cube at the supernova) |
 | One host spectrum, low level | `hostspec.read_sdss / read_desi / read_lamost / read_slit`, `fit_lines`, `ssp_continuum` or `stellar_continuum` (pPXF), `metallicity` (gas), `dn4000`, `lick` |
 | Stellar age and metallicity; IFU spectrum at the supernova | `starpop.population(table, z, floor=...)`; `starpop.site_spectrum(cube, ra, dec, radius, reference=image)` (registers the cube first) |
-| Supernova spectrum | `snspec.read_spectrum`, `measure_line`, `narrow_line`, `stack`, `group_difference`, `synth_mag` |
+| Supernova spectrum | `snspec.read_spectrum`, `measure_line(..., phase=)` (`v` is nan with a `reason` when it cannot be trusted; errors: `v_err` one spectrum, `v_err_tot` between instruments, `v_err_rec` mixed archive), `narrow_line`, `stack`, `group_difference`, `synth_mag` |
 | Peak, $\Delta m_{15}$, second maximum, tail | `lcparams.peak`, `colour`, `second_maximum`, `tail_slope` |
-| Extinction law, cost of reddening, colour distribution | `dustlaw.f99 / ccm89`, `band_extinction`, `cost_from_rv(r_v, scale)`, `fit_core_tail` |
-| Light curves, SALT | `lightcurves.read_*`, `clean_ztf_forced`, `fit_salt` |
-| Supernova photometry on public ZTF images; its bias | `ztfimg.light_curve`, `centroid`; `recover` + `bias_table` (SYNTHETIC injections) |
-| Forced photometry from external services | `services.AtlasForced`, `services.ZtfForced` (user's personal accounts: `dry_run=True` first; submit only when requested; download every submitted target) |
+| Extinction law, cost of reddening, colour distribution | `dustlaw.f99 / ccm89`, `band_extinction` (refuses a spectrum that ends inside the band), `one_law`, `cost_from_rv(r_v, scale)`, `fit_core_tail`, `fit_joint_core_tail(..., cov=, alpha=, sigma_mu=)` |
+| Light curves, SALT | `lightcurves.read_*`, `good_rows`, `clean_ztf_forced`, `fit_salt`: read `quality` first (`at_bound` and `t0_ambiguous` are not measurements); give `t0` where a spectrum dates the supernova |
+| Supernova photometry on public ZTF images; its bias | `ztfimg.light_curve`, then fit `t[t.usable & ~t.is_baseline]` (not `quality == ''`); `centroid`; `recover` + `bias_table` (SYNTHETIC injections) |
+| Forced photometry from external services | `services.AtlasForced`, `services.ZtfForced` (user's personal accounts: `dry_run=True` first; submit only when requested; download every submitted target). One tag = one position and window. After an unclear IPAC reply a person looks at the account, then `retry(key, confirm=True)` |
 | TNS, WISeREP | `services.tns_object`, `tns_table`, `wiserep_spectra`, `wiserep_download` |
 | Type labels from several sources | `labels.family`, `merge`, `compare` |
 | Duplicates across samples | `samples.merge_supernovae` |
-| Step or slope, with errors | `standardize.fit_tripp` + `bootstrap_tripp`; `effect`, `by_group`, `leave_one_out` |
-| Does a new host term really help? | `compare.cv_gain` (host-grouped folds, refit per draw); `leave_one_group_out` for survey transfer |
+| Step or slope, with errors | `standardize.fit_tripp(..., groups=survey)` + `bootstrap_tripp`; survey by survey `tripp_by_group`, `tripp_leave_one_out`. nan means not measurable: read `reason`. `effect`, `by_group`, `leave_one_out` are least squares: never with a measured width or colour as a column |
+| Is a host step grey or dust? | `popfit.fit(mB, x1, c, cov, mu, p_low= or host=, sigma_mu=, groups=, selection=dict(m_lim, width, c_window, x1_window))`; read `converged` and `notes`, then `params["gamma"]` (grey step), `popfit.decompose(fit)`; repeat with `dust_shape=2` and quote the change. `popfit.transfer` (one survey predicts another), `popfit.world` (SYNTHETIC survey with a known answer), `popfit.bootstrap` |
+| Does a host variable change the brightness? | `compare.cv_eiv`: read `gain_brightness`; `gain_total` also rewards a variable that only tells the width (there is no key `gain`). `eiv.lr_test` asks the same on the full sample |
+| Does a new term predict better? | `compare.cv_gain` (host-grouped folds, refit per draw); `leave_one_group_out` for survey transfer |
 | Cosmology shift from a distance change | `cosmoshift.shift(dmu, sn, cmb, bao)`; differential shifts only, not tension claims |
 | SNANA on a cluster | `snana.prepare_fit`, `job_script`, `merge_fits`, `compare_fitres`; `write_genpdf`, `read_sim_truth` |
 | Balance groups on covariates before comparing them | `overlap.overlap_weights`; `factorial_balance.layout` + `fit` (several binary labels, no negative weights); `optimal_balance.optimal_weights` (needs `clarabel`) |
@@ -67,6 +69,9 @@ records what was empirically benchmarked. Another environment or cluster: `pip i
 - Published host tables for the same galaxy typically differ by ~0.15 dex in stellar mass and ~1 dex in sSFR: benchmark agreement against that floor, not formal fitting errors alone.
 - Alert photometry in `sncandler sn` is for quick inspection, not survey-grade cosmology. SED ages only rank galaxies within one SFH family; spectral `[Z/H]` and ages compare only within one template set, and IFU sites require the named systematic floor.
 - Quote the mass scale beside any threshold, $(\alpha, \beta)$ beside any residual, and per-survey rows before any pooled number.
+- The step of `fit_tripp` is not a grey step: in SYNTHETIC samples dust that differs between hosts makes a step of 0.06 to 0.09 mag although nothing grey is there. Say so, or use `popfit`.
+- In tables of `sncandler sn` and `host` read `salt_quality`, `peak_quality_<band>`, `host_logm_scale` and `hostspec_flags` beside the numbers; values that cannot be used are under `<key>_rejected`.
+- `hostspec_class` `unknown` means that Halpha was not observed or the lines do not decide: treat it as missing, not as passive.
 - Weak tools (by test): velocities other than Si II 6355, `p_passive_colour`, `sfr_w3`, single-object `t_gamma`. A Balmer decrement requires `stellar_continuum` first (`hostspectra.measure` handles this; templates are cached on first use, not bundled: `sncandler data --ppxf fsps --get`).
 - Templates for the SED fit and colour masses are fetched on first use (250 MB, once per machine). On a cluster run `sncandler data --sed --get` on a login node first, or copy the cache's `templates` folder and set `$SNCANDLER_SED`.
 - After changing the package, follow `CONTRIBUTING.md`.

@@ -2,7 +2,7 @@
 
 Real published fits (DES-SN5YR, Pantheon+, DESI DR1 / DR2, DESI + CMB + DES-SN5YR) are in tests/validate_cosmoshift.py.
 """
-import gzip, sys, tempfile, unittest
+import gzip, sys, tempfile, unittest, warnings
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
@@ -52,14 +52,19 @@ class Shift(unittest.TestCase):
         self.assertLess(f["chi2"], 1e-8)
 
     def test_constant_shift_moves_nothing(self):
-        r = cs.shift(np.full(self.sn.n, 0.05), self.sn, self.cmb, self.bao, asimov=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")          # the standing remark on SN-only w0wa is listed, not raised
+            r = cs.shift(np.full(self.sn.n, 0.05), self.sn, self.cmb, self.bao, asimov=True)
+        self.assertTrue(len(r.attrs["warnings"]) == 1 and "barely constrained" in r.attrs["warnings"][0])
         p = r[~r.param.str.startswith("ellipse")]
         self.assertLess(np.abs(p["shift"]).max(), 1e-6)
         self.assertLess(np.abs(p.shift_linear).max(), 1e-8)
 
     def test_small_shift_linear_equals_refit_and_sign(self):
         dmu = 0.005 * (self.sn.zhd > 0.5)          # far supernovae 5 mmag fainter: more acceleration, lower Om
-        r = cs.shift(dmu, self.sn, self.cmb, self.bao, asimov=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = cs.shift(dmu, self.sn, self.cmb, self.bao, asimov=True)
         p = r[~r.param.str.startswith("ellipse")]
         cpl = (p.data == "SN") & (p.model == "w0wa")          # barely constrained: nonlinear even at 5 mmag
         self.assertLess(np.abs(p.linear_minus_refit_over_sigma[~cpl]).max(), 0.005)
@@ -71,9 +76,45 @@ class Shift(unittest.TestCase):
 
     def test_large_shift_is_flagged(self):
         dmu = 0.08 * (self.sn.zhd < 0.1)
-        r = cs.shift(dmu, self.sn, models=("wcdm",), asimov=True, tol=0.05)
+        with self.assertWarnsRegex(UserWarning, "quote the refit"):
+            r = cs.shift(dmu, self.sn, models=("wcdm",), asimov=True, tol=0.05)
         self.assertTrue(r.flag.any())
         self.assertTrue(any("quote the refit" in w for w in r.attrs["warnings"]))
+
+    def test_error_where_the_fisher_matrix_is_nearly_singular(self):
+        """SN-only w0wa near (0.16, -0.88, 0.89): a step tied to the Fisher error gave a negative curvature at a true minimum."""
+        r = np.random.default_rng(2)
+        z = np.r_[r.uniform(.015, .1, 80), r.uniform(.1, 1.1, 220)]
+        mu = 5 * np.log10((1 + z) * cs.Distances(1.3).dc(z, cs.PLANCK18)) + 43 + np.random.default_rng(106).normal(0, .12, 300)
+        L = cs.Likelihood("w0wa", cs.SNSample(z, None, mu, err=np.full(300, .12)))
+        f = L.fit()
+        chi2 = lambda d: np.sum(L.resid(f["x"] + d) ** 2)  # noqa: E731
+        w, v = np.linalg.eigh(f["H"])
+        self.assertTrue(f["ok"] and w[0] > 0 and np.isfinite(f["cov"]).all())
+        t = 2e-3                                    # second difference of chi-square itself along the weakest direction
+        self.assertAlmostEqual((chi2(t * v[:, 0]) + chi2(-t * v[:, 0]) - 2 * f["chi2"]) / (2 * t * t) / w[0], 1.0, delta=.02)
+
+    def test_error_along_a_nearly_degenerate_direction(self):
+        """SN + CMB w0wa near (0.33, -1.35, 1.22), a true minimum: a step of 1e-3 sigma gave a negative curvature, so no shift was quoted."""
+        r = np.random.default_rng(11); n = int(r.integers(150, 500)); z = np.sort(r.uniform(.01, 1.1, n))
+        mu = 5 * np.log10((1 + z) * cs.Distances(1.2).dc(z, dict(cs.PLANCK18, Om=.32))) + 43 + r.normal(0, .15, n)
+        L = cs.Likelihood("w0wa", cs.SNSample(z, None, mu, err=np.full(n, .15)), cs.planck18_distance_prior()); dmu = .02 * np.sin(3 * z)
+        f = L.fit(dmu, L.fit()["x"]); self.assertTrue(f["ok"] and not f["at_bound"])
+        C, t = f["cov"], 3e-4; v = C[:, 2] / np.sqrt(C[2, 2])                      # chi-square itself rises by t^2 at t sigma of wa
+        chi2 = lambda d: np.sum(L.resid(f["x"] + d, dmu) ** 2)  # noqa: E731
+        self.assertAlmostEqual((chi2(t * v) + chi2(-t * v) - 2 * f["chi2"]) / (2 * t * t), 1.0, delta=.02)
+
+    def test_no_minimum_is_flagged(self):
+        class Saddle(cs.Likelihood):
+            def hessian_obs(self, x, dmu=None, F=None, rel=1e-5):
+                return super().hessian_obs(x, dmu, F, rel) * np.array([[1, 1], [1, -1]])
+        real, cs.Likelihood = cs.Likelihood, Saddle
+        try:
+            with self.assertWarnsRegex(UserWarning, "no proper minimum"):
+                r = cs.shift(.01 * (self.sn.zhd < .1), self.sn, models=("wcdm",), asimov=True)
+        finally:
+            cs.Likelihood = real
+        self.assertTrue(r.flag.all() and np.isnan(r[["sigma", "shift", "shift_linear", "shift_over_sigma"]].to_numpy(float)).all())
 
     def test_bins_and_covariance(self):
         edges = [0, 0.1, 0.5, 2.0]

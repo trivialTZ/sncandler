@@ -29,6 +29,9 @@ class Fake:
         self.lock = threading.Lock(); self.requests = []; self.auth = []
         self.tasks, self.next_id, self.tick, self.cap, self.throttle, self.modes = {}, 1000, 0, 500, 0, {}       # ATLAS
         self.jobs, self.reqid, self.zmode, self.ingest_after = [], 5000000, "ok", 1                              # IPAC
+        self.bare, self.listing_down = False, 0          # ATLAS: a task list without positions; how many listings answer 500
+        self.maintenance = False                         # IPAC: HTTP 200 with a page that holds no job table
+        self.wis = {}                                    # WISeREP: fields that replace those of the public spectrum; its file text under "text"
         self.tns_hits = 0
 
 
@@ -89,7 +92,7 @@ def handler(F, foreign=False):
                     return self.send(200, raw=b"<html>busy</html>", ctype="text/html")
                 if mode == "redirect_foreign":
                     return self.send(302, headers={"Location": f"http://127.0.0.1:{F.foreign_port}/r/{tid}.txt"})
-                return self.send(200, raw=FP_TEXT.encode(), ctype="text/plain")
+                return self.send(200, raw=FP_TEXT.replace("10.0 10.0", "{ra} {dec}".format(**F.tasks[tid]["form"])).encode(), ctype="text/plain")
             if self.headers.get("Authorization") != "Token " + TOKEN:
                 return self.send(401, {"detail": "Invalid token."})
             with F.lock:
@@ -120,6 +123,9 @@ def handler(F, foreign=False):
                     unf = [t for t in sorted(F.tasks.values(), key=lambda x: x["id"]) if not t["finished"] and not t["deleted"]]
                     return self.send(200, {"queuepositions": {str(t["id"]): i for i, t in enumerate(unf)}})
                 if self.command == "GET" and u.path == "/forcedphot/queue/":
+                    if F.listing_down > 0:
+                        F.listing_down -= 1
+                        return self.send(500, raw=b"Server Error", ctype="text/plain")
                     live = [t for t in sorted(F.tasks.values(), key=lambda x: x["id"]) if not t["deleted"]]
                     cur = int(q.get("cursor", 0)); page = live[cur:cur + 3]
                     nxt = f"http://127.0.0.1:{F.port}/forcedphot/queue/?format=json&cursor={cur + 3}" if cur + 3 < len(live) else None
@@ -137,6 +143,8 @@ def handler(F, foreign=False):
             t = F.tasks[tid]; fin = t["finished"]
             d = dict(id=tid, url=f"http://127.0.0.1:{F.port}/forcedphot/queue/{tid}/", comment=t["form"]["comment"], starttimestamp="2026-01-01T00:00:00Z" if fin or t["mode"] == "running" else None,
                      finishtimestamp="2026-01-01T00:01:00Z" if fin else None, error_msg="SYNTHETIC failure" if fin and t["mode"] == "server_error" else None)
+            if not F.bare:                            # as the server's task serializer has them (source read 2026-12-23)
+                d.update({k: float(t["form"][k]) for k in ("ra", "dec", "mjd_min", "mjd_max")}, use_reduced=t["form"]["use_reduced"] == "true", mpc_name=None, request_type="FP")
             if fin and t["mode"] != "server_error":
                 d["result_url"] = f"/forcedphot/static/results/job{tid}.txt"
             return d
@@ -179,6 +187,8 @@ def handler(F, foreign=False):
             if u.path == "/cgi-bin/getBatchForcedPhotometryRequests.cgi":
                 if (q.get("email"), q.get("userpass")) != (EMAIL, UPASS):
                     return self.send(200, raw=b"Error: bad user", ctype="text/html")
+                if F.maintenance:
+                    return self.send(200, raw=b"<html><body><h1>Database temporarily unavailable</h1></body></html>", ctype="text/html")
                 with F.lock:
                     for j in F.jobs:
                         j["age"] += 1
@@ -239,7 +249,8 @@ def handler(F, foreign=False):
                 return self.send(200, [obj] if hit else [], ctype="text/csv")
             if u.path == "/search/spectra":
                 specs = [dict(id="5209", objid="1631", iauname_w_prefix="SN 2011fe", obsdate="2011-08-24 00:00:00", jd="2455797.5", inst="SYNTHSPEC", tel_nick="SYN",
-                              lambdamin="3900", lambdamax="9400", public="1", asciifile="SN2011fe_SYNTHETIC.ascii", fitsfile="", obj_type_name="SN Ia", redshift="0.000804"),
+                              lambdamin="3900", lambdamax="9400", public="1", asciifile="SN2011fe_SYNTHETIC.ascii", fitsfile="", obj_type_name="SN Ia", redshift="0.000804",
+                              wl_medium_name="Air", wl_unit_name="Angstrom", units_name="Other") | {k: v for k, v in F.wis.items() if k != "text"},
                          dict(id="5210", objid="1631", iauname_w_prefix="SN 2011fe", obsdate="2011-09-24 00:00:00", jd="2455828.5", inst="SYNTHSPEC", tel_nick="SYN",
                               lambdamin="3900", lambdamax="9400", public="0", asciifile="SN2011fe_PRIVATE.ascii", fitsfile="", obj_type_name="SN Ia", redshift="0.000804")]
                 if "spec_ids" in q:
@@ -252,7 +263,7 @@ def handler(F, foreign=False):
                     if "files_type" in q:
                         for s in specs:
                             w = np.linspace(3900, 9400, 400)
-                            z.writestr(s["asciifile"], "\n".join(f"{x:.2f} {1e-15 * (1 + 0.1 * np.sin(x / 300)):.6e}" for x in w))
+                            z.writestr(s["asciifile"], F.wis.get("text") or "\n".join(f"{x:.2f} {1e-15 * (1 + 0.1 * np.sin(x / 300)):.6e}" for x in w))
                         z.writestr("../evil.sh", "echo SYNTHETIC")
                 return self.send(200, raw=b.getvalue(), ctype="application/zip")
             return self.send(404, raw=b"[]")
@@ -280,6 +291,7 @@ class Base(unittest.TestCase):
         with F.lock:
             F.requests.clear(); F.auth.clear(); F.tasks.clear(); F.modes.clear(); F.jobs.clear()
             F.tick, F.cap, F.throttle, F.zmode = 0, 500, 0, "ok"
+            F.bare, F.listing_down, F.maintenance, F.wis = False, 0, False, {}
         self.tmp = tempfile.TemporaryDirectory(); self.work = Path(self.tmp.name)
         self.sleeps = []
         self.out = io.StringIO()
@@ -295,6 +307,27 @@ class Base(unittest.TestCase):
         for t in texts:
             for s in SECRETS:
                 self.assertNotIn(s, t)
+
+
+class Stopped(BaseException):
+    """The process ends here."""
+
+
+@contextlib.contextmanager
+def stop_at(k):
+    """End the process before (odd k) or after (even k) the k-th request or ledger write, counted together."""
+    n = [0]
+    def wrap(f):
+        def g(*a, **kw):
+            n[0] += 1
+            if n[0] == k: raise Stopped
+            r = f(*a, **kw); n[0] += 1
+            if n[0] == k: raise Stopped
+            return r
+        return g
+    with mock.patch.object(S.Client, "request", wrap(S.Client.request)), mock.patch.object(S.Ledger, "_write", wrap(S.Ledger._write)), \
+            mock.patch.object(S.Ledger, "drop", wrap(S.Ledger.drop)), mock.patch.object(S, "_write_bytes", wrap(S._write_bytes)):
+        yield
 
 
 class Atlas(Base):
@@ -406,6 +439,120 @@ class Atlas(Base):
                 self.assertRaises(S.Busy, self.client().collect)
         self.no_secret_anywhere()
 
+    # ---------------------------------------------------- no request lost, none sent twice, none taken over for another position
+    def run_quiet(self, a, t, **kw):
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+            return a.run(t, cycle_s=0, **{"max_hours": 0.005, **kw})
+
+    def other(self, name):
+        return S.AtlasForced(self.work / name, base=self.url + "/forcedphot", sleep=self.sleeps.append, submit_gap=0, read_gap=0)
+
+    def test_same_tag_for_another_position_is_not_taken_over(self):
+        t = self.targets(2); moved = t.assign(ra=200.0, mjd_min=59000.0, mjd_max=60000.0); one, two = self.other("one"), self.other("two")
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+            one.submit(t); c = two.submit(moved)
+        self.assertEqual((c.get("adopted", 0), c["same_tag_other_request"], c["submitted"]), (0, 2, 2))
+        self.assertEqual((self.run_quiet(two, moved), self.run_quiet(one, t)), ("finished", "finished"))
+        read = __import__("sncandler.lightcurves", fromlist=["x"]).read_atlas_forced
+        for a, ra in ((two, 200.0), (one, 10.0)):
+            self.assertIn(f" {ra:.7f} ", a.results()["t0000"].read_text()); self.assertEqual(len(read(str(a.results()["t0000"]), good_only=False)), 2)
+        self.assertEqual((one.status()["lost"], len(self.F.tasks)), (0, 4))
+
+    def test_task_list_without_positions_stops_the_adoption(self):
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+            self.other("one").submit(self.targets(1)); self.F.bare = True
+            self.assertRaisesRegex(query.SourceDown, "position", self.other("two").submit, self.targets(1))
+        self.assertEqual(len(self.F.tasks), 1)
+
+    def test_a_wrong_task_in_the_ledger_is_neither_stored_nor_deleted(self):
+        t = self.targets(1); one, two = self.other("one"), self.other("two")
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+            one.submit(t); r = one.led.load()["t0000"]; r["payload"] = dict(r["payload"], ra="200.0000000"); two.led.put("t0000", r)    # as an earlier version adopted it
+            two.collect(); two.collect()
+        self.assertEqual((two.led.load()["t0000"]["state"], two.results(), len(list(two.raw.glob("*")))), ("failed", {}, 0)); self.assertEqual(self.server_tags(), ["t0000"])
+
+    def test_another_projects_task_taken_over_by_an_earlier_version_is_not_deleted(self):
+        for how in ("cancel", "collect"):                                       # queued: cancel() finds it; its light curve stored but the task not yet deleted: collect() tries again
+            self.tearDown(); self.setUp(); self.F.modes["t0000"] = "slow" if how == "cancel" else "ok"
+            t = self.targets(1); one, two = self.other("one"), self.other("two")
+            with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+                one.submit(t); r = one.led.load()["t0000"]; r.update(payload=dict(r["payload"], ra="200.0000000"), adopted_utc=S._utc())
+                if how == "collect": r["state"] = "collected"; (two.raw / "t0000.txt").write_text(FP_TEXT)
+                two.led.put("t0000", r); getattr(two, how)()
+            self.assertEqual((two.led.load()["t0000"]["state"], self.server_tags()), ("failed", ["t0000"]), how)
+
+    def test_changed_window_or_position_is_refused(self):
+        a, t = self.client(), self.targets(2); self.assertEqual(self.run_quiet(a, t), "finished"); n = len(self.F.tasks)
+        for new in (t.assign(mjd_max=60000.0), t.assign(dec=t.dec + [0.0, 0.001])):
+            s = a.status(new); self.assertFalse(s["finished"]); self.assertGreater(s["request_differs"], 0)
+            self.assertRaisesRegex(ValueError, "another position or window", self.run_quiet, a, new)
+            with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out): self.assertRaises(ValueError, a.submit, new)
+        self.assertEqual((self.run_quiet(a, t.assign(ra=t.ra + 1e-9)), len(self.F.tasks)), ("finished", n))
+
+    def test_a_stop_after_the_delete_keeps_the_result(self):
+        a, t = self.client(), self.targets(1); real = S.Client.request
+        def stop(c, method, url, **kw):                                       # the server deletes the task, then the process dies
+            r = real(c, method, url, **kw)
+            if method == "DELETE": raise KeyboardInterrupt
+            return r
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+            a.submit(t)
+            with mock.patch.object(S.Client, "request", stop): self.assertRaises(KeyboardInterrupt, a.collect)
+            r = a.led.load()["t0000"]; self.assertEqual(r["state"], "collected")
+            a.led.put("t0000", {k: v for k, v in dict(r, state="queued").items() if k != "deleted"})        # the ledger an earlier version left behind
+        self.assertEqual(self.run_quiet(a, t), "finished"); self.assertEqual((a.status()["collected"], a.status()["lost"], list(a.results())), (1, 0, ["t0000"]))
+
+    def test_no_submission_before_the_task_list_has_answered(self):
+        self.F.modes.update({f"t{i:04d}": "slow" for i in range(3)}); t = self.targets(3); a = self.client()
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+            a.submit(t)
+            for p in (self.work / "ledger").glob("*.json"): p.unlink()
+            self.F.listing_down = 1; c = a.submit(t)
+        self.assertEqual((c, len(self.F.tasks)), ({"listing_failed": 1}, 3))
+        for x in self.F.tasks.values(): x["mode"] = "ok"
+        self.F.listing_down = 2; self.assertEqual((self.run_quiet(a, t, max_hours=1), len(self.F.tasks), a.status()["collected"]), ("finished", 3, 3))
+
+    def test_ended_without_a_result_is_said_and_can_be_retried(self):
+        self.F.modes["t0001"] = "server_error"; a, t = self.client(), self.targets(2)
+        with self.assertWarnsRegex(UserWarning, "1 .*without a light curve"): self.assertEqual(self.run_quiet(a, t), "finished")
+        self.assertRaises(ValueError, a.retry, "t0000"); self.assertRaises(ValueError, a.retry, "nope")      # collected; unknown
+        self.F.modes.clear(); a.retry("t0001"); self.assertFalse(a.status(t)["finished"]); self.assertEqual(self.run_quiet(a, t), "finished"); self.assertEqual(sorted(a.results()), ["t0000", "t0001"])
+
+    def test_a_file_of_another_request_from_an_earlier_version(self):
+        t = self.targets(2); self.assertEqual(self.run_quiet(self.client(), t), "finished"); a = self.client()
+        r = a.led.load()["t0000"]; a.led.put("t0000", dict(r, adopted_utc=S._utc(), payload=dict(r["payload"], ra="200.0000000")))            # an earlier version adopted by the tag alone
+        with self.assertWarnsRegex(UserWarning, "t0000"): self.assertEqual(list(a.results()), ["t0001"])
+        self.assertEqual((a.status()["failed"], a.status()["collected"]), (1, 1)); new = t.assign(ra=[200.0, t.ra[1]])
+        with self.assertWarnsRegex(UserWarning, "without a light curve"): self.assertEqual(self.run_quiet(a, new), "finished")
+        a.retry("t0000"); self.assertEqual(self.run_quiet(a, new), "finished"); self.assertIn(" 200.0000000 ", a.results()["t0000"].read_text())
+        r = a.led.load()["t0001"]                                              # SYNTHETIC: the right task taken over, and one whose epochs (58400.1, 58402.1) lie outside the window
+        for q, other in ((r["payload"], False), (dict(r["payload"], mjd_min="59000.00000", mjd_max="60000.00000"), True)):
+            self.assertEqual(a._other_file(dict(r, adopted_utc=S._utc(), payload=q)), other)
+
+    def test_a_file_that_is_gone_can_be_asked_for_again(self):
+        a, t = self.client(), self.targets(1); self.run_quiet(a, t); (a.raw / "t0000.txt").unlink()
+        a.retry("t0000"); self.assertEqual(self.run_quiet(a, t), "finished"); self.assertTrue(a.results()["t0000"].exists())
+
+    def test_a_stop_at_every_request_and_write(self):
+        t, k, dead = self.targets(1), 0, True
+        while dead:
+            k += 1; self.tearDown(); self.setUp()
+            with stop_at(k): dead = not self.finishes(t)
+            self.assertEqual(self.run_quiet(self.client(), t), "finished", k)
+            self.assertEqual((len(self.F.tasks), self.server_tags(), list(self.client().results())), (1, [], ["t0000"]), k)        # one task, collected, deleted
+        self.assertGreater(k, 15)
+
+    def finishes(self, t):
+        try: return self.run_quiet(self.client(), t) == "finished"
+        except Stopped: return False
+
+    def test_cancel_dry_run_writes_nothing(self):
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out): self.client().submit(self.targets(2))
+        before = {p: p.read_bytes() for p in self.work.rglob("*") if p.is_file()}; n = len(self.F.requests)
+        with contextlib.redirect_stdout(self.out): self.assertEqual(self.client(dry_run=True).cancel(), {"would_cancel": 2})
+        with contextlib.redirect_stdout(self.out): self.assertRaises(ValueError, self.client(dry_run=True).retry, "t0000")
+        self.assertEqual(self.out.getvalue().count("DRY-RUN DELETE"), 2); self.assertEqual(({p: p.read_bytes() for p in self.work.rglob("*") if p.is_file()}, len(self.F.requests)), (before, n))
+
 
 class Ztf(Base):
     def targets(self, n=5, dec0=0.0):
@@ -462,21 +609,133 @@ class Ztf(Base):
             self.assertEqual(z.status()["on_disk"], 2)
         self.assertRaises(ValueError, z.retry, "b0001")
 
-    def test_refusal_holds_and_5xx_retries_once(self):
+    def test_refused_batches_hold_and_go_out_after_clear_hold(self):
         with self.env(), contextlib.redirect_stdout(self.out):
             z = self.client()
             z.plan(self.targets(4))
             z.poll()
-            self.F.zmode = "err500"
-            self.assertEqual(z.submit(), {"retry_wait": 1})
-            z.poll()
-            self.assertEqual(z.submit(), {"accepted": 1})                       # retried: the page did not show it
             self.F.zmode = "refuse"
-            z.poll()
             self.assertEqual(z.submit(), {"refused": 1})
             self.assertIn("held", z.submit())
             self.assertTrue(z.status()["hold"])
+            self.assertIn("start date not allowed", (self.work / "log.txt").read_text())
+            self.assertFalse(z.status()["finished"])
+            self.assertEqual(z.plan(self.targets(4).assign(tag=list("abcd")))["positions"], 0)     # they still wait to be sent
+            self.F.zmode = "ok"
+            self.assertEqual(z.clear_hold(), ["b0001"])
+            self.assertEqual(z.run(max_posts=3, cycle_s=0, max_hours=1), "finished")
+        self.assertEqual((len(self.F.jobs), z.status()["submitted"]), (4, 4))
+
+    def answers(self, reply):
+        """Every POST gets this Reply and does not reach the fake service."""
+        real = S.Client.request
+        return mock.patch.object(S.Client, "request", lambda c, method, url, **kw: reply if method == "POST" else real(c, method, url, **kw))
+
+    def test_no_connection_is_retried_then_held_never_dropped(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client(); z.plan(self.targets(2)); z.poll()
+            with self.answers(S.Reply(None, b"URLError", {}, "connect_error")):
+                self.assertEqual([z.submit() for _ in range(3)], [{"retry_wait": 1}, {"retry_wait": 1}, {"failed": 1}])
+            self.assertIn("held", z.submit()); z.clear_hold()
+            self.assertEqual(z.run(cycle_s=0, max_hours=1), "finished")
+        self.assertEqual((len(self.F.jobs), z.status()["on_disk"]), (2, 2))
+
+    def test_a_foreign_job_does_not_stand_for_a_batch_that_was_never_sent(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            for how, reply in (("refused", S.Reply(456, b"no", {}, "http_error")), ("retry_wait", S.Reply(None, b"URLError", {}, "connect_error"))):
+                z = S.ZtfForced(self.work / how, host=self.url, sleep=self.sleeps.append, per_post=2, min_poll_s=0, retry_gap_s=0); z.plan(self.targets(2)); z.poll()
+                with self.answers(reply): z.submit()
+                z.clear_hold(); b = z.led.load()["b0001"]; self.F.reqid += 1                          # SYNTHETIC: one of the two positions is asked for from elsewhere
+                self.F.jobs[:] = [dict(reqid=self.F.reqid, ra=b["ra"][0], dec=b["dec"][0], js=b["jdstart"], je=b["jdend"], age=5, nofile=False)]
+                z.poll(); self.assertEqual(z.submit(), {"already_on_page": 1}, how); self.assertIn("already on the account", z.status()["hold"]); self.assertEqual(z.status()["submitted"], 0)
+
+    def test_5xx_is_unclear_and_never_sent_again_by_itself(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client(); z.plan(self.targets(2)); z.poll()
+            self.F.zmode, self.F.ingest_after = "err500_created", 4                               # the jobs exist, but stay queued: the page does not list them yet
+            try:
+                self.assertEqual(z.submit(), {"ambiguous": 1})
+                self.assertEqual(z.plan(self.targets(2).assign(tag=["again0", "again1"]))["positions"], 0)
+                for _ in range(8): z.poll(); z.submit()
+            finally: self.F.ingest_after = 1
+            self.assertEqual((len(self.F.jobs), z.status()["on_disk"], z.status()["finished"]), (2, 2, True))
+
+    def test_a_page_without_the_job_table_is_a_failed_poll(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client(); z.plan(self.targets(2)); self.F.maintenance = True
+            self.assertIn("poll_failed", z.poll()); self.assertIn("waiting", z.submit()); self.assertFalse(z.page.exists())
+            self.assertTrue(any("status query failed" in w for w in z.status()["warnings"]))
+        self.assertEqual(self.F.jobs, [])
+
+    def test_killed_during_the_post_becomes_unclear_and_is_warned_about(self):
+        def killed(c, method, url, **kw): raise KeyboardInterrupt
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client(); z.plan(self.targets(2)); z.poll()
+            with mock.patch.object(S.Client, "request", killed): self.assertRaises(KeyboardInterrupt, z.submit)
+            for days in (8, 113):
+                b = z.led.load()["b0001"]; b["attempts"][-1]["utc"] = S._utc(time.time() - days * 86400); b.pop("submitted_utc", None); z.led.put("b0001", dict(b, state="posting"))
+                self.assertTrue(z.status()["warnings"]); self.assertIn("unclear", z.run(cycle_s=0, max_hours=0.002)); self.assertEqual(z.led.load()["b0001"]["state"], "ambiguous")
+            z.retry("b0001", confirm=True); self.assertEqual(z.run(cycle_s=0, max_hours=1), "finished")
+            self.assertRaises(ValueError, z.retry, "b0001", confirm=True)                         # taken in and complete: never sent again
         self.assertEqual(len(self.F.jobs), 2)
+
+    def test_an_answer_without_the_echo_is_unclear(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client(); z.plan(self.targets(2)); z.poll()
+            with self.answers(S.Reply(200, b"Your account is suspended", {}, "ok")): self.assertEqual(z.submit(), {"check": 1})
+            z.clear_hold(); s = z.status()
+            self.assertEqual((s["unclear"], s["finished"]), (2, False)); self.assertIn("suspended", " ".join(s["warnings"])); self.assertIn("suspended", (self.work / "log.txt").read_text())
+            self.assertRaises(ValueError, z.discard, "b0001"); z.discard("b0001", confirm=True)
+            self.assertEqual((z.status()["finished"], z.plan(self.targets(2))["positions"]), (True, 2))     # given up: tags and positions are free again
+
+    def test_ledger_of_an_earlier_version(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client(); z.plan(self.targets(4)); z.poll(); led = z.led.load(); old = dict(utc=S._utc(), outcome="x")
+            z.led.put("b0001", dict(led["b0001"], state="refused", attempts=[dict(old, http=456)])); z.led.put("b0002", dict(led["b0002"], state="failed", attempts=[dict(old, http=500)] * 3))
+            self.assertFalse(z.status()["finished"]); z.poll(); self.assertEqual({k: b["state"] for k, b in z.led.load().items()}, dict(b0001="refused", b0002="ambiguous"))
+            z.discard("b0002", confirm=True); self.assertIn("clear_hold", z.run(cycle_s=0, max_hours=0.002))   # nothing left to do, but two positions were never sent
+
+    def test_a_stop_at_every_request_and_write(self):
+        k, dead = 0, True
+        with self.env(), contextlib.redirect_stdout(self.out):
+            while dead:
+                k += 1; self.tearDown(); self.setUp(); self.client().plan(self.targets(1))
+                try:
+                    with stop_at(k): dead = self.client().run(cycle_s=0, max_hours=1) != "finished"
+                except Stopped: pass
+                z = self.client()
+                for _ in range(5):
+                    if not z.status()["finished"]: z.poll(); z.submit()
+                sent = [r for r in self.F.requests if r[1] == "POST"]
+                self.assertLessEqual(len(sent), 1, k); self.assertEqual(z.status()["finished"], len(self.F.jobs) == 1, k)        # never sent twice, and never 'finished' without having been sent
+        self.assertGreater(k, 15)
+
+    def test_a_batch_that_never_came_has_a_way_out(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client(per_post=3); z.plan(self.targets(3)); z.run(cycle_s=0, max_hours=1); b = z.led.load()["b0001"]; del b["complete_utc"]
+            b["pos"].pop("z002"); self.F.jobs.clear()                            # SYNTHETIC: one of three never came
+            for days, end in ((20, "max_hours"), (31, "overdue")):
+                b.update(state="accepted", submitted_utc=S._utc(time.time() - days * 86400)); z.led.put("b0001", b); self.assertIn(end, z.run(cycle_s=0, max_hours=0.0001))
+                self.assertRaises(ValueError, z.retry, "b0001", confirm=True); self.assertRaises(ValueError, z.discard, "b0001")
+                if days < 30: self.assertRaises(ValueError, z.discard, "b0001", confirm=True)
+            z.discard("b0001", confirm=True); s = z.status(); self.assertEqual((s["on_disk"], s["finished"], z.led.load()["b0001"]["given_up"]), (2, True, ["z002"]))
+            p = z.plan(self.targets(3)); self.assertEqual((p["positions"], sorted(p["refused"].tag)), (1, ["z000", "z001"]))                  # only the missing one goes out again
+            self.assertEqual((z.run(cycle_s=0, max_hours=1), z.status()["on_disk"], len(self.F.jobs)), ("finished", 3, 1))
+
+    def test_sent_within_90_days_is_known_without_the_time_of_sending(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client(); z.plan(self.targets(2)); z.run(cycle_s=0, max_hours=1); b = z.led.load()["b0001"]; b.pop("submitted_utc"); z.led.put("b0001", b); z.page.unlink()      # as an earlier version left it
+            self.assertEqual(z.plan(self.targets(2).assign(tag=["n0", "n1"]))["positions"], 0)
+
+    def test_every_change_of_the_ledger_takes_the_lock(self):
+        z = self.client(); z.plan(self.targets(2))
+        with z.led.lock():
+            for f in (lambda: self.client().plan(self.targets(2, 40.0)), self.client().clear_hold, lambda: self.client().retry("b0001", confirm=True), lambda: self.client().discard("b0001")):
+                self.assertRaises(S.Busy, f)
+
+    def test_the_latest_request_is_the_larger_number(self):
+        rows = [dict(ra=1.0, dec=1.0, startjd=1.0, endjd=2.0, reqid=r) for r in ("9999999", "10000000")]          # SYNTHETIC
+        self.assertEqual(S.match_rows(rows, [1.0], [1.0], 1.0, 2.0), [1])
 
     def test_seen_on_page_settles_or_holds(self):
         with self.env(), contextlib.redirect_stdout(self.out):
@@ -484,7 +743,7 @@ class Ztf(Base):
             z.plan(self.targets(4))
             z.poll()
             self.F.zmode = "err500_created"
-            self.assertEqual(z.submit(), {"retry_wait": 1})
+            self.assertEqual(z.submit(), {"ambiguous": 1})
             z.poll(); z.poll()
             self.assertEqual(z.led.load()["b0001"]["state"], "accepted")       # the page shows it: never re-sent
             with self.F.lock:                                                    # SYNTHETIC: b0002's positions appear from elsewhere
@@ -561,8 +820,62 @@ class Tns(Base):
         with mock.patch.dict(os.environ, {k: "" for k in S.TNS_VARS}):
             self.assertRaises(query.SourceDown, S.tns_object, "2011fe", refresh=True)
 
+    def test_nothing_and_no_type_yet_are_asked_again_after_a_day(self):
+        from sncandler import dossier
+        hits, new = [], dict(objname="2026zzz", prefix="SN", objid=1)
+        class H(BaseHTTPRequestHandler):                                       # SYNTHETIC TNS: the object appears, then gets its type
+            obj, hit = {"objname": "2026zzz", "object_type": {"name": None}}, []
+            def log_message(self, *a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"])); hits.append(self.path)
+                b = json.dumps({"id_code": 200, "data": H.hit if self.path.endswith("search") else H.obj}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        srv = TServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        def older():
+            for p in (self.work / "cache").rglob("*.json"): os.utime(p, (time.time() - 90000,) * 2)
+        try:
+            with self.env(), mock.patch.object(dossier, "TNS", f"http://127.0.0.1:{srv.server_port}"), mock.patch.object(dossier, "_tns_wait", lambda: None):
+                t = S.tns_search(ra=10.0, dec=1.0); self.assertEqual((len(t), t.attrs["asked_utc"][:4]), (0, S._utc()[:4])); S.tns_object("2026zzz")
+                H.hit, H.obj = [new], {"objname": "2026zzz", "object_type": {"name": "SN Ia"}}
+                self.assertEqual((len(S.tns_search(ra=10.0, dec=1.0)), len(hits)), (0, 2))                      # the same day: from the cache
+                older(); self.assertEqual((len(S.tns_search(ra=10.0, dec=1.0)), S.tns_object("2026zzz")["object_type"]["name"], len(hits)), (1, "SN Ia", 4))
+                older(); S.tns_search(ra=10.0, dec=1.0); S.tns_object("2026zzz"); self.assertEqual(len(hits), 4)    # an answer with content stays
+                H.hit, H.obj = [], {"objname": "2026yyy", "object_type": None}; S.tns_search(ra=20.0, dec=1.0); S.tns_object("2026yyy"); older()
+                with mock.patch.object(dossier, "TNS", "http://127.0.0.1:9"):                                  # nobody listens: an old 'nothing' is no answer, an old record is one with a date
+                    self.assertRaises(query.SourceDown, S.tns_search, ra=20.0, dec=1.0)
+                    with self.assertWarnsRegex(UserWarning, "TNS"): self.assertEqual(S.tns_object("2026yyy")["objname"], "2026yyy")
+        finally: srv.shutdown(); srv.server_close()
+
+    def test_proprietary_until_the_end_of_that_day_in_utc(self):
+        rec = {"spectra": [dict(public="1", end_prop_period="2026-12-24", jd="2461000.5")]}      # SYNTHETIC
+        was = os.environ.get("TZ")
+        try:
+            for tz in ("America/Los_Angeles", "UTC", "Asia/Tokyo"):
+                os.environ["TZ"] = tz; time.tzset()
+                for now, public in ((1798070400 + 86399, False), (1798070400 + 86400, True)):          # 2026-12-24 00:00 UTC plus a day
+                    with mock.patch.object(S, "tns_object", lambda *a, **k: rec), mock.patch("time.time", lambda now=now: now): self.assertEqual(bool(S.tns_spectra("x").public[0]), public, tz)
+        finally:
+            os.environ.pop("TZ") if was is None else os.environ.update(TZ=was); time.tzset()
+
 
 class Wiserep(Base):
+    def one(self, refresh=False):
+        with mock.patch.dict(os.environ, SNCANDLER_CACHE=str(self.work / "cache")), mock.patch.object(S, "WISEREP_URL", self.url):
+            return S.wiserep_download(S.wiserep_spectra("SN 2011fe", refresh=refresh), refresh=refresh)[0]
+
+    def test_medium_and_unit_are_handed_over(self):
+        self.F.wis = dict(wl_medium_name="Vacuum"); r, t, _ = self.one()
+        self.assertEqual((r["medium"], r["wave_unit"], t.attrs["medium"], t.attrs["medium_evidence"]), ("Vacuum", "Angstrom", "vacuum", "WISeREP label")); self.assertAlmostEqual(t.wave_obs.iloc[0], 3900.0)
+        um = "\n".join(f"{x:.4f} 1.0" for x in np.linspace(0.6, 13.8, 300))                          # SYNTHETIC mid-infrared spectrum in micron and mJy
+        self.F.wis = dict(wl_medium_name="Vacuum", wl_unit_name="Micrometre", units_name="mJy", lambdamin="0.6", lambdamax="13.8", text=um)
+        r, t, _ = self.one(True); np.testing.assert_allclose([t.wave_obs.min(), t.wave_obs.max()], [6000.0, 138000.0]); self.assertEqual((t.attrs["wave_unit"], t.attrs["flux_unit"]), ("Angstrom", "mJy")); self.assertIn("F_nu", " ".join(t.attrs["notes"]))
+        self.F.wis = dict(wl_unit_name="Nanometre", lambdamin="390", lambdamax="940", text="# wavelengths in vacuum\n" + "\n".join(f"{x:.3f} 1.0" for x in np.linspace(390, 940, 300)))
+        r, t, _ = self.one(True); np.testing.assert_allclose(t.wave_obs.max(), 9400.0); self.assertEqual(t.attrs["medium"], "vacuum"); self.assertIn("WISeREP", " ".join(t.attrs["notes"]))      # the file's own word wins, the label is noted
+
+    def test_refresh_replaces_the_unpacked_file(self):
+        first = self.one()[1]; self.F.wis = dict(text="\n".join(f"{x} 2.0" for x in range(4000, 4300)))
+        self.assertEqual(len(self.one()[1]), len(first)); self.assertEqual(float(self.one(True)[1].flux.iloc[0]), 2.0)
+
     def test_search_list_download(self):
         with mock.patch.dict(os.environ, SNCANDLER_CACHE=str(self.work / "cache")), mock.patch.object(S, "WISEREP_URL", self.url), contextlib.redirect_stdout(self.out):
             o = S.wiserep_objects("SN 2011fe")
@@ -593,6 +906,13 @@ class Layer(unittest.TestCase):
                 self.assertEqual(S.secret("NOPE", "example.org.password", file=f), "pw9876SYNTH")
                 self.assertRaises(S.NoSecret, S.secret, "NOPE", file=f)
         self.assertEqual(S.redact("x=abcd1234SYNTH&userpass=hello&q=1"), "x=<redacted>&userpass=<redacted>&q=1")
+
+    def test_comments_in_a_secrets_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "s"; f.chmod(0o600) if f.exists() else f.touch(0o600)
+            f.write_text("machine h.org login me password NEWsynthetic   # was password OLDsynthetic\n# machine h.org login me password OLDsynthetic\nmachine i.org\n  login me\n  password #SYNTHhash\nA_KEY=abcdef77   # SYNTHETIC\nB_KEY='with # inside' # note\nC_KEY=no#comment\n")
+            r = S.read_secrets(f)
+        self.assertEqual([r[k] for k in ("h.org.password", "i.org.password", "A_KEY", "B_KEY", "C_KEY")], ["NEWsynthetic", "#SYNTHhash", "abcdef77", "with # inside", "no#comment"])
 
     def test_post_never_retried_on_network_error(self):
         sleeps = []

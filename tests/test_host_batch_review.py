@@ -51,6 +51,33 @@ class BatchReview(unittest.TestCase):
                 self.assertIn("10000000000000001", out.read_text())
             self.assertEqual(mocked.call_count, 2)
 
+    def test_the_other_input_columns_come_back(self):
+        with TemporaryDirectory() as tmp, patch.object(Q, "gather", return_value=({}, {})):
+            src, out = Path(tmp) / "SYNTHETIC.csv", Path(tmp) / "out.csv"
+            src.write_text("name,survey,ra,dec,z,host_logm,status\nA,one,150,0,.05,10.50,x\nA,two,150,0,.05,9.1,\nB,one,151,0,.05,,y\n")
+            for table in (src, pd.read_csv(src)):
+                Q.find_hosts(table, out, verbose=False)
+                t = pd.read_csv(out)
+                self.assertEqual(t.survey.tolist(), ["one", "two", "one"])          # A twice: by position, not by name
+                self.assertEqual(t.host_logm.tolist()[:2], [10.5, 9.1])
+                self.assertEqual(t.in_status.tolist()[::2], ["x", "y"])
+                self.assertEqual(t.status.tolist(), ["no_host"] * 3)
+                self.assertEqual(list(t.columns[:5]), ["name", "ra", "dec", "z", "z_err"])
+
+    def test_no_input_column_replaces_another(self):
+        t = pd.DataFrame(dict(name=["A"], ra=[150.], dec=[0.], in_status=["mine"], status=["x"]))
+        with TemporaryDirectory() as tmp, patch.object(Q, "gather", return_value=({}, {})):
+            r = Q.find_hosts(t, Path(tmp) / "out.csv", verbose=False).iloc[0]
+        self.assertEqual((r.status, r.in_status, r.in_in_status), ("no_host", "mine", "x"))
+
+    def test_a_change_of_rules_recomputes_saved_rows(self):
+        with TemporaryDirectory() as tmp, patch.object(Q, "gather", return_value=({}, {})) as mocked:
+            row, out = [dict(name="SYNTHETIC", ra=150., dec=0., z=.05)], Path(tmp) / "out.csv"
+            for revision, calls in ((Q.RULES_REVISION, 1), (Q.RULES_REVISION, 1), (Q.RULES_REVISION + 1, 2)):
+                with patch.object(Q, "RULES_REVISION", revision):
+                    Q.find_hosts(row, out, verbose=False)
+                self.assertEqual(mocked.call_count, calls)
+
     def test_survey_name_can_identify_two_explosions(self):
         hits = [dict(objname="2021aaa"), dict(objname="2024bbb")]
         with patch.object(D, "tns_ready", return_value=True), patch.object(D, "tns_post", return_value=hits), \

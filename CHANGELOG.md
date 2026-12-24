@@ -4,6 +4,90 @@ All notable changes to **`sncandler`** (formerly `sniakit`) are documented in th
 
 ## Unreleased
 
+## [0.9.0] - 2026-12-23
+
+Many results can change. The first list says which, by how much, and how to see whether yours are affected. Saved host lists and cards are computed again on the next run, from the saved replies of the archives. The samples behind the numbers are in the [validation record](docs/VALIDATION.md).
+
+### Results that can change
+
+**Steps between hosts, dust and cosmology**
+- **`compare.cv_eiv`**: the old `gain` also rewarded a host variable that only tells the light-curve width, by up to 2.7 mmag without any step (SYNTHETIC). It is now called `gain_total`, and the new `gain_brightness` tests the brightness alone.
+- **`compare.cv_gain` and `information` with `err=` and a score in mmag**: the intrinsic scatter was capped at 2 mmag, so false alarms came in 44 % of the cases instead of 5 %. Scores in mag, and calls without `err`, do not change.
+- **`standardize.effect`, `by_group`, `leave_one_out`**: with one to three hosts of a kind the errors were up to 8 times too small, and with none there was still a number. Look at `hosts_1` and `hosts_0`; a step that cannot be measured is now nan.
+- **Supernovae without a host id** counted as one single galaxy in every bootstrap and fold. Errors were from 10 % too small to twice too large. A warning now gives their number.
+- **`fit_tripp` with an unusual zero point**, more than about 4 mag from the usual one, returned a wrong step with a small error (0.57 for 0.06 mag). Any zero point works now.
+- **`cosmoshift`, w0 and wa without BAO**: the errors could be nan or wrong by a factor of two, in about one of five SYNTHETIC samples with supernovae alone. Fits without a proper minimum are now flagged.
+- **`dustlaw.one_law`**: the error of E(B−V) held R_V fixed and was 1.5 to 3.7 times too small. The old number is `ebv_err_fixed_rv`.
+- **`dustlaw.fit_core_tail` and `fit_joint_core_tail`** used rows outside the colour window: 0.5 % of such rows raised the dust tail from 0.070 to 0.077. `n_outside` counts them. A sample that was already cut does not change.
+
+**Which galaxy**
+- **`p_host` beside a second galaxy** was too sure: 0.96 where the named galaxy was right in 0.80 of the cases (SYNTHETIC pairs, the other one with 10–30 % of the light). It now counts the light of every catalogued galaxy at the supernova, so close pairs are rarely `firm`. The named galaxy does not change. See `other_light_share`.
+- **Supernovae far out in massive galaxies** get a host more often. Beyond 30 kpc the search now goes on to 5 light radii of a galaxy: above 10^11 solar masses 3.3 % of planted positions stay without a host, before 4.6 %.
+- **A failed request around the centre of a large galaxy** could leave a knot as `firm` host without a word. Such rows are now `doubtful`, with `ls_centre` in `down`.
+- **Gaps in the Legacy Surveys** (0.1–0.2 % of fields) hid bright galaxies. Pan-STARRS now gives the vote there, and `image_catalog` says so.
+
+**Host mass, star formation and distance**
+- **Star formation with GALEX**: a source that GALEX saw, but that was flagged, near the edge of its tile or 3–5″ from the centre, was read as "not detected". This made rates too low in about 9 % of the test galaxies, in single cases by up to 4 dex. Such a band is now left out: status `rejected` in the table of `hostsed.assemble`.
+- **Legacy Surveys release 9010** was read with the filter curves of the northern telescopes: masses up to 0.1 dex too low. The default DR10 rows are not affected.
+- **Large nearby galaxies without a measured distance**: the flow distance used the heliocentric redshift. Log M and log SFR move by up to 0.11 dex at z = 0.01 and 0.04 at z = 0.03.
+- **The largest galaxies**, above 5′ across: the 12 and 22 μm images lose their light, so these bands are now taken from z0MGS or left out. Log SFR rises by 0.06–0.19 dex for M101, NGC 1365, M82 and M96.
+- **Errors of host mass, star formation and sizes in kpc** now hold the distance error: 0.09 dex in log M at z = 0.01, 0.03 at z = 0.03.
+- **`host_log_sfr_uvir`** is written only where 22 μm is detected. For faint hosts it came from noise and was 0.1–0.6 dex too high.
+- **`hostparams.sn_position`** put supernovae too close to the centre of hosts with a half-light radius below 0.5″ (2.5 times at 0.2″), so that the escape speed was too high. Its `d_dlr` has no minimum size any more; only the vote for the host has one. Larger hosts do not change.
+- **`hostparams.density`** ignored the axis ratio: the surface density `logS` was too low, by 0.3 dex at b/a = 0.5.
+
+**Host spectra**
+- **Hosts whose Hα was never observed** could be called `passive`: above redshift 0.49 in DESI, 0.40 in SDSS, or with a masked line. They are now `unknown`. Discard earlier `passive` labels that have no EW(Hα).
+- **Masked pixels on a line** made its flux up to 15 % too low, or removed the whole group of lines (21 of 220 SDSS spectra; now 2).
+- **Weak Hβ and [O III]** in MUSE, CALIFA and slit spectra came out 10–16 % too faint, which raised E(B−V) by about 0.1 mag.
+- **Metal-poor star-forming hosts** whose [N II] was lost in the noise could be called retired or passive. Any such label with EW(Hα) of 3 Å or more was wrong.
+- **Errors**: that of the Hα star-formation rate was about 7 times too small where Hα/Hβ fell below its dust-free value, and that of an equivalent width up to 8 times where a strong line stands on a faint continuum.
+
+**Supernova spectra**
+- **Si II λ6355 velocities** that jump with the noise, or lie in a data gap, are now nan with a reason. This takes 4 % of the velocities in public slit spectra.
+- **High-velocity silicon** (`hvf_detected`): about half of the flags in slit spectra were sodium of the host or a bend of the continuum. The sodium pixels are now left out.
+
+**Light curves**
+- **SALT fits** now say in `salt_quality` whether they can be used. A light curve with one band gives no fit any more. Where the date of maximum is not known, or a parameter sits at its limit, the values are under `salt_x1_rejected` and so on. Complete light curves give the same date as before, to within a day, in 1,007 of 1,008 tests; the other one was wrong before.
+- **`clean_ztf_forced`** gave errors up to 4 times too small with 10 baseline epochs, and 20 % with 30.
+- **`SnanaFits`** ignored the zero point of the file. Files at 27.5 are not affected; at 31.4 the magnitudes were off by 3.9.
+
+**Photometry on images**
+- **`ztfimg` fluxes** were 0.3–0.6 % too bright, up to 1 % on sharp images. Above S/N 100 the errors were 3–6 times too small: 0.2 % quoted, about 1.4 % now.
+- **`ztfimg.light_curve`**: rows without an image, with masked pixels or without a baseline could enter a SALT fit. Select `t[t.usable & ~t.is_baseline]`.
+- **`morph.from_legacy` in the north**, and wherever one band has no data: sizes below about 1.5″ came out up to 0.35 dex too large. The errors of total fluxes were 2–7 times too small.
+
+**Forced photometry, SNANA and archives**
+- **`AtlasForced`** could take over a task of another folder with the same tag, and store the light curve of another position. `ZtfForced.run()` could say `finished` although a refused batch had never been sent. Compare the positions in old folders.
+- **`snana.merge_fits`** could join tables of an earlier run in the same folder. Older tables are now left out and named.
+- **`snana.compare_m0dif`** compared runs with different reference cosmologies as if distances had changed, by tens of mmag. It now corrects for that or refuses.
+- **`sncandler data --publishable`** let through datasets marked private or without a policy. Check lists made with it.
+- **`sncandler archive grep`** skipped folders packed after the text file was made. Repeat searches that found nothing.
+
+### Added
+- **`popfit`**: how much of a brightness step between hosts is grey, dust, width or intrinsic colour, in one likelihood that holds the survey's magnitude limit. `decompose` splits the step, `transfer` tests one survey's result on another, `world` and `simulate` make SYNTHETIC samples. Example: `examples/grey_or_dust.py`.
+- `fit_tripp(groups=...)`: each survey has its own zero point, mean x1 and mean colour, also with many small surveys. `tripp_by_group` and `tripp_leave_one_out` give the step survey by survey.
+- `eiv.lr_test`: is there a brightness step, with the host free in width and colour?
+- `salt_quality`, `peak_quality_<band>`, `host_logm_scale` (whose mass scale), `hostspec_flags` (why a number is flagged), `log_n2ha`, and lower limits of the Hα star-formation rate for dusty hosts.
+- `measure_line(phase=...)` and `v_err_tot`, an error that holds the calibration between instruments.
+- `sncandler host RA DEC --at-host --quick` gives a mass and a size.
+- 41 pitfalls.
+- `find_hosts` keeps every column of the input table.
+
+### Changed
+- `compare.cv_eiv`: there is no key `gain` any more, so an old script stops with a `KeyError`. The keys are `gain_brightness`, `gain_brightness_a` and `gain_total`, and the same endings for `se_fixed_*`, `lpd_gain_*`, `lpd_se_fixed_*`, `se_refit_*` and `lpd_se_refit_*`.
+- These calls now stop, where they used to return a wrong number: `dustlaw.fit_joint_core_tail` without the covariance of the light-curve fit (intrinsic slope 2.75 instead of 2.0), `dustlaw.band_extinction` with a spectrum that ends inside the band, `fit_tripp` with impossible covariances or with rows outside `c_window`, `hostsed.fit` with W3 or W4 as starlight.
+- `dustlaw.a_lambda` with the Calzetti law takes R_V = 4.05 unless told otherwise (before 3.1: 23 % too little at 5500 Å), and gives nan outside 1200–22000 Å.
+- `AtlasForced` refuses another position or time window under a known tag. `ZtfForced` never sends a batch again after a server error: look at the account, then `retry(key, confirm=True)`.
+
+### Fixed
+- `sncandler archive clear` deleted the originals without reading the bundle again, even if it had been damaged since. Every file is now checked on the way in and out, and empty folders come back.
+- An outage could be saved as an empty answer: error messages in plain text, Pan-STARRS with RA outside 0–360, TNS entries that were still empty. Searches near RA 0h lost every source on the other side.
+- `services.wiserep_download` ignored the label "vacuum" (velocities 83 km/s too low; 2 of 690 spectra tested). `host_p_chance` was 10–100 times too high for bright hosts; the choice of the host does not use it.
+- One bad row, one missing value or one exposure without pixels no longer stops a fit, or returns its starting values.
+- `merge_supernovae` joined rows named `N/A` or `unknown`, and two supernovae of one galaxy through a row without a date.
+- `labels` did not read `Type II`, `SN-II`, `CCSN` or `non-Ia`. Labels that cannot be read are listed under `unread`.
+
 ## [0.8.0] - 2026-12-23
 
 Two fixes can change numbers: SALT fits from ZTF alerts where an exposure had several alerts (19 of 102 supernovae tested; at most 0.1 in x1 and 0.014 in c), and the Si II velocity when the date of maximum is unknown.

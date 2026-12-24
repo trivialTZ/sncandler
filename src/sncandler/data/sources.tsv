@@ -39,7 +39,7 @@ irsa_dust_maps	galaxy photometry	SFD dust maps; 2MASS and AllWISE catalogues	htt
 sga2020	images	Siena Galaxy Atlas 2020: sizes, shapes and mosaics of large galaxies	https://www.legacysurvey.org/sga/sga2020/	public	North of Dec +32 the z band loses outer light, and W1 goes negative beyond about 20 arcsec.
 euclid_q1_dr1	images	Euclid Q1 and DR1 images and catalogues	https://www.cosmos.esa.int/web/euclid	public	Free Sersic fits run away in radius at high index.
 phangs	images	PHANGS MUSE, HST, JWST	CADC ; MAST	public	The MUSE DR1 maps hold no stellar age, metallicity or mass. Smooth galaxy light was removed with the sky in the HST mosaics.
-rubin_dp1_dp2	images	Rubin data previews	https://data.lsst.cloud	data-rights holders	The second preview's TAP schema is dp2.
+rubin_dp1_dp2	images	Rubin data previews	https://data.lsst.cloud	not public yet: Rubin data-rights holders only, until two years after each release	The second preview's TAP schema is dp2.
 swift_sousa	supernova spectra	SOUSA: Swift UVOT supernova photometry	https://github.com/pbrown801/SOUSA	public	uvw1 and uvw2 have red leaks: compare in counts, not in corrected magnitudes.
 sn_spectra_csp_cfa_bsnip	supernova spectra	Spectra and line tables: CSP DR1, CfA (Blondin+12), BSNIP (Silverman+12)	https://csp.obs.carnegiescience.edu/data ; VizieR	public	Pseudo-continuum choices differ: do not mix their widths.
 explosion_models_hesma	templates and filters	Explosion-model spectra and light curves	https://hesma.h-its.org	public	Absolute agreement is worse than the differences between supernovae.

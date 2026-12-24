@@ -87,6 +87,8 @@ class Readers(unittest.TestCase):
         self.assertAlmostEqual(m[2].err, 3.631 / 2)
         n = H.tractor_measurements(dict(row, release=9011), bands=("g", "i", "w1"))
         self.assertEqual([x.band for x in n], ["bass_g", "wise_w1"])          # no i band in the north
+        self.assertEqual(H.tractor_measurements(dict(row, release=9010), bands=("g",))[0].band, "decam_g")      # DR9 south is DECam
+        self.assertEqual(H.tractor_measurements(dict(row, release=8001), bands=("g",))[0].band, "bass_g")
 
     def test_sga_colour_scaled_to_cog(self):
         ell = {"FLUX_AP04_R": 100.0, "FLUX_ERR_AP04_R": 0.1, "COG_MTOT_R": 22.5 - 2.5 * np.log10(125.0), "COG_MTOT_ERR_R": 0.15,
@@ -121,6 +123,52 @@ class Readers(unittest.TestCase):
         bad = tab.assign(nuv_artifact=[0, 4, 0])                            # an artifact-flagged visit is not used
         self.assertEqual({x.band: x for x in H.galex_measurements(bad, 10.0, 0.0)}["galex_nuv"].flux, 10.0)
         self.assertEqual({x.status for x in H.galex_measurements(None, 10.0, 0.0)}, {"not_covered"})
+
+    def galex(self, rows, **kw):
+        """SYNTHETIC GALEX rows (sep arcsec, nuv flux, nuv artifact, fuv flux, fuv exposure[, deg from the tile centre]) of one visit around (10, 0)."""
+        sep, nuv, art, fuv, tfuv, fov = (np.array(x, float) for x in zip(*((*r, 0.3)[:6] for r in rows)))
+        n = len(rows)
+        tab = pd.DataFrame(dict(ra=10.0 + sep / 3600, dec=0.0, survey="AIS", fov_radius=fov, nuv_flux=nuv, nuv_fluxerr=1.0, nuv_exptime=100.0, nuv_artifact=art,
+                                fuv_flux=fuv, fuv_fluxerr=np.where(fuv > -900, 1.0, -999.0), fuv_exptime=tfuv, fuv_artifact=0.0), index=range(n))
+        return {x.band: x for x in H.galex_measurements(tab, 10.0, 0.0, **kw)}
+
+    def test_galex_exposed_without_any_detection_is_a_limit(self):
+        """SYNTHETIC: every source of the field is seen in the NUV only (FUV flux -999), but the FUV was exposed for 96 s."""
+        m = self.galex([(0.3, 50.0, 0, -999.0, 96.0), (60.0, 20.0, 0, -999.0, 96.0)])["galex_fuv"]
+        self.assertEqual(m.status, "limit")
+        self.assertEqual(m.flags["exptime"], 96.0)
+        self.assertAlmostEqual(m.limit, H.galex_limit("galex_fuv", 96.0))
+        self.assertEqual(self.galex([(0.3, 50.0, 0, -999.0, 0.0)])["galex_fuv"].status, "not_covered")       # FUV detector off
+
+    def test_galex_flagged_source_is_not_a_limit(self):
+        """SYNTHETIC: a 70 microJy source at the position with a bad artifact flag was seen: no flux, but no 2 microJy limit either."""
+        m = self.galex([(0.3, 70.0, 256, -999.0, 0.0), (60.0, 20.0, 0, -999.0, 0.0)])["galex_nuv"]
+        self.assertEqual(m.status, "rejected")
+        self.assertIn("256", m.flags["why"])
+        T, _ = H.combine([m], 0.0)
+        self.assertFalse(T.fit[0])
+
+    def test_galex_source_outside_the_cuts_is_not_a_limit(self):
+        """SYNTHETIC: a 100 microJy source on the galaxy at the edge of its tile, or one 4.4" away (less than the PSF), was seen."""
+        far = (60.0, 20.0, 0, -999.0, 0.0)
+        for row in ((0.3, 100.0, 0, -999.0, 0.0, 0.57), (4.4, 100.0, 0, -999.0, 0.0)):
+            for rows in ([row, far], [far, row]):
+                m = self.galex(rows)["galex_nuv"]
+                self.assertEqual(m.status, "rejected")
+                self.assertIn("100 microJy", m.flags["why"])
+        self.assertEqual(self.galex([(0.3, 100.0, 0, -999.0, 0.0, 0.57)])["galex_nuv"].status, "rejected")       # no other row: not 'not_covered'
+        # a source fainter than 3 sigma does not contradict the limit, and one 12" away is another object
+        for row in ((4.4, 1.0, 0, -999.0, 0.0), (12.0, 100.0, 0, -999.0, 0.0)):
+            self.assertEqual(self.galex([row, far])["galex_nuv"].status, "limit")
+
+    def test_galex_nearest_detection_of_the_visit(self):
+        """SYNTHETIC: nucleus and knot of a galaxy with r_half 12" in one visit: the nucleus is taken in either table order."""
+        rows = [(5.0, 5.0, 0, -999.0, 0.0), (0.3, 100.0, 0, -999.0, 0.0)]
+        for r in (rows, rows[::-1]):
+            m = self.galex(r, size_arcsec=12.0)["galex_nuv"]
+            self.assertEqual(m.flux, 100.0)
+            self.assertAlmostEqual(m.flags["pieces_flux_frac"], 0.05)
+        self.assertEqual(self.galex(rows[:1], size_arcsec=12.0)["galex_nuv"].flags["pieces_flux_frac"], 0.0)       # it is not its own piece
 
     def test_twomass_and_ps1(self):
         t = H.twomass_measurements({"J.ext": 12.0, "e_J.ext": 0.02, "H.ext": np.nan, "e_H.ext": np.nan, "K.ext": 11.0, "e_K.ext": 0.05})
@@ -198,6 +246,73 @@ class GridFit(unittest.TestCase):
         self.assertEqual(r["n_bands"], 2)
         self.assertNotIn("logm_p50", r)
 
+    def test_a_bad_row_is_left_out(self):
+        """SYNTHETIC: one row without a usable flux, error or limit is dropped by name; the other bands are fitted."""
+        M, _, _, _ = H.continuity_draws(12.8, 50, seed=5)
+        T = synthetic_table(BANDS9[2:], 0.05, M[7], -0.2, 0.4, 10.3)
+        kw = dict(systematics=False, n_sfh=300)
+        ref = H.fit(T[T.band != "decam_r"], 0.05, 0.05, **kw)
+        for col, v, st in (("err_total", 0.0, "ok"), ("err_total", np.nan, "ok"), ("flux", np.nan, "ok"), ("limit", np.nan, "limit"), ("limit", 0.0, "limit")):
+            t = T.copy()
+            t.loc[t.band == "decam_r", ["status", col]] = [st, v]
+            r = H.fit(t, 0.05, 0.05, **kw)
+            self.assertEqual(r["logm_p50"], ref["logm_p50"], (col, v))
+            self.assertIn("decam_r", {f["code"]: f["text"] for f in r["flags"]}["dropped_nonfinite"])
+            c = H.check_bands(t, 0.05, 0.05, n_sfh=300)
+            self.assertEqual(list(c.band), [b for b in BANDS9[2:] if b != "decam_r"], (col, v))
+            self.assertTrue(np.isfinite(c.pull).all())
+
+    def test_w3_is_not_starlight(self):
+        M, _, _, _ = H.continuity_draws(12.8, 50, seed=5)
+        T = synthetic_table(BANDS9[2:], 0.05, M[7], -0.2, 0.4, 10.3)
+        T.loc[len(T)] = ["wise_w3", 1000.0, 150.0, "ok", np.nan, True]
+        with self.assertRaisesRegex(ValueError, "wise_w3.*ir='auto'"):
+            H.fit(T, 0.05, 0.05)
+
+    def test_evidence_does_not_count_the_grid(self):
+        """SYNTHETIC: ten times the histories or twice the A_V nodes are the same prior: the same evidence."""
+        M, _, _, _ = H.continuity_draws(12.8, 50, seed=5)
+        T = synthetic_table(BANDS9[2:], 0.05, M[7], -0.2, 0.4, 10.3)
+        kw = dict(systematics=False, ml_check=False, ir="off")
+        e = [H.fit(T, 0.05, 0.05, n_sfh=n, **kw)["log_evidence"] for n in (500, 5000)]
+        self.assertLess(abs(e[0] - e[1]), 0.4)                                                  # was ln 10 = 2.3
+        fine = H.GridSpec(av=tuple(np.arange(0.0, 2.5001, 0.025)))
+        self.assertLess(abs(H.fit(T, 0.05, 0.05, n_sfh=500, spec=fine, **kw)["log_evidence"] - e[0]), 0.1)      # was ln 2
+
+    def test_few_models_do_not_shrink_the_intervals(self):
+        """SYNTHETIC: 1 % photometry and 400 histories: two models carry the posterior; the 95 % intervals must still hold the truths
+        (they held half of them)."""
+        rng, g = np.random.default_rng(3), H.grid()
+        M, frac, _, _ = H.continuity_draws(12.8, 400, seed=77)
+        hit, n_flag = [], 0
+        for k in range(12):
+            lz, av = rng.uniform(-0.7, 0.4), rng.uniform(0, 2.5)
+            f, lm = H.model_photometry(BANDS9, 0.05, 0.05, M[k], lz, av)
+            f = f[0] * 10 ** (10 - lm[0])
+            e = 0.2 * f * np.array([H.BANDS[b].floor for b in BANDS9])
+            T = pd.DataFrame(dict(band=BANDS9, flux=f + e * rng.standard_normal(9), err_total=e, status="ok", limit=np.nan, fit=True))
+            r = H.fit(T, 0.05, 0.05, dust="calzetti", ir="off", systematics=False, ml_check=False, n_sfh=400)
+            Lr = g.at_logz(lz)[2]
+            true = dict(logm=10.0, av=av, log_sfr=np.log10(frac[k] / 1e8) + 10 - lm[0], log_age_lw=np.log10((M[k] * Lr) @ g.age / (M[k] @ Lr) / 1e9))
+            hit += [r[q + "_p2.5"] <= v <= r[q + "_p97.5"] for q, v in true.items()]
+            n_flag += "few_models" in [x["code"] for x in r["flags"]]
+        self.assertGreater(np.mean(hit), 0.9)
+        self.assertEqual(n_flag, 12)
+
+    def test_distance_from_the_cmb_frame(self):
+        """SYNTHETIC: without z_cmb the photometry's position gives it (toward the CMB apex z_cmb > z_hel); a bare table says that it cannot."""
+        from sncandler import frames
+        M, _, _, _ = H.continuity_draws(13.3, 50, seed=5)
+        T = synthetic_table(BANDS9[2:], 0.01, M[7], -0.2, 0.4, 10.3)
+        kw = dict(systematics=False, ml_check=False, n_sfh=300)
+        bare = H.fit(T, 0.01, **kw)
+        self.assertIn("z_cmb_not_given", [f["code"] for f in bare["flags"]])
+        for ra, dec, sign in ((168.0, -7.0, 1), (348.0, 7.0, -1)):
+            r = H.fit(H.Photometry(T, [], {}, dict(ra=ra, dec=dec)), 0.01, **kw)
+            self.assertAlmostEqual(r["logm_p50"], H.fit(T, 0.01, frames.zcmb(0.01, ra, dec), **kw)["logm_p50"], places=9)
+            self.assertGreater(sign * (r["logm_p50"] - bare["logm_p50"]), 0.09)
+            self.assertNotIn("z_cmb_not_given", [f["code"] for f in r["flags"]])
+
     def test_check_bands_finds_a_bad_band(self):
         """SYNTHETIC: one band 60 % too bright (e.g. a blend in W1) is the one flagged."""
         M, _, _, _ = H.continuity_draws(12.8, 50, seed=5)
@@ -247,6 +362,14 @@ class Infrared(unittest.TestCase):
         self.assertEqual(H.ir_luminosity(wise_rows(10.0, 6.0, 2.0, 3.0), z)["mode"], "upper")             # not detected
         self.assertEqual(H.ir_luminosity(wise_rows(10.0, 6.0, 2.0, 3.0).iloc[2:], z)["mode"], "off")      # no W1
         self.assertEqual(H.ir_luminosity(wise_rows(10.0, 6.0, 1.0, 900.0, err=(0.1, 0.1, 1.0, 20.0)), z)["band"], "wise_w3")   # W4 400 x W3: not used
+
+    def test_image_w4_stands_without_w3(self):
+        """An image W4 (one aperture on the galaxy) counts where W3 was rejected; a forced catalogue W4 does not."""
+        T = wise_rows(1.0, 0.6, 9.0, 30.0, err=(0.01, 0.01, 0.5, 2.0)).assign(source="IMG_unwise-w3w4")
+        T.loc[T.band == "wise_w3", "status"] = "rejected"
+        r = H.ir_luminosity(T, 0.005)
+        self.assertEqual((r["mode"], r["band"]), ("measured", "wise_w4"))
+        self.assertEqual(H.ir_luminosity(T.assign(source="LS_tractor_release_10000"), 0.005)["mode"], "off")
 
     def test_energy_balance_helps_without_uv(self):
         """SYNTHETIC: a dusty star-forming galaxy seen in optical + W1/W2 only; the dust luminosity pins its star formation."""

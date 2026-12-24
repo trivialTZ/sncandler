@@ -27,7 +27,8 @@ Checked (docs/VALIDATION.md, 2026-12-17)
 Conventions
     ids are CID strings exactly as SNANA prints them ('2004ef', not 2004.0); a sim's CIDs are integers as text.
     FITRES 'SN:' rows shorter than VARNAMES are dropped by lightcurves.read_fitres; merge_fits counts them.
-    M0DIF: MUDIF, MUDIFERR, MUREF in mag; bins as written (zHDMIN/zHDMAX, or zMIN/zMAX in old files).
+    M0DIF: MUDIF, MUDIFERR, MUREF in mag; bins as written (zHDMIN/zHDMAX, or zMIN/zMAX in old files).  MUDIF is the
+    distance minus MUREF at the bin's own mean redshift, so two runs compare in MUDIF only with one reference cosmology.
     BBC sign: MU = mB + alpha x1 - beta c - M0 + (host term) - biasCor_mu.  A change in biasCor_mu with all else fixed
     moves MU by MINUS that change.
 """
@@ -40,6 +41,7 @@ import re
 import shlex
 import subprocess
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -53,11 +55,13 @@ CHUNK_LINE = "SNCANDLER_CHUNK"
 
 
 def _text(x):
-    """Text of a path (gz allowed) or the string itself if it holds a newline."""
+    """Text of a path (gz allowed) or the string itself if it holds a newline; a one-line string is a path and must exist."""
     if isinstance(x, Path) or ("\n" not in str(x) and len(str(x)) < 4096 and Path(str(x)).is_file()):
         p = str(x)
         with (gzip.open(p, "rt", errors="replace") if p.endswith(".gz") else open(p, errors="replace")) as f:
             return f.read()
+    if "\n" not in str(x):
+        raise FileNotFoundError(f"no file {str(x)[:200]!r} (text is recognised by its newlines)")
     return str(x)
 
 
@@ -86,10 +90,12 @@ def _code(line):
 
 
 def quote(s):
-    """'text' for a namelist; refuses text holding a quote or whitespace in a path-like value."""
+    """'text' for a namelist; refuses text holding a single quote, and whitespace in a path (text with '/' or '$')."""
     s = str(s)
     if "'" in s:
         raise ValueError(f"{s!r}: holds a single quote")
+    if re.search(r"\s", s) and re.search(r"[/$]", s):
+        raise ValueError(f"{s!r}: whitespace in a path, SNANA splits there")
     return f"'{s}'"
 
 
@@ -152,7 +158,7 @@ def edit_namelist(text, overrides, drop_yaml=False, marker="[sncandler removed]"
     """
     head, body = split_yaml(_text(text))
     ov = {b.upper(): {k.upper(): v for k, v in d.items()} for b, d in (overrides or {}).items()}
-    have = {b for b in read_namelist(body)}
+    have = set(read_namelist(body + "\n"))
     if set(ov) - have:
         raise ValueError(f"blocks {sorted(set(ov) - have)} are not in the namelist")
     vals = {b: {k: (None if v is None else nml_value(v)) for k, v in d.items()} for b, d in ov.items()}
@@ -195,6 +201,8 @@ def split_ids(ids, n_chunks):
     if len(set(ids)) != len(ids):
         d = pd.Series(ids)
         raise ValueError(f"duplicate ids would be fitted twice: {sorted(set(d[d.duplicated()]))[:10]}")
+    if not ids:
+        raise ValueError("no ids: an empty CID list is no selection")
     if any(not i or re.search(r"\s", i) for i in ids):
         raise ValueError("empty id or id with whitespace")
     n = max(1, min(int(n_chunks), len(ids)))
@@ -211,8 +219,10 @@ def prepare_fit(template, workdir, ids, n_chunks=1, data_path=None, version=None
     data_path, version   PRIVATE_DATA_PATH and VERSION_PHOTOMETRY of FITS data; None keeps the template's
     overrides   {'SNLCINP': {...}, 'FITINP': {...}} for every chunk, values as in nml_value
     Each chunk sets TEXTFILE_PREFIX = workdir/out/<name>_cNNN and removes ROOTFILE_OUT, HFILE_OUT and SNCCID_LIST
-    (an explicit list in the template would intersect with the chunk's).  SNCCID_IGNORE stays: merge_fits reports
-    those ids separately.  Paths must not hold whitespace (SNANA splits on it).
+    (an explicit list in the template would intersect with the chunk's; so would SNCID_LIST_FILE in a text run).
+    SNCCID_IGNORE stays: merge_fits reports those ids separately.  Paths must not hold whitespace (SNANA splits on it).
+    Tables, logs and namelists that an earlier run of the same name left in workdir are moved to workdir/old/<time>
+    (plan['moved_aside']): they carry other settings and would be merged as the new result.
     """
     W = Path(workdir).absolute()
     if re.search(r"\s", str(W)):
@@ -224,9 +234,13 @@ def prepare_fit(template, workdir, ids, n_chunks=1, data_path=None, version=None
     if "SNLCINP" not in nl:
         raise ValueError("template has no &SNLCINP block")
     chunks = split_ids(ids, n_chunks)
-    for sub in ("lists", "nml", "out", "logs", "data"):
-        (W / sub).mkdir(parents=True, exist_ok=True)
-    rows = []
+    if kind == "text":
+        if text_dir is None:
+            raise ValueError("kind='text' needs text_dir")
+        for fn in (fn for ch in chunks for fn in ch):
+            if not (Path(text_dir) / fn).exists():
+                raise FileNotFoundError(Path(text_dir) / fn)
+    rows, nmls = [], []                                  # first all texts: what is refused here leaves an earlier run as it is
     for k, ch in enumerate(chunks):
         tag = f"{name}_c{k:03d}"
         ov = {b.upper(): dict(d) for b, d in (overrides or {}).items()}
@@ -234,44 +248,60 @@ def prepare_fit(template, workdir, ids, n_chunks=1, data_path=None, version=None
         s.update(TEXTFILE_PREFIX=quote(W / "out" / tag), ROOTFILE_OUT=None, HFILE_OUT=None, SNCCID_LIST=None)
         row = dict(chunk=k, tag=tag, n=len(ch), nml=str(W / "nml" / f"{tag}.nml"), prefix=str(W / "out" / tag), log=str(W / "logs" / f"{tag}.LOG"))
         if kind == "text":
-            if text_dir is None:
-                raise ValueError("kind='text' needs text_dir")
+            s.update(PRIVATE_DATA_PATH=quote(W / "data"), VERSION_PHOTOMETRY=quote(tag), SNCID_LIST_FILE=None)
+            row["ids_file"] = str(W / "data" / tag / f"{tag}.LIST")
+        else:
+            row["ids_file"] = str(W / "lists" / f"{tag}.cids")
+            if data_path is not None:
+                s["PRIVATE_DATA_PATH"] = quote(data_path)
+            if version is not None:
+                s["VERSION_PHOTOMETRY"] = quote(version)
+            s["SNCID_LIST_FILE"] = quote(row["ids_file"])
+        nmls.append(f"! sncandler.snana {name} chunk {k} ({len(ch)} objects)\n" + edit_namelist(tmpl, ov, drop_yaml=drop_yaml))
+        rows.append(row)
+    for sub in ("lists", "nml", "out", "logs", "data"):
+        (W / sub).mkdir(parents=True, exist_ok=True)
+    aside = _move_aside(W, name)
+    for k, (ch, row, txt) in enumerate(zip(chunks, rows, nmls)):
+        tag = row["tag"]
+        if kind == "text":
             V = W / "data" / tag
             V.mkdir(parents=True, exist_ok=True)
             for f in V.iterdir():
                 f.unlink()
             with open(V / f"{tag}.LIST", "w") as fl:
                 for fn in ch:
-                    src = Path(text_dir) / fn
-                    if not src.exists():
-                        raise FileNotFoundError(src)
-                    os.symlink(src.absolute(), V / fn)
+                    os.symlink((Path(text_dir) / fn).absolute(), V / fn)
                     fl.write((fn[:-3] if fn.endswith(".gz") else fn) + "\n")     # SNANA finds the .gz itself
             readme = sorted(Path(text_dir).glob("*.README"))
             (V / f"{tag}.README").write_text(readme[0].read_text(errors="replace") if readme else
                                              f"DOCUMENTATION:\n  PURPOSE: chunk {k} of {text_dir}\nDOCUMENTATION_END:\n")
-            s.update(PRIVATE_DATA_PATH=quote(W / "data"), VERSION_PHOTOMETRY=quote(tag))
-            row["ids_file"] = str(V / f"{tag}.LIST")
         else:
-            lf = W / "lists" / f"{tag}.cids"
-            lf.write_text("\n".join(ch) + "\n")
-            if data_path is not None:
-                s["PRIVATE_DATA_PATH"] = quote(data_path)
-            if version is not None:
-                s["VERSION_PHOTOMETRY"] = quote(version)
-            s["SNCID_LIST_FILE"] = quote(lf)
-            row["ids_file"] = str(lf)
-        txt = edit_namelist(tmpl, ov, drop_yaml=drop_yaml)
-        Path(row["nml"]).write_text(f"! sncandler.snana {name} chunk {k} ({len(ch)} objects)\n" + txt)
-        rows.append(row)
+            Path(row["ids_file"]).write_text("\n".join(ch) + "\n")
+        Path(row["nml"]).write_text(txt)
     with open(W / "chunks.txt", "w") as f:
         for r in rows:
             f.write(f"{r['tag']} {r['nml']} {r['log']}\n")
     plan = dict(name=name, kind=kind, workdir=str(W), n_ids=sum(len(c) for c in chunks), n_chunks=len(chunks),
                 chunks=rows, overrides=overrides or {}, template=str(template) if "\n" not in str(template) else "<text>",
-                created_utc=_now())
+                created_utc=_now(), moved_aside=aside)
     (W / "plan.json").write_text(json.dumps(plan, indent=1, default=str) + "\n")
     return plan
+
+
+def _move_aside(W, name):
+    """Move the results of an earlier plan of this name to W/old/<time>.  Returns that folder, or None."""
+    pat = re.compile(re.escape(name) + r"_c\d{3,}\.")
+    old = [p for sub in ("out", "logs", "nml") for p in sorted((W / sub).iterdir()) if pat.match(p.name)]
+    if not any(p.parent.name != "nml" for p in old):
+        return None
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    dst = next(d for d in (W / "old" / (stamp + x) for x in ["", *(f"_{i}" for i in range(1, 1000))]) if not d.exists())
+    for p in old + [q for q in [W / "plan.json"] if q.exists()]:
+        to = dst / p.relative_to(W)
+        to.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(p, to)
+    return str(dst)
 
 
 def _plan(plan):
@@ -348,9 +378,10 @@ def job_script(plan, scheduler="slurm", setup="", exe="snlc_fit.exe", walltime="
 def command_script(cmd, path, scheduler="slurm", setup="", cwd=None, log=None, name="snana", walltime="04:00:00", **kw):
     """One batch job running cmd (a list, e.g. sim_command(...)) in cwd, output to log, ending with the SNCANDLER_CHUNK
     line read_log understands.  kw: mem, account, partition, extra as in job_script.  Returns (path, submit command)."""
-    log = str(log or Path(path).with_suffix(".LOG"))
+    path = Path(path).absolute()                         # the job changes folder before it writes the log
+    log = str(Path(log or path.with_suffix(".LOG")).absolute())
     h, _, sub = _header(scheduler, name, walltime, log + ".batch", **kw)
-    body = [setup.strip(), "export OMP_NUM_THREADS=1", f"cd {shlex.quote(str(cwd or Path(path).parent))}", "T0=$(date +%s)",
+    body = [setup.strip(), "export OMP_NUM_THREADS=1", f"cd {shlex.quote(str(Path(cwd or path.parent).absolute()))}", "T0=$(date +%s)",
             " ".join(shlex.quote(str(c)) for c in cmd) + f" > {shlex.quote(log)} 2>&1", "RC=$?",
             f'echo "{CHUNK_LINE} {name} rc=$RC sec=$(( $(date +%s) - T0 ))" >> {shlex.quote(log)}', "exit $RC"]
     return _write_script(path, h, body, sub)
@@ -388,44 +419,75 @@ def _fitres_lines(path):
     return head, names, rows, short
 
 
+def _snid(path):
+    """SNID in the header of a text light curve (gz allowed): what SNANA prints as CID.  None if there is none."""
+    p = next((q for q in (Path(path), Path(str(path) + ".gz")) if q.exists()), None)
+    if p is None:
+        return None
+    with (gzip.open(p, "rt", errors="replace") if p.name.endswith(".gz") else open(p, errors="replace")) as f:
+        for ln in f:
+            m = re.match(r"\s*SNID:\s*(\S+)", ln)
+            if m or ln.startswith("OBS:"):
+                return m.group(1) if m else None
+    return None
+
+
 def merge_fits(plan, out=None, expect=None):
     """Join the chunk FITRES tables and check that nothing was lost.  Returns (table, report).
 
     report: ok, problems (chunk failures, header or SNANA-version mismatch, short rows, duplicated ids, ids that were
     not asked for), missing (asked for, absent: SNANA cuts are a legitimate reason, read them), ignored (missing ids
-    the namelist's SNCCID_IGNORE names), chunks (one row each: n asked, CUTSTAT CID, fitted, rows, rc, graceful).
+    the namelist's SNCCID_IGNORE names), chunks (one row each: n asked, CUTSTAT CID, fitted, rows, rc, graceful),
+    ids_checked (False when a text run has files whose SNID is not known: then missing holds only those that are, and
+    fewer rows than files are a problem).
+    A table older than its namelist belongs to an earlier plan and is left out.  Chunks with different VARNAMES are joined
+    by column name, on the columns that all have.
     out: path of the merged text table (header comments of the first chunk, one VARNAMES, all SN rows).
-    expect: ids you meant to fit, default all ids of the plan.
+    expect: ids you meant to fit, default all ids of the plan (text runs: the SNID in each light-curve file).
     """
     P = _plan(plan)
-    rows, problems, all_rows, head0, names0, ids = [], [], [], None, None, []
+    rows, problems, parts, head0, ids, n_unknown = [], [], [], None, [], 0
     for r in P["chunks"]:
-        asked = [s.strip() for s in Path(r["ids_file"]).read_text().split() if s.strip()]
-        ids += asked
+        lf = Path(r["ids_file"])
+        asked = [s.strip() for s in lf.read_text().split() if s.strip()]
+        cids = asked if P["kind"] == "fits" else [_snid(lf.parent / fn) for fn in asked]
+        n_unknown += cids.count(None)
+        ids += [i for i in cids if i is not None]
         lg = read_log(r["log"])
         f = next((Path(r["prefix"] + s) for s in (".FITRES.TEXT", ".FITRES.TEXT.gz", ".FITRES") if Path(r["prefix"] + s).exists()), None)
         row = dict(chunk=r["chunk"], tag=r["tag"], n_asked=len(asked), **{k: lg[k] for k in ("rc", "graceful", "fatal", "n_cid", "n_fitted")}, n_rows=None)
         if f is None:
             problems.append(f"{r['tag']}: no FITRES table")
+        elif Path(r["nml"]).exists() and f.stat().st_mtime < Path(r["nml"]).stat().st_mtime:
+            problems.append(f"{r['tag']}: the FITRES table is older than its namelist (an earlier plan?) and is left out")
         else:
             head, names, lines, short = _fitres_lines(f)
             row["n_rows"] = len(lines)
             ver = next((h.split(":", 1)[1].strip() for h in head if h.startswith("# SNANA_VERSION")), None)
             row["snana_version"] = ver
-            if names0 is None:
-                head0, names0 = head, names
-            elif names is not None and names != names0:
-                problems.append(f"{r['tag']}: VARNAMES differ from the first chunk")
+            head0 = head if head0 is None else head0
+            if names is None and lines:
+                problems.append(f"{r['tag']}: no VARNAMES line; its {len(lines)} rows are left out")
+            elif names is not None:
+                parts.append((r["tag"], names, lines))
             if short:
                 problems.append(f"{r['tag']}: {short} SN rows shorter than VARNAMES")
             if lg["n_fitted"] is not None and lg["n_fitted"] != len(lines):
                 problems.append(f"{r['tag']}: log says {lg['n_fitted']} fitted, table has {len(lines)} rows")
-            all_rows += lines
         if not lg["log_found"]:
             problems.append(f"{r['tag']}: no log")
         elif lg["rc"] not in (0, None) or lg["fatal"] or not lg["graceful"]:
             problems.append(f"{r['tag']}: rc={lg['rc']} graceful={lg['graceful']} fatal={lg['fatal']}")
         rows.append(row)
+    names0 = parts[0][1] if parts else None
+    odd = [tag for tag, names, _ in parts if names != names0]
+    if odd:                                              # by name, never by position
+        keep = [n for n in names0 if all(n in names for _, names, _ in parts)]
+        gone = sorted({n for _, names, _ in parts for n in names} - set(keep))
+        problems.append(f"{', '.join(odd[:5])}: VARNAMES differ from the first chunk; joined by name" + (f", without {gone}" if gone else ""))
+        parts = [(tag, keep, [_pick(ln, names, keep) for ln in lines]) for tag, names, lines in parts]
+        names0 = keep
+    all_rows = [ln for _, _, lines in parts for ln in lines]
     ch = pd.DataFrame(rows)
     vers = set(ch.get("snana_version", pd.Series(dtype=object)).dropna())
     if len(vers) > 1:
@@ -433,10 +495,13 @@ def merge_fits(plan, out=None, expect=None):
     got = [ln.split()[1] for ln in all_rows if len(ln.split()) > 1]
     s = pd.Series(got, dtype=object)
     dup = sorted(set(s[s.duplicated()]))
-    by_id = expect is not None or P["kind"] == "fits"         # text runs list file names, not CIDs
+    checked = expect is not None or not n_unknown
     exp = [str(i) for i in (ids if expect is None else expect)]
-    missing = sorted(set(exp) - set(got)) if by_id else []
-    unexpected = sorted(set(got) - set(exp)) if by_id else []
+    n_exp = len(exp) + (0 if checked else n_unknown)
+    missing = sorted(set(exp) - set(got))
+    unexpected = sorted(set(got) - set(exp)) if checked else []
+    if not checked and len(got) != n_exp:
+        problems.append(f"text run: {n_exp} files gave {len(got)} rows, and {n_unknown} files hold no SNID, so not every lost supernova has a name; give expect")
     if dup:
         problems.append(f"{len(dup)} ids appear twice: {dup[:5]}")
     if unexpected:
@@ -453,9 +518,15 @@ def merge_fits(plan, out=None, expect=None):
             fo.writelines(all_rows)
     text = "".join([" ".join(names0 or ["VARNAMES:"]) + "\n"] + all_rows)
     table = _read_fitres_text(text) if names0 else pd.DataFrame()
-    rep = dict(ok=not problems, problems=problems, n_expected=len(exp), n_rows=len(got), missing=[m for m in missing if m not in ign],
-               ignored=[m for m in missing if m in ign], unexpected=unexpected, duplicated=dup, chunks=ch, merged_at=_now())
+    rep = dict(ok=not problems, problems=problems, n_expected=n_exp, n_rows=len(got), missing=[m for m in missing if m not in ign],
+               ignored=[m for m in missing if m in ign], unexpected=unexpected, duplicated=dup, ids_checked=checked, chunks=ch, merged_at=_now())
     return table, rep
+
+
+def _pick(line, names, keep):
+    """An SN row cut to the columns in keep; a short row, whose missing column is not known, becomes its id only."""
+    w = line.split()
+    return " ".join([w[names.index(n)] for n in keep] if len(w) >= len(names) else w[:2]) + "\n"
 
 
 def _fitres(x):
@@ -477,7 +548,8 @@ def _read_fitres_text(text):
 
 # ------------------------------------------------------------------ BBC / SALT2mu output
 def read_m0dif(path, min_nfit=3):
-    """SALT2mu .M0DIF -> table (columns as written, plus zlo, zhi, ok) with attrs['header'] = {REF/FIT name: value}.
+    """SALT2mu .M0DIF -> table (columns as written, plus zlo, zhi, ok) with attrs['header'] = {REF/FIT name: (value, error)}.
+    A blinded run states its reference as a formula ('0.6850 + 0.0600*cos(23434.0)'): that text is then the value.
 
     ok = NFIT >= min_nfit, finite, 0 < MUDIFERR < 10 and |MUDIF| < 10 (empty bins carry placeholders).  Refuses two
     VARNAMES lines, a ROW of the wrong length, missing columns and overlapping or unordered bins.
@@ -494,9 +566,10 @@ def read_m0dif(path, min_nfit=3):
                 raise ValueError(f"malformed ROW line: {ln.strip()!r}")
             rows.append(f)
         elif ln.startswith("#"):
-            m = re.match(r"#\s+(REF|FIT)\s+(\S+):\s*([-+0-9.eE]+)(?:\s*\+-\s*([-+0-9.eE]+))?", ln)
+            m = re.match(r"#\s+(REF|FIT)\s+([^\s:]+)\s*:\s*(\S.*?)\s*$", ln)
             if m:
-                hdr[f"{m.group(1)} {m.group(2)}"] = (float(m.group(3)), float(m.group(4)) if m.group(4) else None)
+                v = re.fullmatch(r"([-+]?[0-9.]+(?:[eE][-+]?\d+)?)(?:\s*\+-\s*([-+]?[0-9.]+(?:[eE][-+]?\d+)?))?", m.group(3))
+                hdr[f"{m.group(1)} {m.group(2)}"] = (float(v.group(1)), float(v.group(2)) if v.group(2) else None) if v else (m.group(3), None)
     if names is None:
         raise ValueError("no VARNAMES")
     t = pd.DataFrame(rows, columns=names).apply(pd.to_numeric, errors="coerce")
@@ -527,9 +600,12 @@ def _bins(t, sel):
 
 def m0dif_contrast(ref, near, far):
     """Fixed weights q: inverse-variance means of the far bins minus the near bins, weights from ref (ref's errors only).
-    near, far: slice of bin positions or (zmin, zmax), bins wholly inside.  Refuses a chosen bin that is not ok."""
+    near, far: slice of bin positions or (zmin, zmax), bins wholly inside.  Refuses a chosen bin that is not ok or is on
+    both sides."""
     t = read_m0dif(ref) if not isinstance(ref, pd.DataFrame) else ref
     q = np.zeros(len(t))
+    if (_bins(t, near) & _bins(t, far)).any():
+        raise ValueError("a bin is in both near and far")
     for sign, sel in ((-1, near), (1, far)):
         k = _bins(t, sel)
         if not k.any() or not t.ok[k].all():
@@ -539,25 +615,58 @@ def m0dif_contrast(ref, near, far):
     return q
 
 
+def _same_z(o, n):
+    """Bins whose mean redshifts agree so well that MUREF of one cosmology moves by less than 0.5 mmag (d mu = 2.2 dz / z);
+    None without a redshift column."""
+    z = next((c for c in ("zHD", "z") if c in o and c in n), None)
+    return None if z is None else (2.5 * np.abs(o[z] - n[z]) / o[z].abs() <= 5e-4).to_numpy()
+
+
+def _other_reference(o, n, ok):
+    """'' when both runs state one reference cosmology or show the same MUREF, 'not stated' when nothing tells, else what
+    differs.  With a different reference MUREF differs at the same mean redshift."""
+    a, b = [{k.replace("Omega_L", "Omega_DE"): v[0] for k, v in x.attrs.get("header", {}).items() if k.startswith("REF ")} for x in (o, n)]    # one parameter, two spellings
+    both = sorted(a.keys() & b.keys())
+    bad = [f"{k} {a[k]} / {b[k]}" for k in both if (a[k] != b[k] if str in (type(a[k]), type(b[k])) else abs(a[k] - b[k]) > 1e-6)]
+    if bad:
+        return ", ".join(bad)
+    same = _same_z(o, n)
+    if same is not None and "MUREF" in o and "MUREF" in n:
+        d = np.abs(o.MUREF - n.MUREF).to_numpy(float)[ok & same]
+        if len(d):
+            return f"MUREF by up to {d.max():.4f} mag at the same redshift" if d.max() > 0.003 else ""
+    return "" if both else "not stated"
+
+
 def compare_m0dif(old, new, ref=None, near=None, far=None, min_nfit=3, atol_edges=5.2e-6):
     """new minus old per bin (mmag) and, with near and far, the fixed contrast delta_q_mmag = 1000 q.(new - old)
     with q from ref (default old).  Bins must agree to atol_edges.  The two MUDIFERR columns do NOT give the error
-    of a difference of fits to shared supernovae: resample hosts and rerun for that."""
+    of a difference of fits to shared supernovae: resample hosts and rerun for that.
+    MUDIF is relative to the run's own reference cosmology.  If the two differ (header REF values, or MUREF at the same
+    redshift), MUDIF + MUREF is compared where the bins' mean redshifts agree, and ValueError is raised where they do
+    not (MUREF then differs for that reason too).  reference: 'same', 'not stated' or what was done."""
     o, n = [read_m0dif(x, min_nfit) if not isinstance(x, pd.DataFrame) else x for x in (old, new)]
     r = o if ref is None else (read_m0dif(ref, min_nfit) if not isinstance(ref, pd.DataFrame) else ref)
     for x in (o, n):
         if len(x) != len(r) or np.max(np.abs(np.r_[x.zlo - r.zlo, x.zhi - r.zhi])) > atol_edges:
             raise ValueError("bin edges differ")
     ok = (o.ok & n.ok).to_numpy()
+    other, (mo, mn) = _other_reference(o, n, ok), (o.MUDIF.to_numpy(float), n.MUDIF.to_numpy(float))
+    if other and other != "not stated":
+        same = _same_z(o, n)
+        if "MUREF" not in o or "MUREF" not in n or same is None or not same[ok].all():
+            raise ValueError(f"the runs have different reference cosmologies ({other}), and without MUREF at the same mean redshifts MUDIF cannot be compared: run both with one reference")
+        mo, mn = mo + o.MUREF.to_numpy(float), mn + n.MUREF.to_numpy(float)
+        other = f"different ({other}): MUDIF + MUREF compared"
     tab = pd.DataFrame(dict(zlo=r.zlo, zhi=r.zhi, nfit_old=o.NFIT, nfit_new=n.NFIT, ok=ok,
-                            delta_mmag=np.where(ok, 1000 * (n.MUDIF - o.MUDIF), np.nan)))
-    out = dict(table=tab, old_count=int(o.NFIT.sum()), new_count=int(n.NFIT.sum()))
+                            delta_mmag=np.where(ok, 1000 * (mn - mo), np.nan)))
+    out = dict(table=tab, old_count=int(o.NFIT.sum()), new_count=int(n.NFIT.sum()), reference=other or "same")
     if near is not None or far is not None:
         q = m0dif_contrast(r, near, far)
         k = q != 0
         if not ok[k].all():
             raise ValueError("contrast contains a bin with inadequate support")
-        out.update(contrast=q, delta_q_mmag=float(1000 * (q[k] @ n.MUDIF.to_numpy(float)[k]) - 1000 * (q[k] @ o.MUDIF.to_numpy(float)[k])))
+        out.update(contrast=q, delta_q_mmag=float(1000 * (q[k] @ mn[k]) - 1000 * (q[k] @ mo[k])))
     return out
 
 
@@ -601,8 +710,8 @@ def compare_fitres(a, b, on="CID", all_columns=False, atol=0.0):
     outlier fractions; the same inside |x1| < 3, |c| < .3 of the reference), plus n_dup_ours / n_dup_ref (dropped
     after the first: match on ('CID', 'IDSURVEY') when ids repeat across surveys).
     all_columns: summary['columns'] has, for every shared column, the rows that differ by more than atol (text: !=)
-    and the largest |delta|; 'identical_shared' (every shared row equal) and 'identical' (also the same ids): the test
-    that a chunked fit is identical to a one-piece fit.
+    and the largest |delta|; 'identical_shared' (every shared row equal) and 'identical' (also the same ids, none of
+    them twice): the test that a chunked fit is identical to a one-piece fit.
     rows: one row per shared id with a, b and delta of each compared column.
     """
     A, B = _fitres(a), _fitres(b)
@@ -649,7 +758,7 @@ def compare_fitres(a, b, on="CID", all_columns=False, atol=0.0):
     if all_columns:
         rec["columns"] = pd.DataFrame(crow, columns=["column", "n_differ", "max_abs"])
         rec["identical_shared"] = bool(not rec["columns"].n_differ.any())
-        rec["identical"] = bool(rec["n_only_ours"] == rec["n_only_ref"] == 0 and rec["identical_shared"])
+        rec["identical"] = bool(rec["n_only_ours"] == rec["n_only_ref"] == da == db == 0 and rec["identical_shared"])
     return rec, rows
 
 
@@ -660,8 +769,8 @@ SIM_REPEATABLE = ("CUTWIN_SNRMAX", "CUTWIN_SNRMAX2", "GENOPT", "GENOPT_GLOBAL", 
 
 
 def read_sim_input(text):
-    """[(key, value, line number)] of top-level 'KEY: value' lines (comments after '#' removed; repeats kept).
-    Lines inside DOCUMENTATION blocks are skipped."""
+    """[(key, value, line number)] of the 'KEY: value' lines (comments after '#' removed; repeats kept).  snlc_sim reads
+    words, so an indented key counts.  Lines inside DOCUMENTATION blocks are skipped."""
     out, doc = [], False
     for i, ln in enumerate(_text(text).split("\n")):
         s = ln.split("#", 1)[0].rstrip()
@@ -671,7 +780,7 @@ def read_sim_input(text):
             doc = not s.strip().startswith("DOCUMENTATION_END:")
             continue
         m = re.match(r"^([A-Za-z_][\w\-\(\)\[\]]*):(\s.*|)$", s.strip())
-        if m and not s.startswith((" ", "\t")):
+        if m:
             out.append((m.group(1), m.group(2).strip(), i))
     return out
 
@@ -766,8 +875,11 @@ def sim_command(input_file, overrides=None, exe="snlc_sim.exe"):
 # ------------------------------------------------------------------ GENPDF population files
 def asym_gauss_map(var, lo, hi, step, peak, sig_lo, sig_hi):
     """One-dimensional map of an asymmetric Gaussian, PROB = exp(-(x - peak)^2 / 2 sig^2) with sig_lo below the peak
-    and sig_hi above; the grid lo, lo + step, ..., hi is rounded to 10 decimals so SNANA sees uniform bins."""
+    and sig_hi above; the grid lo, lo + step, ..., hi is rounded to 10 decimals so SNANA sees uniform bins.  ValueError
+    if step does not divide hi - lo."""
     n = int(round((hi - lo) / step)) + 1
+    if n < 2 or abs((n - 1) * step - (hi - lo)) > 1e-6 * step:
+        raise ValueError(f"step {step} does not divide {lo} to {hi}")
     x = np.round(lo + step * np.arange(n), 10)
     s = np.where(x < peak, sig_lo, sig_hi)
     return pd.DataFrame({var: x, "PROB": np.exp(-0.5 * ((x - peak) / s) ** 2)})
@@ -821,7 +933,7 @@ def read_genpdf(path):
         elif s.startswith("PDF:") and cur is not None:
             cur[1].append([float(x) for x in s.split()[1:len(cur[0]) + 1]])
         elif not s:
-            cur = None
+            cur = None if cur is not None and cur[1] else cur      # as in check_genpdf: a blank line ends a map once it has rows
         elif ":" in s:
             k, v = s.split(":", 1)
             keys[k.strip()] = v.strip()
@@ -898,7 +1010,8 @@ def check_genpdf(text):
 
 def population_check(draws, pdf_map, placeholder=-9.0):
     """Do simulated values follow a one-dimensional GENPDF map (columns var, PROB)?  Kolmogorov-Smirnov against the
-    map's CDF with PROB linear between nodes.  Values equal to placeholder are dropped and counted: SIMGEN_DUMPALL
+    map's CDF with PROB linear between nodes (so the CDF is quadratic in each bin; mean and SD are exact too, checked
+    against numerical integration on maps of 3 to 13 nodes).  Values equal to placeholder are dropped and counted: SIMGEN_DUMPALL
     writes -9 for events rejected before the parameter was drawn.  Use DUMPALL (every generated event), not the
     written events, which carry the survey selection."""
     from scipy import stats
@@ -906,15 +1019,22 @@ def population_check(draws, pdf_map, placeholder=-9.0):
     bad = np.isclose(v, placeholder) | ~np.isfinite(v)
     v = v[~bad]
     x, pr = pdf_map.iloc[:, 0].to_numpy(float), pdf_map.PROB.to_numpy(float)
-    c = np.r_[0, np.cumsum(0.5 * (pr[1:] + pr[:-1]) * np.diff(x))]
-    c /= c[-1]
-    xm = np.r_[x, x[-1]]
-    trap = lambda y: float(np.sum(0.5 * (y[1:] + y[:-1]) * np.diff(x)))
-    pdf_mean = trap(x * pr) / trap(pr)
-    pdf_sd = float(np.sqrt(trap((x - pdf_mean) ** 2 * pr) / trap(pr)))
-    ks = stats.kstest(v, lambda q: np.interp(q, x, c))
+    o = np.argsort(x, kind="stable")
+    x, pr = x[o], pr[o]
+    h, a, b = np.diff(x), pr[:-1], pr[1:]
+    c = np.r_[0, np.cumsum(0.5 * (a + b) * h)]
+
+    def cdf(q):
+        q = np.clip(q, x[0], x[-1])
+        i = np.clip(np.searchsorted(x, q, side="right") - 1, 0, len(h) - 1)
+        u = q - x[i]
+        return (c[i] + a[i] * u + 0.5 * (b[i] - a[i]) / h[i] * u ** 2) / c[-1]
+    pdf_mean = float(np.sum(h / 6 * (x[:-1] * (2 * a + b) + x[1:] * (a + 2 * b))) / c[-1])
+    lo, hi = x[:-1] - pdf_mean, x[1:] - pdf_mean
+    pdf_sd = float(np.sqrt(np.sum(h / 12 * (a * (3 * lo ** 2 + 2 * lo * hi + hi ** 2) + b * (lo ** 2 + 2 * lo * hi + 3 * hi ** 2))) / c[-1]))
+    ks = stats.kstest(v, cdf)
     return dict(n=int(len(v)), n_placeholder=int(bad.sum()), mean=float(v.mean()), sd=float(v.std(ddof=1)), pdf_mean=pdf_mean, pdf_sd=pdf_sd,
-                ks_D=float(ks.statistic), ks_p=float(ks.pvalue), outside_map=int(((v < x[0]) | (v > xm[-1])).sum()))
+                ks_D=float(ks.statistic), ks_p=float(ks.pvalue), outside_map=int(((v < x[0]) | (v > x[-1])).sum()))
 
 
 # ------------------------------------------------------------------ simulation truth
@@ -938,16 +1058,31 @@ def read_sim_truth(path, prefix="SIM_"):
     return t[["CID"] + sim] if sim else t
 
 
+_HEAD_NAME = {"SIM_x1": "SIM_SALT2x1", "SIM_c": "SIM_SALT2c", "SIM_mB": "SIM_SALT2mB", "SIM_ZCMB": "SIM_REDSHIFT_CMB"}      # FITRES name: HEAD-file name
+
+
 def truth_residuals(fitres, truth=None, pairs=(("x1", "SIM_x1"), ("c", "SIM_c"), ("mB", "SIM_mB"), ("PKMJD", "SIM_PEAKMJD"), ("zHD", "SIM_ZCMB"))):
     """Fitted minus true for each pair present.  Returns (rows, summary) with median, NMAD and, where an ERR column
-    exists, the pull mean and SD.  truth: a read_sim_truth table to join on CID, if the FITRES lacks SIM_ columns.
+    exists, the pull mean and SD.  truth: a read_sim_truth table to join on CID, if the FITRES lacks SIM_ columns; its
+    names may be those of a FITRES (SIM_x1) or of HEAD files (SIM_SALT2x1).  ValueError if a fitted CID has two truths.
+    rows.attrs: n_no_truth (fits without a truth row, left out with a warning) and pairs_skipped (fitted, no truth column).
     mB: SNANA's SIM_mB uses the same 10.635 - 2.5 log10(x0) convention as the fit only for SALT2/SALT3 sims."""
     t = _fitres(fitres)
     t["CID"] = t["CID"].astype(str).str.strip()
+    n_no = 0
     if truth is not None:
-        tr = truth if isinstance(truth, pd.DataFrame) else read_sim_truth(truth)
+        tr = (truth if isinstance(truth, pd.DataFrame) else read_sim_truth(truth)).copy()
+        tr["CID"] = tr["CID"].astype(str).str.strip()
+        tr = tr[tr.CID.isin(t.CID)]                      # events that were never fitted may repeat a number
+        if tr.CID.duplicated().any():
+            raise ValueError(f"{int(tr.CID.duplicated().sum())} CIDs are in the truth twice, e.g. {tr.CID[tr.CID.duplicated()].iloc[0]}: join one simulation at a time")
+        n_no = int((~t.CID.isin(tr.CID)).sum())
+        if n_no:
+            warnings.warn(f"{n_no} of {len(t)} fits have no truth row and are left out")
         t = t.drop(columns=[c for c in tr.columns if c != "CID" and c in t]).merge(tr, on="CID", how="inner")
     rows, summ = pd.DataFrame({"CID": t.CID}), {}
+    pairs = [(f, s if s in t else _HEAD_NAME.get(s, s)) for f, s in pairs]
+    rows.attrs.update(n_no_truth=n_no, pairs_skipped=[f for f, s in pairs if f in t and s not in t])
     for f, s in pairs:
         if f in t and s in t:
             d = t[f].to_numpy(float) - t[s].to_numpy(float)

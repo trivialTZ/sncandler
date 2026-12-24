@@ -5,7 +5,7 @@ tests check the machinery (weights, light / mass weighting, errors, verdicts, re
 import importlib.util, os, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-import numpy as np, pandas as pd
+import numpy as np
 from sncandler import starpop as SP, hostspec as H
 
 HAVE_PPXF = importlib.util.find_spec("ppxf") is not None

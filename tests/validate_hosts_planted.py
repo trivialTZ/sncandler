@@ -19,12 +19,19 @@ Evidence versions, all from one set of replies:
   no_spectrum   every redshift within the host's extent at the host's z removed             redshift: template, none
   unseen        the host removed from every catalogue (DESI hosts only): right = no host     redshift: template, none
   random        random positions (no planted host; the true host is below every catalogue)  redshift: template, none
+Pairs: two planted DESI hosts of the same half at z .03-.3 side by side.  The rows of the second in every table are moved to 0.7-5
+half-light radii (at least 2.5") from the first; half of them also to its redshift (150 km/s scatter), the others lie behind it.  The host
+is drawn by the rate among the galaxies at the redshift, the position as above, and kept if each galaxy holds at least 2 % of the light there.
+  pair          every spectrum in place                                                     redshift: host, none (if both are at it)
+  pair_hidden   each of the two galaxies loses its spectrum with chance 1/2                 redshift: template
 Halves: 'choose' (settings and the probability fit) and 'quote' (the numbers to quote), drawn once with the seed.
 
 Usage (from the package folder; OUT defaults to ./planted_hosts):
   python tests/validate_hosts_planted.py sample [OUT]          draw hosts and positions (about 60 archive queries)
   python tests/validate_hosts_planted.py fetch  [OUT] [WORKERS] [reverse]  gather the replies for every position (cached; resumable)
   python tests/validate_hosts_planted.py score  [OUT] [RULES]   decide every version offline -> OUT/decisions_<RULES>.csv
+  python tests/validate_hosts_planted.py pairs  [OUT] [RULES] [WORKERS] [SPREAD]  plant in pairs, from the same replies, and decide
+                                              -> OUT/pairs_<RULES>.csv; SPREAD 2 doubles how far the light may differ from the catalogue
   python tests/validate_hosts_planted.py fit    [OUT] [RULES]   fit hosts.MODEL on the 'choose' half; reliability on 'quote'
   python tests/validate_hosts_planted.py report [OUT] [RULES]   tables by class, redshift, mass, distance, version
 """
@@ -40,6 +47,7 @@ SEED = 20261217
 A_RATE, B_RATE = 5.3e-14, 3.9e-4
 ZBINS = [(0.01, 0.03), (0.03, 0.06), (0.06, 0.1), (0.1, 0.2), (0.2, 0.3), (0.3, 0.45), (0.45, 0.6), (0.6, 0.8), (0.8, 1.0)]
 N_DESI, N_SGA, N_MRS, N_RANDOM, N_RANDOM_LOW = 70, 110, 70, 150, 30
+N_NEIGHBOURS, N_PER_PAIR, W_PAIR = 24, 3, 0.05        # pairs per host, positions per pair, weight of a pair decision in the fit (they are rare)
 
 
 def sfms(logm, z):
@@ -99,10 +107,11 @@ def xsc_shapes(t):
     return t.merge(x.rename(columns={"designation": "ID"}), on="ID", how="left")
 
 
-def plant(a, q, pa_rad, n, ra0, dec0, rng):
-    """One position following a Sersic light profile: (ra, dec, x in units of a)."""
-    a, q, pa = a * 10 ** rng.normal(0, 0.1), float(np.clip(q * 10 ** rng.normal(0, 0.05), 0.1, 1.0)), pa_rad + np.radians(rng.normal(0, 10))
-    if rng.random() < 0.1:
+def plant(a, q, pa_rad, n, ra0, dec0, rng, spread=1.0):
+    """One position following a Sersic light profile: (ra, dec).  spread scales how far the real light may differ from the catalogue."""
+    a, q, pa = (a * 10 ** rng.normal(0, 0.1 * spread), float(np.clip(q * 10 ** rng.normal(0, 0.05 * spread), 0.1, 1.0)),
+                pa_rad + np.radians(rng.normal(0, 10 * spread)))
+    if rng.random() < 0.1 * spread:
         a, n = 2.5 * a, 1.0
     n = float(np.clip(n, 0.5, 4.0))
     bn = 2 * n - 1 / 3 + 4 / (405 * n)
@@ -329,10 +338,117 @@ def stage_score(out, names, workers=4):
         print(f"{n}: {len(g)} decisions; errors {int((g.version == 'error').sum())}")
 
 
+# ------------------------------------------------------------------ pairs
+def light_of(r, ra, dec):
+    """Catalogue light of a planted host at a position (r flux per arcsec^2)."""
+    x = sky.ellipse_radius(*sky.offsets(ra, dec, r["host_ra"], r["host_dec"]), r["a_half"], r["q"], r["pa"])
+    return float(sky.sersic_light(10 ** (-0.4 * (r["rmag"] - 22.5)), max(r["a_half"], 0.3), r["q"], r["n"], x))
+
+
+def side_by_side(T, a, rows, b, new):
+    """Tables of a's field with the rows of galaxy b moved to where `new` (b at its new place and redshift) is.  fracflux, the light of
+    neighbours inside each profile, grows by the light of one galaxy at the centre of the other."""
+    T = {k: v for k, v in T.items() if k not in ("radii", "ls_centres")}
+    for k, t in rows.items():
+        t = t.assign(ra=t.ra.astype(float) + new["host_ra"] - b["host_ra"], dec=t.dec.astype(float) + new["host_dec"] - b["host_dec"])
+        for c in ("z", "z_spec", "z_phot_l95", "z_phot_median", "z_phot_u95"):
+            if c in t:
+                v = pd.to_numeric(t[c], errors="coerce")
+                t[c] = v.where(~(v > 0), v + new["z"] - b["z"])
+        T[k] = pd.concat([T[k], t], ignore_index=True) if Q._rows(T.get(k)) else t.reset_index(drop=True)
+    for g, o in ((a, new), (new, a)):
+        j = int(np.argmin(sky.separation(g["host_ra"], g["host_dec"], T["ls"].ra.to_numpy(float), T["ls"].dec.to_numpy(float))))
+        more = light_of(o, g["host_ra"], g["host_dec"]) * 2 * np.pi * g["a_half"] ** 2 * g["q"] / 10 ** (-0.4 * (g["rmag"] - 22.5))
+        for c in ("fracflux_r", "fracflux_z"):
+            if c in T["ls"]:
+                T["ls"].loc[j, c] = float(T["ls"].loc[j, c]) + more
+    return T
+
+
+def host_rows(r):
+    """The rows of a planted host in every table of its field, or None if it is no clean host with a source and a spectrum."""
+    T, _ = gather_case(r)
+    if truth_flag(T, r):
+        return None
+    rows = {k: T[k][sky.separation(r["host_ra"], r["host_dec"], T[k].ra.to_numpy(float), T[k].dec.to_numpy(float)) <= rad]
+            for k, rad in (("ls", 0.5), ("ps1", 1.5), ("sdss", 1.5), ("desi", 1.5), ("ned", 3.0), ("glade", 3.0)) if Q._rows(T.get(k))}
+    return rows if len(rows.get("ls", ())) == 1 and len(rows.get("desi", ())) else None
+
+
+def pair_case(args):
+    a, others, names, spread = args
+    rng = np.random.default_rng([SEED, int(a["case"][1:]), int(10 * spread)])
+    T0, _ = gather_case(a)
+    near = [b for b in others if abs(b[0]["z"] - a["z"]) < 0.15 * a["z"] + 0.003]
+    far = [b for b in others if b[0]["z"] > a["z"] + 0.03]
+    rate = lambda r: A_RATE * 10 ** r["logm"] + B_RATE * 10 ** r["logsfr"]      # noqa: E731
+    out = []
+    for k in range(N_NEIGHBOURS):
+        same = k % 2 == 0
+        if not (near if same else far):
+            continue
+        b, rows = (near if same else far)[rng.integers(len(near if same else far))]
+        x, t = rng.uniform(0.7, 5.0), rng.uniform(0, 2 * np.pi)
+        u, v = x * a["a_half"] * np.cos(t), x * a["a_half"] * a["q"] * np.sin(t)
+        dx, dy = u * np.sin(a["pa"]) - v * np.cos(a["pa"]), u * np.cos(a["pa"]) + v * np.sin(a["pa"])
+        new = dict(b, host_ra=a["host_ra"] + dx / 3600 / np.cos(np.radians(a["host_dec"])), host_dec=a["host_dec"] + dy / 3600,
+                   z=a["z"] + rng.normal(0, 5e-4) if same else b["z"])
+        xb = float(sky.ellipse_radius(dx, dy, b["a_half"], b["q"], b["pa"]))
+        if not 2.5 < np.hypot(dx, dy) < 35 or (x <= 2 and b["rmag"] > a["rmag"] + 2.5) or (xb <= 2 and a["rmag"] > b["rmag"] + 2.5):
+            continue                            # one source, or a piece of a ten times brighter one, to the catalogues
+        T = side_by_side(T0, a, rows, b, new)
+        kept = 0
+        for _ in range(60):
+            h = new if same and rng.random() < rate(new) / (rate(new) + rate(a)) else a
+            ra, dec = plant(h["a_half"], h["q"], h["pa"], h["n"], h["host_ra"], h["host_dec"], rng, spread)
+            la, lb = light_of(a, ra, dec), light_of(new, ra, dec)
+            if min(la, lb) < 0.02 * (la + lb):
+                continue
+            Th = T
+            for g in (a, new):
+                if rng.random() < 0.5:
+                    Th = mutate(Th, g, "no_spectrum")
+            zt = abs(a["z"] + rng.normal(0, 0.005))
+            for version, zm, z, ze, Tv in (("pair", "host", a["z"], 1e-3, T), ("pair", "none", np.nan, np.nan, T), ("pair_hidden", "template", zt, 0.005, Th)):
+                if zm == "none" and not same:
+                    continue
+                for name in names:
+                    d = Q.decide_tables(ra, dec, z, Tv, ze, rules=rules_of(name))
+                    s = float(sky.separation(d.host.ra, d.host.dec, h["host_ra"], h["host_dec"])) if d.host is not None else np.nan
+                    out.append(dict(rules=name, case=a["case"], half=a["half"], pair=k, same=same, version=version, zmode=zm, z=a["z"], z_tmpl=zt, ra=ra, dec=dec, klass=d.klass,
+                                    p_host=d.p_host, p_none=d.p_none, named_ra=d.host.ra if d.host is not None else np.nan, named_sep_true=s, truth="catalogued",
+                                    right=bool(s <= extent(h)), other_light_share=d.other_light_share, **{f"f_{k}": v for k, v in d.evidence.items()}))
+            kept += 1
+            if kept == N_PER_PAIR:
+                break
+    return out
+
+
+def stage_pairs(out, names, workers=4, spread=1.0):
+    P = pd.read_csv(out / "planted.csv", dtype={"host_id": str})
+    done = {json.loads(x)["case"] for x in open(out / "fetch_log.jsonl")}
+    R = P[P.case.isin(done) & (P.src == "desi") & P.z.between(0.03, 0.3) & (P.rmag < 21.5)].to_dict("records")
+    with Pool(workers) as p:
+        L = [(r, t) for r, t in zip(R, p.map(host_rows, R, chunksize=4)) if t is not None]
+        res = p.map(pair_case, [(r, [o for o in L if o[0]["half"] == r["half"] and o[0]["case"] != r["case"]], tuple(names.split(",")), spread) for r, _ in L], chunksize=2)
+    D = pd.DataFrame([o for rr in res for o in rr])
+    for n, g in D.groupby("rules"):
+        g.drop(columns="rules").to_csv(out / f"pairs_{n}{'' if spread == 1 else f'_spread{spread:g}'}.csv", index=False, float_format="%.6g")
+        print(f"{n}: {len(g)} decisions in {g.groupby(['case', 'pair']).ngroups} pairs of {len(L)} hosts")
+
+
+def cells(D, p, by):
+    """Predicted against observed, with errors from the scatter between fields."""
+    def one(g):
+        e = (g.right - g.p).groupby(g.case).sum()
+        return pd.Series(dict(n=len(g), fields=len(e), firm=(g.klass == "firm").mean(), predicted=g.p.mean(), observed=g.right.mean(), err=np.sqrt(((e - e.sum() * g.groupby("case").size() / len(g)) ** 2).sum()) / len(g)))
+    return D.assign(p=p, right=D.right.astype(float), others=pd.cut(D.other_light_share, [-1, 0.02, 0.1, 0.3, 0.5, 1.0]))[np.isfinite(p)].groupby(by, observed=True).apply(one, include_groups=False).round(3)
+
+
 # ------------------------------------------------------------------ the probability model
-# chosen by two-fold validation inside the choose half (log loss; nine and eight terms did no better: the catalogued host is
+# chosen by two-fold validation inside the choose half (log loss; more terms did no better: the catalogued host is
 # missed at few places, so few terms can be fitted)
-HOST_TERMS = ["1", "log_d_dlr", "log_ratio", "spec_yes", "log_p_chance", "not_ls"]    # not_ls: low latitude taught it (log loss .111 -> .096)
+HOST_TERMS = ["1", "log_d_dlr", "spec_yes", "log_p_chance", "not_ls"]    # not_ls: low latitude taught it (log loss .111 -> .096)
 NONE_TERMS = ["1", "log_d_dlr", "log_ratio", "spec_yes", "no_z", "log_p_chance"]
 EMPTY_TERMS = ["1", "log_z"]
 
@@ -361,6 +477,23 @@ def logistic(X, y, offset=None, w=None, ridge=0.1):
     return r.x, np.sqrt(np.diag(np.linalg.pinv(hess)))
 
 
+def with_rivals(X, R, y, w, ridge=0.1):
+    """Fit P = 1 / (1 + exp(-X c) + k R), R the light of the other galaxies over that of the named one: (c, k, their errors)."""
+    from scipy.optimize import minimize
+    X, R, y, w = (np.asarray(v, float) for v in (X, R, y, w))
+
+
+    def f(c):
+        p = np.clip(1 / (1 + np.exp(-np.clip(X @ c[1:], -30, 30)) + np.exp(c[0]) * R), 1e-9, 1 - 1e-9)
+        return -np.sum(w * (y * np.log(p) + (1 - y) * np.log(1 - p))) + ridge * np.sum(c[2:] ** 2)
+    c = minimize(f, np.zeros(X.shape[1] + 1), method="L-BFGS-B").x
+    odds, k = np.exp(-np.clip(X @ c[1:], -30, 30)), float(np.exp(c[0]))
+    p = 1 / (1 + odds + k * R)
+    J = np.column_stack([-(p ** 2) * k * R, (p ** 2 * odds)[:, None] * X])             # dp / d(ln k, c)
+    e = np.sqrt(np.diag(np.linalg.inv(J.T @ (J * (w / np.clip(p * (1 - p), 1e-9, None))[:, None]) + 2 * ridge * np.diag([0.0, 0.0] + [1.0] * (X.shape[1] - 1)))))
+    return c[1:], k, e[1:], k * e[0]
+
+
 def _given_z(A):
     """The redshift the rule was given (nan without one), as find_host's evidence records it."""
     return np.where(A.zmode == "host", A.z, np.where(A.zmode == "template", A.z_tmpl, np.nan))
@@ -370,6 +503,14 @@ def _prior(A):
     zg = _given_z(A)
     dp = A.f_depth_r.to_numpy(float) if "f_depth_r" in A else np.full(len(A), np.nan)
     return np.array([H.unseen_prior(z, d) for z, d in zip(zg, dp)])
+
+
+def load_pairs(out, rules_name):
+    f = out / f"pairs_{rules_name}.csv"
+    if not f.exists():
+        raise SystemExit(f"{f} is missing: run the stage 'pairs' first")
+    D = pd.read_csv(f, low_memory=False)
+    return D[D.named_ra.notna() & D.p_host.notna()].reset_index(drop=True)
 
 
 def load_fit_sample(out, rules_name):
@@ -386,17 +527,20 @@ def load_fit_sample(out, rules_name):
 
 
 def stage_fit(out, rules_name):
-    """Fit MODEL on the choose half.  host: P(right | named, host catalogued).  none and no_host: log likelihood ratios of a hidden host,
+    """Fit MODEL on the choose half.  host and rivals: P(right | named, host catalogued), from single positions and pairs.  none and no_host: log likelihood ratios of a hidden host,
     fitted with the test's own odds as offset, so that in use the prior odds (unseen_prior) take the offset's place."""
     A = load_fit_sample(out, rules_name)
     ch, named = A.half == "choose", A.named_ra.notna()
     D = A[named]
     X = terms_frame(D)
     model = {}
-    m = (D.half == "choose") & (D.truth == "catalogued")
-    c, e = logistic(X.loc[m, HOST_TERMS], D.right[m])
-    model["host"] = {k: round(float(v), 3) for k, v in zip(HOST_TERMS, c)}
-    print("host:", "  ".join(f"{k} {v:+.2f}+-{s:.2f}" for k, v, s in zip(HOST_TERMS, c, e)))
+    m = (D.half == "choose") & (D.truth == "catalogued") & D.p_host.notna()       # answers under review carry no probability
+    B = load_pairs(out, rules_name)
+    B = B[B.half == "choose"]
+    F = pd.concat([D[m].assign(w=1.0), B.assign(w=W_PAIR)], ignore_index=True)
+    c, k, e, ek = with_rivals(terms_frame(F)[HOST_TERMS], F.f_rivals.fillna(0), F.right, F.w)
+    model["host"], model["rivals"] = {k: round(float(v), 3) for k, v in zip(HOST_TERMS, c)}, round(k, 3)
+    print("host:", "  ".join(f"{k} {v:+.2f}+-{s:.2f}" for k, v, s in zip(HOST_TERMS, c, e)), f" rivals {k:.2f}+-{ek:.2f}")
     m = D.half == "choose"
     c2, e2 = logistic(X.loc[m, NONE_TERMS], (D.truth[m] == "unseen").astype(float), offset=D.off[m])
     model["none"] = {k: round(float(v), 3) for k, v in zip(NONE_TERMS, c2)}
@@ -409,17 +553,22 @@ def stage_fit(out, rules_name):
     print("MODEL =", json.dumps(model))
     (out / f"model_{rules_name}.json").write_text(json.dumps(model, indent=1))
     reliability(A, model)
+    B = load_pairs(out, rules_name)
+    B = B[B.half == "quote"]
+    ev = [{k[2:]: v for k, v in r.items() if k.startswith("f_")} for r in B.to_dict("records")]
+    print("\npairs, quote half: p_host against right by the light share of the other galaxies")
+    print(cells(B, np.array([H.probability(e, model)[0] for e in ev]), ["version", "same", "zmode", "others"]).to_string())
 
 
 def reliability(A, model, half="quote"):
     """Predicted against observed on the half not used for the fit; hidden-host cases weighted so that their share is the prior."""
-    q, named, cat = A.half == half, A.named_ra.notna(), A.truth == "catalogued"
-    D = A[q & named]
+    q, named = A.half == half, A.named_ra.notna()
+    D = A[q & named & A.p_host.notna()]
     ev = [{k[2:]: v for k, v in r.items() if k.startswith("f_")} for r in D.to_dict("records")]
     for e, zg in zip(ev, _given_z(D)):
         e["z"] = zg
     P = np.array([H.probability(e, model) for e in ev])
-    ph_cat = np.array([1 / (1 + np.exp(-sum(c * H._terms(e).get(k, 0.0) for k, c in model["host"].items()))) for e in ev])
+    ph_cat = P[:, 0] / (1 - P[:, 1])
     m = (D.truth == "catalogued").to_numpy()
     print(f"\nP(right | host catalogued), {half} half, catalogued cases ({m.sum()}):")
     print(_rel(ph_cat[m], D.right[m]).to_string())
@@ -507,6 +656,8 @@ if __name__ == "__main__":
         stage_fetch(out, int(sys.argv[3]) if len(sys.argv) > 3 else 4, reverse=len(sys.argv) > 4 and sys.argv[4] == "reverse")
     elif stage == "score":
         stage_score(out, sys.argv[3] if len(sys.argv) > 3 else "NEARBY")
+    elif stage == "pairs":
+        stage_pairs(out, sys.argv[3] if len(sys.argv) > 3 else "NEARBY", int(sys.argv[4]) if len(sys.argv) > 4 else 4, float(sys.argv[5]) if len(sys.argv) > 5 else 1.0)
     elif stage == "fit":
         stage_fit(out, sys.argv[3] if len(sys.argv) > 3 else "NEARBY")
     elif stage == "report":

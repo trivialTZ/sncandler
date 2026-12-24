@@ -107,6 +107,52 @@ class Decision(unittest.TestCase):
         self.assertAlmostEqual(np.degrees(x.pa[0]), 45.0)
 
 
+class Rivals(unittest.TestCase):
+    """Two galaxies at one redshift share the light at the transient, and only one of them has a vote."""
+    def decide(self, z=0.05, zs=(0.05, 0.05), second=None, **kw):
+        g = [dict(ra=150.0, dec=0.0, shape_r=3.0, flux_r=400.0), dict(dict(ra=150.0 + 8 * A, dec=0.0, shape_r=2.0, flux_r=100.0, fracflux_r=0.1), **(second or {}))]
+        c = H.candidates_from_tractor(tractor_rows(g), star_snr=5)
+        spec = H.SpecZ(pd.DataFrame([dict(ra=r["ra"], dec=0.0, z=x, src="DESI", rank=0) for r, x in zip(g, zs) if np.isfinite(x)]))
+        d = H.decide(150.0 + 4 * A, 0.0, z, [H.Vote("DLR", 150.0, 0.0)], [c], spec, z_err=1e-3, rules=H.NEARBY, **kw)
+        self.assertAlmostEqual(d.host.ra, 150.0, 6)
+        return d
+
+    def test_the_galaxy_without_a_vote_lowers_p_host_and_is_named(self):
+        d, alone = self.decide(), self.decide(zs=(0.05, 0.2))
+        la, lb = d.host.light_at(150.0 + 4 * A, 0.0), d.runner_up.light_at(150.0 + 4 * A, 0.0)
+        self.assertAlmostEqual(d.other_light_share, lb / (la + lb), 6)
+        self.assertGreater(d.other_light_share, 0.1)
+        self.assertLess(abs(d.p_host - la / (la + lb)), 0.1)          # both spectra agree: little but the light tells them apart
+        self.assertNotEqual(d.klass, "firm")
+        self.assertAlmostEqual(d.runner_up.ra, 150.0 + 8 * A, 6)
+        self.assertAlmostEqual(d.row()["alt_ra"], 150.0 + 8 * A, 6)
+        self.assertAlmostEqual(d.row()["other_light_share"], d.other_light_share)
+        self.assertIn("other galaxies hold", d.row()["reasons"])
+        self.assertIn("runner-up at", str(d))
+        self.assertEqual((alone.klass, alone.other_light_share, alone.runner_up), ("firm", 0.0, None))       # the second one lies behind
+
+    def test_the_weight_is_the_redshift_evidence(self):
+        both, one, none = self.decide(), self.decide(zs=(0.05, np.nan)), self.decide(z=np.nan)
+        r = lambda d: d.evidence["rivals"]      # noqa: E731
+        self.assertAlmostEqual(r(one) / r(both), H.NEARBY.zw_unknown, 6)
+        self.assertAlmostEqual(r(none), r(both), 6)
+        self.assertGreater(one.p_host, both.p_host)
+
+    def test_points_and_pieces_do_not_count(self):
+        for second in (dict(type="PSF", shape_r=0.0), dict(flux_r=30.0, fracflux_r=3.0), dict(ra=150.0 + 5 * A, flux_r=30.0)):
+            d = self.decide(zs=(0.05, np.nan), second=second)
+            self.assertEqual((d.other_light_share, d.klass), (0.0, "firm"), second)
+        self.assertGreater(self.decide(zs=(0.05, np.nan), second=dict(flux_r=30.0)).other_light_share, 0.0)
+        self.assertGreater(self.decide(zs=(0.05, 0.0525), second=dict(ra=150.0 + 5 * A, flux_r=30.0)).other_light_share, 0.0)    # a redshift of its own
+
+    def test_odds_add(self):
+        ev = dict(d_dlr=0.5, d_other=6.0, spec="yes", p_chance=1e-3, z=0.05, depth_r=23.5)
+        p = [H.probability(dict(ev, rivals=r)) for r in (0.0, 0.25, 1.0, 4.0)]
+        self.assertTrue(all(a[0] > b[0] and a[1] == b[1] for a, b in zip(p, p[1:])))
+        self.assertAlmostEqual(1 / p[2][0] - 1 / p[0][0], H.MODEL["rivals"] / (1 - p[0][1]), 9)
+        self.assertEqual(H.probability(ev), p[0])
+
+
 class Gathered(unittest.TestCase):
     def tables(self):
         sn = (150.0, 0.0)

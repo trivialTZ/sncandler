@@ -36,6 +36,30 @@ class TestColumns(unittest.TestCase):
                     for j,a in [(0,g),(2,h)]:
                         np.testing.assert_allclose((u[j]-v[j])/2.e-5,a[:,k],rtol=2.e-6,atol=1.e-6)
 
+    def test_small_column(self):
+        """Down to a column of 1e-6 the density stays the Gaussian's (shifted by the column) and the score of log column
+        goes to 0 instead of growing: checked against the convolution itself, summed at 60 Gauss-Laguerre nodes."""
+        w,m=.045,-.05
+        c=m+w*np.array([-3.,-1.,-.2,.4,1.5,4.])
+        s,g=np.polynomial.laguerre.laggauss(60)
+        for shape in (1,2):
+            for t in (4.e-3,2.e-3,1.e-3,3.e-4,1.e-4,1.e-5,1.e-6):
+                z=(c[:,None]-m-t/shape*s)/w
+                n=stats.norm.pdf(z)*g*s**(shape-1)
+                p=n.sum(1)
+                q=np.stack([(n*z).sum(1)/w,(n*(z*z-1)).sum(1),(n*z*t/shape*s/w).sum(1)],-1)/p[:,None]
+                h=np.stack([-p/w,-(n*z).sum(1),-(n*t/shape*s/w).sum(1)],-1)
+                lp,score,f,k=column_terms(c,m,w,t,shape)
+                np.testing.assert_allclose(lp,np.log(p/w),rtol=0,atol=1.e-10)
+                np.testing.assert_allclose(score,q,rtol=1.e-9,atol=1.e-10)
+                np.testing.assert_allclose(f,(stats.norm.cdf(z)*g*s**(shape-1)).sum(1),rtol=0,atol=1.e-12)
+                np.testing.assert_allclose(k,h,rtol=1.e-9,atol=1.e-10)
+        # SYNTHETIC colours without a column: no spurious maximum at a small column
+        x=np.random.default_rng(0).normal(m,w,1000)
+        gauss=column_terms(x,m,w,1.,0)[0].sum()
+        gain=[column_terms(x,m,w,t,2)[0].sum()-gauss for t in (1.e-4,3.e-5,1.e-5,1.e-6)]
+        self.assertLess(np.max(np.abs(gain)),.2)
+
     def test_bounds(self):
         for a in [(.0,.2,1),(.05,-.3,2),(.05,.1,3)]:
             with self.assertRaises(ValueError):

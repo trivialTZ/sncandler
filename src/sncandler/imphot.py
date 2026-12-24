@@ -17,7 +17,8 @@ Lessons (r band, median method - truth, NMAD; most from runs on whole bricks):
   exceed the ivar prediction by 1.26-1.55 on bricks (g-z) and more on cutouts.  Subtract local_background, then scale by
   empty_aperture_ratio (totals) or noise_factor (small local apertures).
 - PSF matching: a Gaussian kernel left stars 0.04-0.07 mag faint and failed a 0.02 g-r gate; a Fourier kernel from measured
-  PSFs (legacy_psf or stacked stars) left 0.01-0.02.
+  PSFs (legacy_psf or stacked stars) left 0.01-0.02.  The viewer's PSF stamps come in the pixels of the camera, which differ
+  between bands in the north: legacy_psf puts them on the image's grid (SYNTHETIC: without it r - z is off by 0.33 mag at 1").
 - SN light: the predicted SN fraction in a coadd overstated the damage (measured/predicted 0.18-0.51) because coadd outlier
   rejection removes most of it; damage showed only above 0.3.  Flag, do not correct.
 - PS1 cutouts: request badvalue -1e30 (the default 0 turns clean mask zeros into NaN); headers carry PC001001 keywords that
@@ -42,6 +43,7 @@ PS1_URL = "https://ps1images.stsci.edu/cgi-bin/"
 GALEX_ZP = {"FUV": 18.82, "NUV": 20.08}            # AB zero points for counts/s (Morrissey+2007)
 SDSS_AB_OFFSET = {"u": -0.04, "g": 0.0, "r": 0.0, "i": 0.0, "z": 0.02}
 PS1_STACK_MJD = (55197.0, 56990.0)                  # span of the PS1 3pi stack exposures
+BASS_PIXSCALE = 0.454                               # arcsec: the 90Prime camera, g and r of the northern Legacy Surveys
 LS_BAD_BITS = sum(1 << b for b in (2, 3, 4, 5, 6, 7, 14, 15))     # SATUR and ALLMASK in brick maskbits; BRIGHT/MEDIUM cover nuclei
 
 
@@ -61,7 +63,8 @@ def _wcs(h):
 
 
 def legacy_cutout(ra, dec, size_arcsec=60.0, bands="griz", layer="ls-dr10", pixscale=0.262, model=False):
-    """Legacy Surveys coadd cutout: dict(image, ivar, model, bands, wcs, pixscale, layer, xy) with cubes [band, y, x].
+    """Legacy Surveys coadd cutout: dict(image, ivar, model, bands, wcs, pixscale, layer, xy, no_data) with cubes [band, y, x].
+    no_data: the asked bands without one good pixel here (often i: 32 of 48 cached southern positions had none).
 
     ls-dr10 images are DECam (south); where it has no data ls-dr9-north (BASS/MzLS, g r z) is asked.  The cutout is resampled
     onto a tangent plane centred on (ra, dec), which correlates pixel noise (r band: empty apertures 1.4-4.0 x the ivar error)
@@ -80,6 +83,7 @@ def legacy_cutout(ra, dec, size_arcsec=60.0, bands="griz", layer="ls-dr10", pixs
         if (iv > 0).any():
             break
     out = dict(image=img, ivar=iv, bands=list(hdr.get("BANDS", bb).strip()), wcs=_wcs(hdr), pixscale=pixscale, layer=lay, model=None)
+    out["no_data"] = [b for b in bands if b not in out["bands"] or not (iv[out["bands"].index(b)] > 0).any()]
     out["xy"] = tuple(float(v) for v in out["wcs"].world_to_pixel_values(ra, dec))
     if model:
         with fits.open(io.BytesIO(query.fetch(LS_URL + "fits-cutout", dict(p, layer=lay + "-model"), _fits_ok, suffix="fits", timeout=90))) as h:
@@ -88,13 +92,30 @@ def legacy_cutout(ra, dec, size_arcsec=60.0, bands="griz", layer="ls-dr10", pixs
     return out
 
 
-def legacy_psf(ra, dec, layer="ls-dr10", bands="griz", timeout=400):
-    """The coadd PSF model at a position (viewer coadd-psf, 0.262"/pix), one unit-sum stamp per band.  The viewer builds it on
-    request: seconds at normal depth, 0.5-3 min in deep fields, and HTTP 429 when two requests run at once."""
+def _regrid_stamp(p, ratio, half):
+    """A centred odd PSF stamp on pixels `ratio` times its own (quintic spline, values at the new pixel centres), padded with zeros
+    or cut to 2 half + 1 pixels, unit sum."""
+    from scipy.ndimage import map_coordinates
+    c, h = p.shape[0] // 2, min(half, int(p.shape[0] // 2 / ratio))
+    g = c + np.arange(-h, h + 1) * ratio
+    out = p[c - h:c + h + 1, c - h:c + h + 1] if ratio == 1 else np.clip(map_coordinates(p, np.meshgrid(g, g, indexing="ij"), order=5), 0, None)
+    return np.pad(out, half - h) / out.sum()
+
+
+def legacy_psf(ra, dec, layer="ls-dr10", bands="griz", timeout=400, pixscale=0.262):
+    """The coadd PSF model at a position (viewer coadd-psf), one unit-sum stamp per band on pixels of `pixscale` arcsec, the grid of
+    legacy_cutout; all stamps 16.5" wide.  The viewer builds it on request: seconds at normal depth, 0.5-3 min in deep fields,
+    and HTTP 429 when two requests run at once.
+
+    The viewer sends each stamp in the pixels of the camera and does not say so: 63 x 63 pixels of 0.262" (DECam; MzLS z), but
+    31 x 31 pixels of 0.454" for g and r in the north (BASS).  They are put on one grid here.  Up to version 0.8.0 the northern g and
+    r stamps came back as sent, 1.7 times too narrow on a 0.262" image.  Check (REAL, 23 northern positions): FWHM of
+    the r stamp over the Tractor's psfsize_r 0.75-0.89 read at 0.454", 0.43-0.51 at 0.262"; at 18 DECam positions 0.62-0.81."""
     from astropy.io import fits
     b = query.fetch(LS_URL + "coadd-psf/", dict(ra=f"{ra:.6f}", dec=f"{dec:.6f}", layer=layer, bands=bands), _fits_ok, suffix="fits", timeout=timeout)
     with fits.open(io.BytesIO(b)) as h:
-        return {x.header.get("BAND", "").strip(): x.data / x.data.sum() for x in h if x.data is not None}
+        st = {x.header.get("BAND", "").strip(): np.asarray(x.data, float) for x in h if x.data is not None}
+    return {b_: _regrid_stamp(p, pixscale / (BASS_PIXSCALE if p.shape[0] == 31 else 0.262), int(round(31 * 0.262 / pixscale))) for b_, p in st.items()}
 
 
 def ps1_cutout(ra, dec, size_arcsec=60.0, band="r"):
@@ -196,24 +217,29 @@ def curve_of_growth(image, x0, y0, a, q, theta, radii, sub=5):
 
 
 def grow(image, x0, y0, a, q, theta, floor_a=None, cap_a=None, eps=1e-4, step=0.01):
-    """HostPhot-style growth: semi-major a * s, s from 1 to 10 in `step`, until |F_s - F_{s-step}| / |F_s| < eps.
+    """HostPhot-style growth: semi-major a * s, s from 1 to 10 in `step`, until |F_s - F_{s-step}| / |F_s| < eps per step.  The
+    difference is taken over at least half a pixel (m steps, limit m eps): two ellipses closer than the 0.2-pixel sampling of
+    curve_of_growth hold the same samples, a change of exactly 0, which for a below 2.5 pixels used to end the growth at once, with
+    1-12 % of the light and flag 0.  Start near the half-light radius: the last ellipse is 10 a.
 
     floor_a: smallest semi-major axis (pixels) allowed to stop (4 r_half worked on injections: the test is
-    noise-limited near the core).  Returns (semi-major axis in pixels, flag): 0 converged, 1 never converged (use 2.5 a,
-    the canonical Kron scale, and flag it), 2 reached the cutout edge (ask a larger cutout), 4 hit cap_a.  Mask or remove
-    neighbours first: growth into neighbours cost -0.5 to -1.9 mag on faint dwarfs.
+    noise-limited near the core; SYNTHETIC S/N 30 without it: median 0.92 of the light, flag 0).  Returns (semi-major axis in
+    pixels, flag): 0 converged, 1 never converged (use 2.5 a, the canonical Kron scale, and flag it; also for a = 0 or nan, a
+    catalogue's point source), 2 reached the cutout edge (ask a larger cutout), 4 hit cap_a.  Mask or remove neighbours first:
+    growth into neighbours cost -0.5 to -1.9 mag on faint dwarfs.
     """
     s = np.arange(1, 10, step)
     A = a * s
     f = curve_of_growth(image, x0, y0, a, q, theta, A)
     smin = 1.0 if floor_a is None else max(1.0, floor_a / max(a, 1e-3))
     edge = min(image.shape) / 2 - 2
+    m = max(1, int(np.ceil(0.5 / (a * step) - 1e-9))) if a > 1e-6 else len(s)      # steps in half a pixel; no radius: never converged
     for k in range(len(s)):
         if A[k] > edge:
             return float(A[max(k - 1, 0)]), 2
         if cap_a is not None and A[k] > cap_a and s[k] > smin:
             return float(A[max(k - 1, 0)]), 4
-        if k and s[k] >= smin and abs(f[k] - f[k - 1]) / max(abs(f[k]), 1e-12) < eps:
+        if k >= m and s[k] >= smin and abs(f[k] - f[k - m]) / max(abs(f[k]), 1e-12) < m * eps:
             return float(A[k]), 0
     return float(A[-1]), 1
 

@@ -27,6 +27,12 @@ class Classes(unittest.TestCase):
         p0, _ = H.p_passive(rng.normal(-9.0, 0.2, (5, 500)), 0.05)              # null: clearly star-forming
         self.assertTrue((p0 == 0).all())
 
+    def test_draws_without_star_formation_are_passive(self):
+        """SYNTHETIC draws with SFR = 0 (log sSFR = -inf) lie below any threshold; they are not missing values."""
+        p, _ = H.p_passive(np.array([np.r_[np.full(600, -np.inf), np.full(400, -10.0)], np.full(1000, -np.inf), np.full(1000, np.nan)]), 0.05)
+        np.testing.assert_allclose(p, [0.6, 1.0, np.nan])
+        self.assertAlmostEqual(float(H.p_passive([-np.inf, np.nan, np.nan, -9.0], 0.05)[0]), 0.5)
+
     def test_class_cuts(self):
         self.assertEqual(list(H.host_class([0.0, 1 / 3, 0.5, 2 / 3, 1.0, np.nan])), ["star-forming", "unclear", "unclear", "passive", "passive", ""])
 
@@ -73,6 +79,7 @@ class Structure(unittest.TestCase):
         self.assertAlmostEqual(i[0], 0.0)
         self.assertAlmostEqual(i[1], np.degrees(np.arccos(np.sqrt((0.36 - 0.04) / 0.96))), 8)
         self.assertTrue(np.allclose(sec[2:], 5.0))                               # thinner than the disc itself: capped
+        np.testing.assert_allclose(H.inclination([0.25, 0.2, 0.1])[0], [np.degrees(np.arccos(np.sqrt((0.0625 - 0.04) / 0.96))), 90.0, 90.0])
         np.testing.assert_allclose(H.tilt([0.8, 0.3]), [0.0, 1.0])
         self.assertEqual(list(H.is_disc(["EXP", "SER", "SER", "DEV", "EXP", "EXP"], [1, 2, 3, 4, 1, 1], [0.5, 0.5, 0.5, 0.5, 0.1, 0.5], [2, 2, 2, 2, 2, 0.4])),
                          [True, True, False, False, False, False])
@@ -81,6 +88,17 @@ class Structure(unittest.TestCase):
         for n in (1.0, 2.5, 4.0):
             tot = quad(lambda r: 2 * np.pi * r * 10 ** H.sersic_density(10.0, 3.0, n, r), 0, 300, limit=400, points=[0.1, 1, 3, 10])[0]
             self.assertAlmostEqual(np.log10(tot), 10.0, 2)
+
+    def test_surface_density_of_an_inclined_disc(self):
+        """SYNTHETIC stars of an exponential disc seen at b/a 0.3: counts inside the half-light ellipse and in a cell on the major axis."""
+        rng, q, n = np.random.default_rng(1), 0.3, 400000
+        r, t = rng.gamma(2, 3.0 / 1.678347, n), rng.uniform(0, 2 * np.pi, n)                      # R_e = 3 kpc
+        x, y = r * np.cos(t), q * r * np.sin(t)
+        mean = np.log10(np.mean(np.hypot(x, y / q) < 3.0) / (np.pi * 9 * q))
+        cell = np.log10(np.mean((np.abs(np.abs(x) - 3.0) < 0.2) & (np.abs(y) < 0.1)) / (2 * 0.4 * 0.2))
+        self.assertAlmostEqual(float(H.density(10.0, 3.0, q)["logS"]), 10 + mean, delta=0.01)
+        self.assertAlmostEqual(float(H.sersic_density(10.0, 3.0, 1.0, 3.0, q=q)), 10 + cell, delta=0.03)
+        self.assertAlmostEqual(float(H.density(10.0, 3.0)["logS"]), 10 - np.log10(2 * np.pi * 9), 12)       # no q: round, or a circularised R_e
 
     def test_sigma1(self):
         # exponential, round, R_e = 2 kpc: L(<1 kpc)/L from direct integration of the profile
@@ -123,6 +141,50 @@ class Position(unittest.TestCase):
         np.testing.assert_allclose(P.light_inside, H.light_fraction(P.d_dlr, 1.0))
         bad = H.sn_position(150.001, 2.0, 150.0, 2.0, ["PSF", "DUP"], 0.0, 0.0, 0.0, 1.0, 0.03)
         self.assertTrue(bad.d_dlr.isna().all() and bad.re_kpc.isna().all())
+
+    def test_hosts_smaller_than_the_floor_of_the_host_vote(self):
+        """SYNTHETIC: no 0.5" floor enters here.  The in-plane radius does not depend on the catalogued size, is
+        never below the projected separation, and far outside a small galaxy v_sn is the point-mass value."""
+        k, dec = sky.COSMO.kpc_per_arcsec(0.1), 2.0 + 2.0 * A
+        r = np.array([0.1, 0.2, 0.3, 0.45, 0.5, 1.0])
+        P = H.sn_position(150.0, dec, 150.0, 2.0, "REX", r, 0.0, 0.0, 0.0, 0.1, logm=9.5)
+        np.testing.assert_allclose(P.r_sn_kpc, 2.0 * k, rtol=1e-6)
+        np.testing.assert_allclose(P.d_dlr, 2.0 / r, rtol=1e-6)
+        np.testing.assert_allclose(P.v_sn[:3], np.sqrt(2 * 4.30091e-6 * 10 ** 9.5 / (2.0 * k)), rtol=0.01)
+        self.assertGreater(P.light_inside[1], 0.999)
+        T = H.sn_position(150.0 + 2.0 * A / np.cos(np.radians(2.0)), 2.0, 150.0, 2.0, "EXP", [0.2, 2.0], 0.3, 0.0, 0.0, 0.1)      # minor axis, b/a 0.7/1.3
+        np.testing.assert_allclose(T.r_sn_kpc, 2.0 * 1.3 / 0.7 * k, rtol=1e-6)
+
+    def test_errors_of_small_hosts(self):
+        """SYNTHETIC: r_SN carries the position error and no size error; v_sn far outside a small host hardly depends on its size."""
+        k, dec = sky.COSMO.kpc_per_arcsec(0.1), 2.0 + 2.0 * A
+        P = H.sn_position(150.0, dec, 150.0, 2.0, "REX", 0.2, 0.0, 0.0, 0.0, 0.1, logm=9.5, sigma_pos_arcsec=0.1, n_mc=2000).iloc[0]
+        self.assertAlmostEqual(P.r_sn_kpc_err, 0.1 * k, delta=0.01 * k)
+        self.assertAlmostEqual(P.v_sn_err, 0.5 * P.v_sn * 0.05, delta=0.3)                       # v ~ r^-1/2, sigma(r)/r = 0.05
+        S = H.sn_position(150.0, dec, 150.0, 2.0, "REX", 0.2, 0.0, 0.0, 0.0, 0.1, logm=9.5, sigma_logre=0.075, n_mc=500).iloc[0]
+        self.assertLess(S.r_sn_kpc_err, 1e-9)
+        self.assertLess(S.v_sn_err, 0.5)
+
+    def test_no_distance_no_kpc(self):
+        """Redshift 0, a negative one or a -9 placeholder gives no length and no speed."""
+        P = H.sn_position(150.0, 2.0 + 2.0 * A, 150.0, 2.0, "EXP", 2.0, 0.1, 0.0, 1.0, [-9.0, 0.0, -0.001, np.nan, 0.01], logm=10.0)
+        for c in ("sep_kpc", "re_kpc", "r_sn_kpc", "v_sn", "v_re", "dv"):
+            self.assertEqual(np.isfinite(P[c]).tolist(), [False] * 4 + [True], c)
+        self.assertTrue(np.isfinite(P.d_dlr).all())                                             # needs no distance
+        self.assertTrue(np.isnan(H.size_kpc(2.0, 0.0)))
+
+    def test_physical_offset_below_association_floor(self):
+        """SYNTHETIC round hosts at the same separation, spanning the 0.5 arcsec threshold."""
+        sizes = np.array([0.25, 0.50, 1.0])
+        pos = H.sn_position(150., A, 150., 0., "REX", sizes, 0., 0., 1., 0.05, logm=10.,
+                            n_mc=64, sigma_logre=0.12, seed=42)
+        np.testing.assert_allclose(pos.d_dlr, [4., 2., 1.], rtol=1e-8)
+        np.testing.assert_allclose(pos.r_sn_kpc, pos.sep_kpc, rtol=1e-12)
+        np.testing.assert_allclose(pos.r_sn_kpc_err, 0., atol=1e-12)
+        self.assertTrue(pos.angle_major_err.isna().all())
+        np.testing.assert_allclose(pos.v_sn, H.escape_speed(10., pos.re_kpc, 1., [4., 2., 1.]), rtol=1e-8)
+        np.testing.assert_allclose(pos.light_inside, H.light_fraction([4., 2., 1.], 1.), rtol=1e-8)
+        np.testing.assert_allclose(sky.tractor_ellipse("REX", sizes, 0., 0.)[0], [0.50, 0.50, 1.0])
 
     def test_errors_cover_the_truth(self):
         """SYNTHETIC: true hosts, observed with 0.075 dex size noise and 0.3" position noise; the quoted d_DLR error should

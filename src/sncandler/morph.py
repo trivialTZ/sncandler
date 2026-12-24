@@ -37,7 +37,7 @@ What fit_sersic does about it
   shifts of ln re_circ, n and of the whole major-axis estimator are removed; the spread of the draws is the error.
 - The PSF width error enters the size error (linearised slope; in the draws with calibrate) and the resolved test.
 - Below the measurable size no number: status 'unresolved' (a round profile does not beat a point source whose PSF may be
-  wider by psf_fwhm_err, 95 %) or 'marginal' (dchi2_resolved < min_dchi2 = 25); both give re_upper_arcsec (95 %, round
+  wider by up to 1.64 psf_fwhm_err, 95 %) or 'marginal' (dchi2_resolved < min_dchi2 = 25); both give re_upper_arcsec (95 %, round
   profile of index upper_index, PSF narrowed by psf_fwhm_err).  Do not drop these rows from a population statistic: the
   rows that pass near the limit are the ones that scattered large.
 
@@ -76,6 +76,10 @@ On real images the PSF decides
   68 % range of the median below 0.5 FWHM: +0.006 to +0.035.  Scatter beyond the quoted errors, HST's own included:
   0.10 / 0.05 / 0.15 dex in the three ranges (SYS_FLOOR).  70 of the 147 galaxies were not used to choose anything; there
   the medians are -0.11 (4), -0.04 (4), -0.02 (5), +0.02 (9), 0.00 (22), -0.02 (23) from small to large.
+- That check covers one southern field with data in all four bands.  Two cases that version 0.8.0 got wrong lie outside it: a band
+  without data (i in most of the survey, in all of the north) switched every band to the viewer's PSF, and the viewer's g and
+  r stamps in the north were read 1.7 times too narrow (imphot.legacy_psf).  Now only a band that has data but no two stars
+  takes the viewer's PSF, on the right pixel scale.
 - The noise correction (calibrate) moves these real sizes by 0.001 dex: at S/N 85 (median) noise is not the problem.
 - star_psf on SYNTHETIC stars drawn with real coadd PSF stamps: galaxies of n = 1 come back within 0.01 dex, n = 4 +0.01 to
   +0.03 (a plain Moffat: up to +0.10).
@@ -190,7 +194,7 @@ class Band:
         self.vy = sfft.fftfreq(self.N[0])[:, None] * self.k          # cycles per IMAGE pixel
         self.vx = sfft.rfftfreq(self.N[1])[None, :] * self.k
         self.sw = np.sqrt(np.clip(self.ivar, 0, None))
-        self.box = np.sinc(self.vx) * np.sinc(self.vy) if (self.k > 1 and not psf_has_pixel) or sampling == "pixel" else None
+        self.box = np.sinc(self.vx) * np.sinc(self.vy) if not psf_has_pixel or sampling == "pixel" else None
 
     def set_psf(self, psf, psf_has_pixel=True):
         P = np.zeros(self.N)
@@ -223,7 +227,7 @@ class Band:
         if self.box is not None:
             F = F * self.box
         im = sfft.irfft2(F, s=self.N)
-        return im[:self.ny * k:k, :self.nx * k:k] if k > 1 else im[:self.ny, :self.nx]
+        return im[:self.ny * k:k, :self.nx * k:k] * k ** 2 if k > 1 else im[:self.ny, :self.nx]     # per image pixel, not per fine cell
 
     def _render_point(self, x0, y0, re, n, q, theta):
         a, s = mog(n)
@@ -320,14 +324,35 @@ def _solve(prob, p0, max_nfev=400):
     return least_squares(prob.resid, p0, bounds=(lo, hi), x_scale="jac", max_nfev=max_nfev, diff_step=1e-3)
 
 
-def _as_list(x):
+def _names(images, bands):
+    """Band names: the keys of images, else `bands`, else None (images that are not named)."""
+    if isinstance(images, dict):
+        return list(images)
+    n = 1 if isinstance(images, np.ndarray) and images.ndim == 2 else len(images)
+    if bands is None:
+        return [None] * n
+    if len(bands) != n:
+        raise ValueError(f"{n} images but {len(bands)} band names")
+    return list(bands)
+
+
+def _per_band(x, names, what):
+    """One entry of x per band: a dict by its keys, a list by position, a single array for all bands.  Anything else raises: a
+    PSF paired with the wrong band, or a band dropped, gives a fit that looks fine."""
     if x is None:
-        return None
+        return [None] * len(names)
     if isinstance(x, dict):
-        return list(x.values())
-    if isinstance(x, np.ndarray) and x.ndim == 2:
-        return [x]
-    return list(x)
+        miss = [b for b in names if b not in x]
+        if miss:
+            raise ValueError(f"{what} is a dict without an entry for band {miss[0]!r}" if miss[0] is not None
+                             else f"{what} is a dict but the images have no names: give images as a dict, or bands=")
+        return [x[b] for b in names]
+    x = [x] if isinstance(x, np.ndarray) and x.ndim == 2 else list(x)
+    if len(x) == 1:
+        x = x * len(names)
+    if len(x) != len(names):
+        raise ValueError(f"{len(x)} {what} for {len(names)} images")
+    return x
 
 
 def scale_psf(psf, s):
@@ -340,13 +365,10 @@ def scale_psf(psf, s):
     return out / out.sum()
 
 
-def _bands(images, ivars, psfs, masks, k, has_pixel, sampling):
-    images, ivars, psfs = _as_list(images), _as_list(ivars), _as_list(psfs)
-    masks = _as_list(masks) or [None] * len(images)
-    if len(psfs) == 1 and len(images) > 1:
-        psfs = psfs * len(images)
+def _bands(images, ivars, psfs, masks, k, has_pixel, sampling, bands=None):
+    names = _names(images, bands)
     out = []
-    for im, iv, p, m in zip(images, ivars, psfs, masks):
+    for im, iv, p, m in zip(*(_per_band(x, names, w) for x, w in ((images, "images"), (ivars, "ivars"), (psfs, "psfs"), (masks, "masks")))):
         iv = np.where(np.isfinite(im) & np.isfinite(iv) & (iv > 0), iv, 0.0)
         if m is not None:
             iv = np.where(m, 0.0, iv)
@@ -437,6 +459,20 @@ def _point_chi2(bands, x0, y0, kw, max_nfev):
     return 2 * r.cost
 
 
+def _point_chi2_wider(bands, x0, y0, widest, kw, max_nfev):
+    """Smallest chi2 of a point source whose PSF may be up to `widest` times wider than the nominal one.  Not only the widest PSF: that
+    one fits a bright star worse than the nominal PSF does, and every star of S/N above 300 (above 100 for a PSF error of 0.1)
+    used to come out 'resolved', with R_e below 0.1 pixel."""
+    from scipy.optimize import minimize_scalar
+
+    def c(s):
+        return _point_chi2(_rebanded(bands, s), x0, y0, kw, max_nfev)
+    hi = c(widest)
+    if widest <= 1 or hi < c(1 + 0.9 * (widest - 1)):          # still falling at the end: wider than every allowed PSF
+        return hi
+    return min(hi, c(1.0), minimize_scalar(c, bounds=(1.0, widest), method="bounded", options=dict(xatol=3e-4)).fun)
+
+
 _PKEYS = ("n_fixed", "n_range", "n_prior", "e_prior", "fit_sky", "sky", "re_fixed", "q_fixed")
 
 
@@ -454,7 +490,7 @@ def _measure(bands, x0, y0, fw, kw, max_nfev, n_starts=None, start=None):
     dof = npix - r.x.size - len(bands) * (2 if prob.fit_sky else 1)
     C = _covariance(prob, r, s["chi2"], dof)
     i_n = 3 if prob.re_fixed is None else 2
-    s.update(dof=dof, cost=r.cost, nfev=int(r.nfev), success=bool(r.success), p=r.x, jac=r.jac, prob=prob,
+    s.update(dof=dof, cost=r.cost, nfev=int(r.nfev), success=bool(r.success), p=r.x, jac=r.jac, prob=prob, C=C,
              se_lnre=float(np.sqrt(max(C[2, 2], 0.0))) if prob.re_fixed is None else np.nan)
     if prob.n_fixed is None:
         lo, hi = prob.n_range
@@ -471,6 +507,17 @@ def _measure(bands, x0, y0, fw, kw, max_nfev, n_starts=None, start=None):
     q_c = (1 - e_c) / (1 + e_c)
     s.update(q_ml=s["q"], q=q_c, sig_e=sig_e, re_ml=s["re"], re_circ=s["re"] * np.sqrt(s["q"]), re_major=s["re"] * np.sqrt(s["q"] / q_c))
     return s
+
+
+def _flux_var_shape(s):
+    """Variance of each band's flux from the uncertainty of centre, size, index and ellipse: g^T C g with g = d flux / d p, the
+    fluxes and skies re-solved at each step (steps of 0.3 sigma)."""
+    prob, p, C = s["prob"], s["p"], s["C"]
+    h = np.clip(0.3 * np.sqrt(np.clip(np.diag(C), 0, None)), 1e-4, 0.1)
+    if not np.isfinite(h).all():
+        return np.full(len(s["flux"]), np.nan)
+    g = np.array([(prob.linear(p + d)[1] - prob.linear(p - d)[1]) / (2 * d.max()) for d in np.diag(h)])
+    return np.einsum("ib,ij,jb->b", g, C, g)
 
 
 def _psf_slope(bands, s, kw, h=0.01):
@@ -599,7 +646,9 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
     """Fit one elliptical Sersic profile (shared shape and centre, one flux and one constant sky per band) to one or more
     images of the same galaxy on the same pixel grid.
 
-    images, ivars, psfs  2-D arrays, lists of them or dicts keyed by band (ivar 0 = ignore; psfs: one per band or one for all)
+    images, ivars, psfs  2-D arrays, lists of them (paired by position) or dicts keyed by band (paired by key; for a list of images
+                         the keys are the names in `bands`); ivar 0 = ignore.  One ivar, PSF or mask serves all bands; any other
+                         number than one per image raises ValueError
     x0, y0               starting centre in pixels (0-based, x = column); pixscale arcsec per pixel
     masks                True = neighbour / bad pixel (or fold them into ivar = 0)
     n_fixed / n_range / n_prior   index fixed, its limits (Tractor's 0.5-6), or a Gaussian prior: (mean, sigma) in n, or
@@ -613,8 +662,8 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
     noise                'ivar': bootstrap noise white from ivar; 'measured': with the covariance measured in the residual
                          away from the galaxy (resampled or coadded images: neighbouring pixels are correlated)
     resolve_level        one-sided confidence of the resolved test and of the upper limit
-    min_dchi2            a size is returned only where a round profile beats a point source (PSF widened by the PSF error)
-                         by at least this chi2; between the resolved test and this, status 'marginal': upper limit, and the
+    min_dchi2            a size is returned only where a round profile beats a point source (PSF up to 1.64
+                         psf_fwhm_err wider) by at least this chi2; between the resolved test and this, status 'marginal': upper limit, and the
                          value only as re_marginal_arcsec
     wcs                  astropy WCS of the images: adds pa_deg (north through east)
 
@@ -625,6 +674,11 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
       re_upper_arcsec    circularised upper limit of a round profile of index upper_index, when not resolved
       n, n_err, q, q_err, q_ml (before the noise correction), theta_rad (pixel frame, from +x toward +y), pa_deg
       x0, y0, flux, flux_err, sky (dicts by band), chi2, dof, dchi2_resolved, fwhm_arcsec (dict by band)
+      flux_err           1-sigma noise error of the total flux with centre, size, index and ellipse free (SYNTHETIC, 5 x 100 draws:
+                         pulls 0.95-1.09 wide; with the shape held fixed, as up to version 0.8.0, 1.9-7.2).  Not in it: correlated
+                         noise, and the PSF width error (2 % in width moves the flux by 0.1 % for n = 1, 1-2 % for n = 4)
+      flux_err_fixed_shape   the same at the fitted shape (dict by band): the error of a colour between bands of one fit (pulls
+                         0.90-1.10), because the shape part is common to them
       re_ml_arcsec       plain maximum-likelihood major axis (no correction)
       cal_dex            calibration shift applied to log10 re (0 without calibrate)
       resolved, status ('ok', 'calibrated', 'unresolved', 'marginal', 'failed'), flags, seconds
@@ -632,8 +686,8 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
     """
     from scipy.stats import chi2 as _chi2, norm
     t0 = time.time()
-    B = _bands(images, ivars, psfs, masks, psf_oversample, psf_has_pixel, sampling)
-    names = list(images.keys()) if isinstance(images, dict) else (list(bands) if bands is not None else [f"b{i}" for i in range(len(B))])
+    B = _bands(images, ivars, psfs, masks, psf_oversample, psf_has_pixel, sampling, bands)
+    names = [f"b{i}" if b is None else b for i, b in enumerate(_names(images, bands))]
     fws = [psf_fwhm(b.psf, psf_oversample) for b in B]
     fw = float(min(fws))
     kw = dict(n_fixed=n_fixed, n_range=n_range, n_prior=n_prior, e_prior=e_prior, fit_sky=fit_sky, sky=sky, n0=n0,
@@ -653,9 +707,11 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
             flux_err.append(float(np.sqrt(np.linalg.inv((A * b.ivar.ravel()[:, None]).T @ A)[0, 0])))
         except np.linalg.LinAlgError:
             flux_err.append(np.nan)
+    fixed = np.array(flux_err)                       # the detection test below is about light at this place, not about its total
+    flux_err = np.sqrt(fixed ** 2 * max(s["chi2"] / max(s["dof"], 1), 1.0) + _flux_var_shape(s))
     th = s["theta"] % np.pi
     out.update(n=s["n"], n_err=s["se_n"], q=s["q"], q_ml=s["q_ml"], theta_rad=th, x0=s["x0"], y0=s["y0"], chi2=s["chi2"], dof=s["dof"],
-               flux=dict(zip(names, s["flux"])), flux_err=dict(zip(names, flux_err)), sky=dict(zip(names, s["sky"])),
+               flux=dict(zip(names, s["flux"])), flux_err=dict(zip(names, flux_err)), flux_err_fixed_shape=dict(zip(names, fixed)), sky=dict(zip(names, s["sky"])),
                re_ml_arcsec=s["re_ml"] * pixscale, nfev=s["nfev"])
     if wcs is not None:
         xi, eta = wcs.pixel_scale_matrix @ np.array([np.cos(th), np.sin(th)])
@@ -666,7 +722,7 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
         out["flags"].append(f"poor fit: chi2/dof {s['chi2'] / max(s['dof'], 1):.1f} (unmasked neighbour or artefact?)")
     if s["prob"].n_fixed is None and min(s["n"] - n_range[0], n_range[1] - s["n"]) < 0.02 * (n_range[1] - n_range[0]):
         out["flags"].append("n at a limit")
-    if not any(f > 5 * e for f, e in zip(s["flux"], flux_err)):
+    if not any(f > 5 * e for f, e in zip(s["flux"], fixed)):
         out["flags"].append("no source: flux below 5 sigma in every band")
         out.update(status="failed", seconds=time.time() - t0)
         return out
@@ -678,7 +734,7 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
     z, dchi2 = norm.ppf(resolve_level), _chi2.ppf(2 * resolve_level - 1, 1)
     kr = dict(kw, n_fixed=upper_index, q_fixed=(1.0, 0.0), n_prior=None)
     rr = _measure(B, s["x0"], s["y0"], fw, kr, max_nfev, start=(max(s["re_circ"], 0.1), upper_index, 1.0, 0.0))
-    c_pt = _point_chi2(_rebanded(B, 1 + z * psf_fwhm_err), s["x0"], s["y0"], kw, max_nfev)
+    c_pt = _point_chi2_wider(B, s["x0"], s["y0"], 1 + z * psf_fwhm_err, kw, max_nfev)
     out["dchi2_resolved"] = float(c_pt - rr["chi2"])
     if not out["dchi2_resolved"] >= min_dchi2:
         Bn = _rebanded(B, 1 - psf_fwhm_err) if psf_fwhm_err else B
@@ -1063,11 +1119,13 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
     fit_bands).  Returns the fit dict plus psf_source, psf_info, the Tractor row of the target (tractor_type,
     tractor_shape_r, tractor_sersic, ...), the bands used, the masked share and the cutout layer.
 
-    psf      'stars' (default): psf_from_stars, i.e. measured in the image; bands that find no two stars fall back to the
-             viewer's coadd PSF for all bands (psf_source 'viewer (too few stars)').  'viewer': always the viewer's.
+    psf      'stars' (default): psf_from_stars, i.e. measured in the image; only the bands that find no two stars take the
+             viewer's coadd PSF (psf_source 'viewer (too few stars)' if that is every band, else 'stars (viewer: z)' with
+             the bands named).  'viewer': always the viewer's.  A flag says when the viewer's r stamp is less than 0.55 of the
+             Tractor's psfsize_r wide: then the two are not on one pixel scale and the sizes are wrong.
     psfs     dict band -> PSF stamp to use instead
-    psf_fwhm_err  default: the star-to-star spread of the widths (0.02-0.1); 0.1 for the viewer's PSF, which is right to 2 %
-             in most bands and 14-24 % off in about one in four; 0.03 for given stamps
+    psf_fwhm_err  default: the star-to-star spread of the widths (0.02-0.1); 0.1 as soon as one band uses the viewer's PSF, which is
+             right to 2 % in most bands and 14-24 % off in about one in four; 0.03 for given stamps
     The cutout is resampled by the viewer (noise correlated between pixels; ivar does not know): use calibrate=True with
     noise='measured' for errors that know it.
     Real-data floor (sys_floor, by fitted R_e / FWHM; module text): re_sys_dex, and re_err_total_dex = hypot(re_err_dex,
@@ -1085,17 +1143,26 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
     rs = float(row["shape_r"]) if row is not None and np.isfinite(row["shape_r"]) else 1.0
     size = size_arcsec or float(np.clip(12 * rs, 30.0, 120.0))
     cut = imphot.legacy_cutout(ra, dec, size, bands, layer)
-    want = [b for b in cut["bands"] if fit_bands is None or b in fit_bands]
+    want = [b for i, b in enumerate(cut["bands"]) if (cut["ivar"][i] > 0).mean() > 0.5 and (fit_bands is None or b in fit_bands)]
+    if not want:                                                     # a band without data (often i) must not decide which PSF the others get
+        return dict(status="failed", flags=["no band with data"], layer=cut["layer"])
     psfd, source, info = dict(psfs or {}), "given", {}
     if not psfs and psf == "stars":
-        psfd, info = psf_from_stars(ra, dec, bands, layer=layer, catalogue=cat)
+        psfd, info = psf_from_stars(ra, dec, "".join(want), layer=layer, catalogue=cat)
         source = "stars"
-    if not psfs and any(b not in psfd for b in want):              # asked for, or too few stars in some band
-        source = "viewer" if psf != "stars" else "viewer (too few stars)"
-        psfd = imphot.legacy_psf(ra, dec, cut["layer"] if cut["layer"] != "ls-dr9-north" else layer, "".join(cut["bands"]))
-    use = [i for i, b in enumerate(cut["bands"]) if (cut["ivar"][i] > 0).mean() > 0.5 and b in psfd and (fit_bands is None or b in fit_bands)]
+    lack = [] if psfs else [b for b in want if b not in psfd]
+    if lack:                                                         # asked for, or too few stars in some band
+        source = "viewer" if psf != "stars" else f"stars (viewer: {''.join(lack)})" if len(lack) < len(want) else "viewer (too few stars)"
+        got = imphot.legacy_psf(ra, dec, cut["layer"] if cut["layer"] != "ls-dr9-north" else layer, "".join(lack), pixscale=cut["pixscale"])
+        psfd.update({b: got[b] for b in lack if b in got})
+    odd = []
+    if "r" in lack and "r" in psfd and cat is not None and "psfsize_r" in cat and (cat["psfsize_r"] > 0).any():
+        w, size_r = psf_fwhm(psfd["r"]) * cut["pixscale"], float(np.median(cat["psfsize_r"][cat["psfsize_r"] > 0]))
+        if w < 0.55 * size_r:
+            odd = [f"PSF: the viewer's r stamp is {w:.2f} arcsec wide, the Tractor's psfsize_r {size_r:.2f}: wrong pixel scale?"]
+    use = [i for i, b in enumerate(cut["bands"]) if b in want and b in psfd]
     if not use:
-        return dict(status="failed", flags=["no band with data and PSF"], layer=cut["layer"])
+        return dict(status="failed", flags=["no PSF for any band with data"], layer=cut["layer"])
     ims, ivs = [cut["image"][i] for i in use], [cut["ivar"][i] for i in use]
     x0, y0 = cut["xy"]
     mask = np.zeros(ims[0].shape, bool)
@@ -1111,13 +1178,14 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
         mask &= np.hypot(xx - x0, yy - y0) > fwhm / cut["pixscale"]          # never mask the target's core
     if fit_kw.get("psf_fwhm_err") is None:
         sd = [info[b]["width_sd"] for b in info if b in [cut["bands"][i] for i in use]]
-        fit_kw["psf_fwhm_err"] = float(np.clip(np.median(sd), 0.02, 0.1)) if source == "stars" else 0.1 if source.startswith("viewer") else 0.03
+        fit_kw["psf_fwhm_err"] = 0.1 if lack else float(np.clip(np.median(sd), 0.02, 0.1)) if source == "stars" else 0.03
     f = fit_sersic(ims, ivs, [psfd[cut["bands"][i]] for i in use], x0, y0, cut["pixscale"], masks=[mask] * len(use),
                    bands=[cut["bands"][i] for i in use], wcs=cut["wcs"], **fit_kw)
     if f["status"] == "failed" and any("image too small" in x for x in f["flags"]) and size < 120.0 and size_arcsec is None:
         g = from_legacy(ra, dec, bands, 120.0, layer, cat, mask_neighbours, max_sep, fit_bands, psf, psfd, sys_floor, **fit_kw)
-        g.update(psf_source=source, psf_info=info)
+        g.update(psf_source=source, psf_info=info, flags=g["flags"] + odd)
         return g
+    f["flags"] += odd
     f.update(psf_source=source, psf_info=info, psf_fwhm_err=fit_kw["psf_fwhm_err"], bands_used="".join(cut["bands"][i] for i in use), masked_frac=float(mask.mean()), layer=cut["layer"], size_arcsec=size)
     rx = next((f.get(k) for k in ("re_arcsec", "re_marginal_arcsec", "re_upper_arcsec") if np.isfinite(f.get(k, np.nan))), np.nan)
     if np.isfinite(rx) and sys_floor:

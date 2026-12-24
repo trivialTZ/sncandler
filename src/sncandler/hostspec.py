@@ -245,7 +245,9 @@ def fit_complex(lam, flux, var, lines, window, dv=(-600.0, 600.0), sig=(30.0, 60
     """Linear continuum x fixed absorption troughs [(lambda0, EW, sigma_A)] + Gaussian lines with one velocity offset dv
     (km/s, about the given z) and one TOTAL width sigma (km/s, instrument included) inside `window` (rest A).
     lines: list of free lines, each [(name, weight), ...] with tied companions.  Returns a dict: flux, cov (flux covariance),
-    cont / econt (unabsorbed continuum at each line), dv, sig, chi2nu, flags; ok False with a reason otherwise."""
+    cont / econt (unabsorbed continuum at each line), cov_cont (its covariance with that line's flux), dv, sig, chi2nu,
+    flags; ok False with a reason otherwise.  A few masked pixels on a line only raise its error; with no good pixel within 3 A (two
+    pixels, if that is more) of a line's centre the complex is not covered."""
     out = dict(ok=False, flags=[])
     m = (lam >= window[0]) & (lam <= window[1]) & np.isfinite(flux) & (var > 0)
     if m.sum() < 10:
@@ -254,9 +256,9 @@ def fit_complex(lam, flux, var, lines, window, dv=(-600.0, 600.0), sig=(30.0, 60
     dl = np.median(np.diff(x0))
     cen = [LAM[c[0][0]] for c in lines]
     out["coverage"] = float(m.sum() * dl / (window[1] - window[0]))
-    if out["coverage"] < min_cov or any(not (x0[0] + 5 * dl < c < x0[-1] - 5 * dl) or (np.abs(x0 - c) < max(3.0, 2 * dl)).sum() < 3 for c in cen):
+    if out["coverage"] < min_cov or any(not (x0[0] + 5 * dl < c < x0[-1] - 5 * dl) or not (np.abs(x0 - c) < max(3.0, 2 * dl)).any() for c in cen):
         return out | dict(flags=["no_coverage"])
-    lo, hi = _edges(x0)
+    lo, hi = (e[m] for e in _edges(lam))             # the pixels' own edges: a masked neighbour does not make a pixel wider
     x, sw, nl = (x0 - np.mean(window)) / 100.0, 1 / np.sqrt(v), len(lines)
 
     def trough(d):
@@ -280,7 +282,8 @@ def fit_complex(lam, flux, var, lines, window, dv=(-600.0, 600.0), sig=(30.0, 60
         chi2nu = float(best[0] / max(1, x.size - 2 - nl))
         cov = np.linalg.inv(A @ A.T) * max(1.0, chi2nu)
         return out | dict(ok=True, flux=best[1][2:2 + nl], cov=cov[2:, 2:], cont=g @ best[1][:2], econt=np.sqrt(np.einsum("ij,jk,ik->i", g, cov[:2, :2], g)),
-                          dv=float(dv[0]), sig=float(sig[0]), chi2nu=chi2nu, npix=int(x.size), flags=["fixed_kinematics"])
+                          cov_cont=np.einsum("ij,ji->i", g, cov[:2, 2:]), dv=float(dv[0]), sig=float(sig[0]), chi2nu=chi2nu, npix=int(x.size),
+                          flags=["fixed_kinematics"])
     lb, ub = np.r_[[-np.inf] * (2 + nl), dv[0], sig[0]], np.r_[[np.inf] * (2 + nl), dv[1], sig[1]]
     p0, eps = best[1].copy(), 1e-6 * (ub[-2:] - lb[-2:])
     p0[-2:] = np.clip(p0[-2:], lb[-2:] + eps, ub[-2:] - eps)
@@ -300,24 +303,29 @@ def fit_complex(lam, flux, var, lines, window, dv=(-600.0, 600.0), sig=(30.0, 60
         out["flags"].append("singular_covariance")
     g = np.array([[1.0, (c * (1 + p[-2] / C_KMS) - np.mean(window)) / 100.0] for c in cen])
     return out | dict(ok=True, flux=p[2:2 + nl], cov=cov[2:2 + nl, 2:2 + nl], cont=g @ p[:2], econt=np.sqrt(np.einsum("ij,jk,ik->i", g, cov[:2, :2], g)),
-                      dv=float(p[-2]), sig=float(p[-1]), chi2nu=chi2nu, npix=int(x.size))
+                      cov_cont=np.einsum("ij,ji->i", g, cov[:2, 2:2 + nl]), dv=float(p[-2]), sig=float(p[-1]), chi2nu=chi2nu, npix=int(x.size))
 
 
 def fit_lines(table, z, complexes=("red", "blue", "sii"), trough_ew=2.0, trough_sigma=10.0, continuum=None, snr=3.0,
               det_free=5.0, sig_default=60.0, limit_conf=0.95):
     """Emission lines of one spectrum at heliocentric z.  Returns (lines, cov): one row per line with flux (table flux unit x A),
     err, snr, det, ew, ew_err (rest A, emission positive), cont, upper, dv, sigma_kms, chi2nu, flags; and the flux
-    covariance (block diagonal over complexes).
+    covariance (block diagonal over complexes).  A line outside the data has flux nan, det False and the flag no_coverage.
 
     Kinematics are free only where a complex's combined S/N (hypot over its lines) reaches det_free; otherwise they are
     fixed: at the red complex's values, or at dv = 0 and sigma_default (km/s) with the table's FWHM added.
     Free kinematics on noise chase noise peaks and give pulls of 1.6 on empty spectra (SYNTHETIC test).
-    Hbeta and [S II] take their velocity within +-100 km/s and width within x1.5 of a free red complex.
+    Hbeta and [S II] take their velocity within +-100 km/s and width within x1.5 of a free red complex.  The red width is
+    carried over as an INTRINSIC width: its instrumental part (the table's fwhm) is replaced by that at the other lines,
+    1.35 times larger in km/s at Hbeta where the FWHM is constant in A (MUSE, CALIFA, slits); carried over unchanged it cost a
+    weak Hbeta 10-16 % of its flux there.
     trough_ew: fixed stellar Balmer absorption (rest A EW, Gaussian sigma trough_sigma A) under Halpha and Hbeta; the
       emission fluxes are corrected for it.  det is decided on the fit WITHOUT troughs, so the assumption cannot create a
       line.  Use 0 when `continuum` (a stellar model on the table grid, e.g. stellar_continuum) is subtracted first.
     upper = max(flux, 0) + z err at one-sided confidence limit_conf (floored at zero flux).
-    EW: flux over the unabsorbed local continuum, or with `continuum` over the model's side-band pseudo-continuum.
+    EW: flux over the unabsorbed local continuum, or with `continuum` over the model's side-band pseudo-continuum; nan where
+      that is not positive.  ew_err holds the errors of the flux and of the fitted continuum with their covariance (SYNTHETIC
+      pull SD 0.96-1.01 for EW 6 to 280 A; 7.8 at 280 A without the continuum term), not the error of a stellar model.
     err is the photon error.  Two pipelines' continuum models on the SAME spectra differ by 0.03-0.05 dex (NMAD) in
     strong lines, 2-3 x the photon error of high-S/N DESI hosts: add a continuum-model term for bright galaxies."""
     lam, f, var, good, *c = rest_frame(table, z, *([continuum] if continuum is not None else []))
@@ -328,24 +336,33 @@ def fit_lines(table, z, complexes=("red", "blue", "sii"), trough_ew=2.0, trough_
 
     fw = table["fwhm"].to_numpy(float)
 
-    def sig_fixed(name):                                 # sig_default (km/s) with the instrument added in quadrature
+    def inst(name):                                      # instrumental sigma (km/s) at a complex; 0 where the table has no fwhm
         l0 = LAM[next(iter(COMPLEXES[name][1]))]
-        inst = np.interp(l0, lam, np.where(np.isfinite(fw), fw, 0.0)) / (1 + z) / FWHM * C_KMS / l0
-        return float(np.hypot(sig_default, inst))
+        return float(np.interp(l0, lam, np.where(np.isfinite(fw), fw, 0.0)) / (1 + z) / FWHM * C_KMS / l0)
+
+    def sig_tied(s_red, name):                           # the red complex's total width moved to another complex
+        a, b = inst("red"), inst(name)
+        if not (a > 0 and b > 0):                        # one of them unknown: the width in km/s is all there is
+            return s_red
+        # a line narrower than the quoted resolution: the quoted one is wrong, and only its ratio is used, within x1.5
+        return max(float(np.hypot(np.sqrt(s_red ** 2 - a ** 2), b) if s_red > a else s_red * np.clip(b / a, 1 / 1.5, 1.5)), 30.0)
 
     def run(tr):
-        fits, kin, fix = {}, {}, None
+        fits, red = {}, None
         for name in complexes:
             win, lines = COMPLEXES[name]
             ab = tuple((LAM[n], tr, trough_sigma) for n in lines if n in ("Halpha", "Hbeta")) if tr > 0 else ()
+            d, s, kin = 0.0, float(np.hypot(sig_default, inst(name))), {}        # sig_default with the instrument in quadrature
+            if red is not None:
+                d, s = red[0], sig_tied(red[1], name)
+                kin = dict(dv=(max(-600, d - 100), min(600, d + 100)), sig=(min(max(30, s / 1.5), 400), min(600, s * 1.5)))
             r = fit_complex(lam, f, var, list(lines.values()), win, troughs=ab, **kin)
             if r.get("ok") and not np.hypot.reduce(r["flux"] / np.sqrt(np.diag(r["cov"]))) >= det_free:
-                d, s = fix or (0.0, sig_fixed(name))         # weak complexes get fixed kinematics
+                # weak complexes get fixed kinematics
                 r = fit_complex(lam, f, var, list(lines.values()), win, dv=(d, d), sig=(s, s), troughs=ab, n_sig=1)
             fits[name] = r
             if name == "red" and r.get("ok") and "fixed_kinematics" not in r["flags"]:
-                kin = dict(dv=(max(-600, r["dv"] - 100), min(600, r["dv"] + 100)), sig=(max(30, r["sig"] / 1.5), min(600, r["sig"] * 1.5)))
-                fix = (r["dv"], r["sig"])
+                red = (r["dv"], r["sig"])
         return fits
     raw = run(0.0)
     fits = run(trough_ew) if trough_ew > 0 else raw
@@ -354,7 +371,7 @@ def fit_lines(table, z, complexes=("red", "blue", "sii"), trough_ew=2.0, trough_
         r, r0, names = fits[name], raw[name], list(COMPLEXES[name][1])
         for i, n in enumerate(names):
             if not r.get("ok"):
-                rows.append(dict(line=n, complex=name, flags=";".join(r["flags"])))
+                rows.append(dict(line=n, complex=name, det=False, flags=";".join(r["flags"])))
                 continue
             F, e = r["flux"][i], np.sqrt(r["cov"][i, i])
             s0 = r0["flux"][i] / np.sqrt(r0["cov"][i, i]) if r0.get("ok") else np.nan
@@ -362,10 +379,13 @@ def fit_lines(table, z, complexes=("red", "blue", "sii"), trough_ew=2.0, trough_
             if continuum is not None:                     # stellar model: side-band pseudo-continuum, not the model's own trough
                 sb = [np.nanmean(c[0][(lam >= a) & (lam <= b)]) for a, b in EW_SIDEBANDS[n]]
                 C = C + np.interp(LAM[n], [np.mean(EW_SIDEBANDS[n][0]), np.mean(EW_SIDEBANDS[n][1])], sb)
-            rows.append(dict(line=n, complex=name, flux=F, err=e, snr=F / e, det=bool(s0 >= snr), ew=F / C, ew_err=e / C, cont=C,
+            C = C if C > 0 else np.nan                    # no equivalent width against a continuum lost in noise or sky
+            ew_err = np.sqrt(e ** 2 + (F / C * r["econt"][i]) ** 2 - 2 * F / C * r["cov_cont"][i]) / C
+            rows.append(dict(line=n, complex=name, flux=F, err=e, snr=F / e, det=bool(s0 >= snr), ew=F / C, ew_err=ew_err, cont=C,
                              upper=max(F, 0.0) + z1 * e, dv=r["dv"], sigma_kms=r["sig"], chi2nu=r["chi2nu"], flags=";".join(r["flags"])))
         blocks.append(fits[name]["cov"] if r.get("ok") else np.full((len(names), len(names)), np.nan))
-    L = pd.DataFrame(rows).set_index("line")
+    L = pd.DataFrame(rows, columns=["line", "complex", "flux", "err", "snr", "det", "ew", "ew_err", "cont", "upper", "dv", "sigma_kms",
+                                    "chi2nu", "flags"]).set_index("line")       # every column, also when nothing is covered
     n = [len(b) for b in blocks]
     cov = np.full((sum(n), sum(n)), 0.0)
     for k, b in enumerate(blocks):
@@ -661,6 +681,13 @@ def _detected(lines, keys, snr):
     return True
 
 
+def _missing(lines, keys, snr=3.0):
+    """'' or why a quantity made of these lines cannot be given: 'X not covered' (no flux) or 'X below S/N 3'."""
+    gone = [k for k in keys if not all(k_ in lines.index and np.isfinite(lines.at[k_, "flux"]) for k_ in (("SII6716", "SII6731") if k == "SII" else (k,)))]
+    weak = [k for k in keys if k not in gone and not _detected(lines, (k,), snr)]
+    return "; ".join([f"{' and '.join(gone)} not covered"] * bool(gone) + [f"{' and '.join(weak)} below S/N {snr:g}"] * bool(weak))
+
+
 def k_lambda(lam_A, law="ccm89", rv=None):
     """A_lambda / E(B-V) of a law in dustlaw.LAWS.  R_V is 3.1 by default, 4.05 for calzetti00 (a starburst attenuation law)."""
     rv = (4.05 if law == "calzetti00" else 3.1) if rv is None else rv
@@ -671,19 +698,20 @@ def balmer_ebv(lines, cov, law="ccm89", rv=None, intrinsic=CASE_B["Halpha"], snr
     """Gas E(B-V) from Halpha/Hbeta: 2.5 / (k_Hb - k_Ha) log10(ratio / intrinsic).  Not clipped: a value below 0 is
     returned and flagged (noise or a wrong absorption correction, not negative dust).  Case B 2.86 assumes T_e = 1e4 K,
     n_e = 1e2 cm^-3; 3.1 is the usual choice for AGN-like gas.  Returns dict(ebv, err, grad, reason)."""
-    if not _detected(lines, ("Halpha", "Hbeta"), snr):
-        return dict(ebv=np.nan, err=np.nan, grad=None, reason=f"Halpha or Hbeta below S/N {snr}")
+    if why := _missing(lines, ("Halpha", "Hbeta"), snr):
+        return dict(ebv=np.nan, err=np.nan, grad=None, reason=why)
     a = 2.5 / (k_lambda(LAM["Hbeta"], law, rv) - k_lambda(LAM["Halpha"], law, rv))
     v, e, g = log_combo(lines, cov, {"Halpha": a, "Hbeta": -a}, -a * np.log10(intrinsic))
     return dict(ebv=v, err=e, grad=g, reason="negative: Halpha/Hbeta below Case B" if v < 0 else "")
 
 
-# (index coefficients on log10 flux, polynomial a + b x or 'd16', calibrated index range, scatter dex, reference)
+# (index coefficients on log10 flux, polynomial a + b x or 'd16', calibrated index range, scatter dex, reference).  D16's range is
+# that of its models, 0.1 to 3 times 12 + log(O/H) = 8.77 (7.77 to 9.25), put through its eq. 3.
 CALIB = {"PP04_N2": ({"NII6584": 1, "Halpha": -1}, (8.90, 0.57), (-2.5, -0.3), 0.18, "Pettini & Pagel 2004 eq. 1; 68 % scatter"),
          "PP04_O3N2": ({"OIII5007": 1, "Hbeta": -1, "NII6584": -1, "Halpha": 1}, (8.73, -0.32), (-1.0, 1.9), 0.14, "Pettini & Pagel 2004 eq. 3"),
          "M13_N2": ({"NII6584": 1, "Halpha": -1}, (8.743, 0.462), (-1.6, -0.2), 0.16, "Marino et al. 2013, T_e based"),
          "M13_O3N2": ({"OIII5007": 1, "Hbeta": -1, "NII6584": -1, "Halpha": 1}, (8.533, -0.214), (-1.1, 1.7), 0.18, "Marino et al. 2013, T_e based"),
-         "D16": ({"NII6584": 1.264, "SII": -1, "Halpha": -0.264}, "d16", (-np.inf, np.inf), None,
+         "D16": ({"NII6584": 1.264, "SII": -1, "Halpha": -0.264}, "d16", (-0.95, 0.40), None,
                  "Dopita et al. 2016: y = log [N II]/[S II] + 0.264 log [N II]/Ha; 8.77 + y + 0.45 (y + 0.3)^5")}
 
 
@@ -692,14 +720,18 @@ def metallicity(lines, cov, name="PP04_O3N2", snr=3.0, star_forming=True):
     includes the [N II] shared by both ratios).  Each calibration is
     only for star-forming gas: pass star_forming = (classify(...)['bpt'] == 'SF').  Published calibrations disagree by up
     to 0.7 dex (Kewley & Ellison 2008): compare galaxies on one calibration only.  err excludes the calibration's own
-    scatter (returned separately).  Returns dict(oh, err, index, grad, scatter, reason)."""
+    scatter (returned separately).  An index outside the calibrated range gives a value and says so in reason; for D16 the
+    value is nan where its fifth-order term passes 0.15 dex (y < -1.1 or > 0.5), because it then runs away (12 + log(O/H) =
+    6.0 at y = -1.53).  Returns dict(oh, err, index, grad, scatter, reason)."""
     c, poly, rng, scatter, ref = CALIB[name]
     nan = dict(oh=np.nan, err=np.nan, index=np.nan, grad=None, scatter=scatter, ref=ref)
     if not star_forming:
         return nan | dict(reason="not star-forming gas")
-    if not _detected(lines, c, snr):
-        return nan | dict(reason=f"a line below S/N {snr}")
+    if why := _missing(lines, c, snr):
+        return nan | dict(reason=why)
     x, ex, g = log_combo(lines, cov, c)
+    if poly == "d16" and abs(x + 0.3) > 0.8:
+        return nan | dict(index=x, reason=f"index {x:.2f} far outside the calibrated range")
     oh, d = (8.77 + x + 0.45 * (x + 0.3) ** 5, 1 + 2.25 * (x + 0.3) ** 4) if poly == "d16" else (poly[0] + poly[1] * x, poly[1])
     return dict(oh=oh, err=abs(d) * ex, index=x, grad=d * g, scatter=scatter, ref=ref,
                 reason="" if rng[0] < x < rng[1] else "index outside the calibrated range")
@@ -709,19 +741,23 @@ def sfr_halpha(lines, cov, z_cmb, z_hel=None, dust=True, law="ccm89", rv=None, f
     """log10 SFR (Msun/yr, Kroupa IMF) = log10 L(Halpha) - 41.27 (Kennicutt & Evans 2012, Table 1; the
     constant 5.45e-42 of Calzetti 2013 is 1.5 % higher).  dust=True corrects with this spectrum's Balmer decrement and
     propagates both lines (with CCM89 log L = 3.36 log Ha - 2.36 log Hb + const: the Hbeta error usually dominates); a
-    ratio below Case B gets no correction (E(B-V) clipped at 0).  It is the SFR INSIDE the fibre or
-    aperture.  Distance: flat LCDM H0 70, Om 0.3 (sky.COSMO).  Returns dict(log_sfr, err, grad, reason)."""
-    if not _detected(lines, ("Halpha",) + (("Hbeta",) if dust else ()), 3.0):
-        return dict(log_sfr=np.nan, err=np.nan, grad=None, reason="Halpha (or Hbeta) below S/N 3")
+    ratio below Case B gets no correction (E(B-V) clipped at 0), but keeps the error and gradient of the corrected value: the
+    dust is no better known on that side of zero.  log_sfr_unclipped follows the measured ratio through zero: use it in the
+    mean of many galaxies, where clipping biases high (SYNTHETIC, no dust: +0.02 to +0.05 dex).  Neither is good for that with
+    Hbeta below S/N 6: weights 1 / err^2 then pull the unclipped mean 0.04 to 0.12 dex low.  It is the SFR INSIDE the fibre or
+    aperture.  Distance: flat LCDM H0 70, Om 0.3 (sky.COSMO); nan where z_cmb <= 0, which is no distance.  Returns dict(log_sfr,
+    err, grad, reason, log_sfr_unclipped)."""
+    if why := _missing(lines, ("Halpha",) + (("Hbeta",) if dust else ())):
+        return dict(log_sfr=np.nan, err=np.nan, grad=None, reason=why, log_sfr_unclipped=np.nan)
+    if not z_cmb > 0:
+        return dict(log_sfr=np.nan, err=np.nan, grad=None, reason=f"z_cmb = {z_cmb:g} is no distance", log_sfr_unclipped=np.nan)
     const = np.log10(4 * np.pi * (COSMO.luminosity_mpc(z_cmb, z_hel) * MPC_CM) ** 2 * flux_unit) - log_c
-    coef, reason = {"Halpha": 1.0}, ""
-    if dust and balmer_ebv(lines, cov, law, rv)["ebv"] > 0:
-        a = k_lambda(LAM["Halpha"], law, rv) / (k_lambda(LAM["Hbeta"], law, rv) - k_lambda(LAM["Halpha"], law, rv))
-        coef, const = {"Halpha": 1 + a, "Hbeta": -a}, const - a * np.log10(CASE_B["Halpha"])
-    elif dust:
-        reason = "Halpha/Hbeta below Case B: no dust correction"
-    v, e, g = log_combo(lines, cov, coef, const)
-    return dict(log_sfr=v, err=e, grad=g, reason=reason)
+    v, e, g = log_combo(lines, cov, {"Halpha": 1.0}, const)
+    if not dust:
+        return dict(log_sfr=v, err=e, grad=g, reason="", log_sfr_unclipped=v)
+    a = k_lambda(LAM["Halpha"], law, rv) / (k_lambda(LAM["Hbeta"], law, rv) - k_lambda(LAM["Halpha"], law, rv))
+    u, e, g = log_combo(lines, cov, {"Halpha": 1 + a, "Hbeta": -a}, const - a * np.log10(CASE_B["Halpha"]))
+    return dict(log_sfr=max(u, v), err=e, grad=g, reason="" if u > v else "Halpha/Hbeta below Case B: no dust correction", log_sfr_unclipped=u)
 
 
 def bpt_class(n2ha, o3hb, four_lines_ok, ha_sn):
@@ -740,10 +776,11 @@ def bpt_class(n2ha, o3hb, four_lines_ok, ha_sn):
 
 
 def whan_class(ha_ew, n2ha):
-    """WHAN (Cid Fernandes+11): emission EW(Ha) in A (positive), log [N II]/Ha."""
+    """WHAN (Cid Fernandes+11): emission EW(Ha) in A (positive), log [N II]/Ha.  RETIRED_OR_PASSIVE means EW < 3 A; at larger
+    EW a ratio that is nan ([N II] lost in the noise) gives UNK."""
     e, x = np.asarray(ha_ew, float), np.asarray(n2ha, float)
     c = np.full(e.shape, "UNK", dtype=object)
-    c[np.isfinite(e)] = "RETIRED_OR_PASSIVE"
+    c[np.isfinite(e) & (e < 3)] = "RETIRED_OR_PASSIVE"
     c[np.isfinite(e) & (e >= 3) & np.isfinite(x) & (x < -0.4)] = "SF"
     c[np.isfinite(e) & (e >= 3) & (e < 6) & np.isfinite(x) & (x >= -0.4)] = "WAGN"
     c[np.isfinite(e) & (e >= 6) & np.isfinite(x) & (x >= -0.4)] = "SAGN"
@@ -752,13 +789,13 @@ def whan_class(ha_ew, n2ha):
 
 def fibre_passive(whan, ha_ew, d4000):
     """Does a central spectrum support a passive label?  +1 supported, -1 contradicted, 0 neither, -9 no spectrum.
-    Supported: WHAN retired or EW(Ha) < 3, unless Dn4000 < 1.5.  Contradicted: WHAN SF, EW >= 6 (not AGN), or Dn4000 < 1.3.
+    Supported: EW(Ha) < 3 (WHAN retired where no EW is given), unless Dn4000 < 1.5.  Contradicted: WHAN SF, EW >= 6 (not AGN), or Dn4000 < 1.3.
     Spectra are a check, not a truth label."""
     w = np.char.lower(np.asarray(whan, dtype=str))
     e, d = np.asarray(ha_ew, float), np.asarray(d4000, float)
     pas = np.isin(w, ["retired", "passive", "retired_or_passive"])
     has = np.isfinite(e) | np.isfinite(d) | np.isin(w, ["sf", "wagn", "sagn"]) | pas
-    sup = (pas | (np.isfinite(e) & (e < 3))) & ~(np.isfinite(d) & (d < 1.5))
+    sup = np.where(np.isfinite(e), e < 3, pas) & ~(np.isfinite(d) & (d < 1.5))
     con = (w == "sf") | (np.isfinite(e) & (e >= 6) & ~np.isin(w, ["wagn", "sagn"])) | (np.isfinite(d) & (d < 1.3))
     return np.where(~has, -9, np.where(con, -1, np.where(sup, 1, 0)))
 
@@ -766,16 +803,23 @@ def fibre_passive(whan, ha_ew, d4000):
 def classify(lines, snr=3.0):
     """BPT ([N II]) and WHAN class.  BPT with all four lines at S/N >= snr: SF below Kauffmann+03, AGN above Kewley+01
     split SEY / LINER by Schawinski+07 (y = 1.05 x + 0.45), COMP between; N2SF / N2UNK with only Halpha and [N II]
-    (x < -0.4, Brinchmann+04); WEAK / NOEM otherwise.  WHAN (Cid Fernandes+11): SF, SAGN, WAGN, RETIRED_OR_PASSIVE."""
+    (x < -0.4, Brinchmann+04); WEAK (Halpha only) / NOEM (Halpha observed, below S/N snr) / UNK (Halpha not observed).
+    WHAN (Cid Fernandes+11): SF, SAGN, WAGN, RETIRED_OR_PASSIVE (EW < 3 A), UNK.  At EW >= 3 A with [N II] below S/N snr the
+    ratio is noise: SF when the 95 % upper limit of [N II] already puts it below -0.4 (metal-poor gas), else UNK."""
     d = {k: _detected(lines, (k,), snr) for k in ("Halpha", "NII6584", "Hbeta", "OIII5007")}
     pos = lines["flux"].reindex(list(d)).fillna(-1) > 0
     x = np.log10(lines.at["NII6584", "flux"] / lines.at["Halpha", "flux"]) if pos[["Halpha", "NII6584"]].all() else np.nan
     y = np.log10(lines.at["OIII5007", "flux"] / lines.at["Hbeta", "flux"]) if pos[["Hbeta", "OIII5007"]].all() else np.nan
     bpt = "N2SF" if x < -0.4 else "N2UNK"
     if all(d.values()) or not (d["Halpha"] and d["NII6584"]):
-        bpt = str(bpt_class([x], [y], [all(d.values())], [9.0 if d["Halpha"] else 0.0])[0])
-    ew = lines.at["Halpha", "ew"] if "Halpha" in lines.index else np.nan
-    whan = str(whan_class([ew], [x])[0])
+        seen = "Halpha" in lines.index and np.isfinite(lines.at["Halpha", "flux"])
+        bpt = str(bpt_class([x], [y], [all(d.values())], [9.0 if d["Halpha"] else 0.0 if seen else np.nan])[0])
+    ew, xw = lines.at["Halpha", "ew"] if "Halpha" in lines.index else np.nan, x
+    if not (d["Halpha"] and d["NII6584"]):
+        n2, e2 = (lines.at["NII6584", k] if "NII6584" in lines.index else np.nan for k in ("flux", "err"))
+        xw = np.log10((max(n2, 0.0) + ndtri(0.95) * e2) / lines.at["Halpha", "flux"]) if d["Halpha"] else np.nan
+        xw = xw if xw < -0.4 else np.nan
+    whan = str(whan_class([ew], [xw])[0])
     return dict(bpt=bpt, whan=whan, log_n2ha=x, log_o3hb=y)
 
 

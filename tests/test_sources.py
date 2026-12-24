@@ -20,6 +20,55 @@ class Registry(unittest.TestCase):
             Path(d, "sources.tsv").write_text("key\tgroup\twhat\tlocal_path\tpolicy\ncsp_dr3\tsupernovae\tmy copy\tdata/raw/csp\tpublic\n")
             t = sources.table(); self.assertEqual(len(t), n); self.assertEqual(t.set_index("key").loc["csp_dr3", "what"], "my copy")
 
+    def test_a_private_row_without_a_policy_does_not_hide_a_public_dataset(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, SNCANDLER_PRIVATE=d):
+            Path(d, "sources.tsv").write_text("key\tgroup\twhat\tlocal_path\tpolicy\ncsp_dr3\t\tmy copy\tdata/raw/csp\t\nmine\tg\tw\tdata/x\t\n")
+            t = sources.table().set_index("key"); self.assertEqual((t.loc["csp_dr3", "what"], t.loc["csp_dr3", "policy"]), ("my copy", "public")); self.assertEqual(t.loc["mine", "policy"], "")
+            with self.assertWarnsRegex(UserWarning, "mine"): self.assertIn("csp_dr3", set(sources.find(publishable=True).key))
+
+    def test_a_cell_of_several_lines_is_read(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, SNCANDLER_PRIVATE=d):
+            Path(d, "sources.tsv").write_text('key\tgroup\twhat\tpolicy\nk\tg\t"two\nlines"\tpublic\n\nl\tg\tone\tpublic\n')      # as a spreadsheet writes it
+            self.assertEqual(list(sources.find(group="g").what), ["two\nlines", "one"])
+
+    def test_publishable_needs_a_policy_that_says_so(self):
+        no = ["internal", "private", "collaboration only", "unreleased", "not public", "proprietary until 2027", "do not publish", "", "data-rights holders", "public in 2028, unreleased now", "ask me", "mixed: part public"]
+        yes = ["public", "Public, please cite", "CC BY 4.0", "CC-BY", "free to download and use"]
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, SNCANDLER_PRIVATE=d):
+            Path(d, "sources.tsv").write_text("key\tgroup\twhat\tpolicy\n" + "".join(f"k{i}\tg\tw\t{p}\n" for i, p in enumerate(no + yes)))      # SYNTHETIC rows
+            with self.assertWarnsRegex(UserWarning, "3 .*k7.*k9.*k10"): t = sources.find(publishable=True, group="g")             # neither yes nor no, or both: said, not guessed
+            self.assertEqual(list(t.policy), yes)
+        with mock.patch.dict(os.environ, SNCANDLER_PRIVATE="/nonexistent"):
+            t = sources.find(publishable=True); self.assertNotIn("data-rights holders", set(t.policy)); self.assertGreater(len(t), 60)
+
+    def test_a_row_added_is_the_row_read(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, SNCANDLER_PRIVATE=d):
+            f = Path(d, "sources.tsv"); say = ['"open quote', '"twins" sample, 24" telescope', "it's 5\" off", "plain"]
+            for n in (1, 3):                                              # a table made by hand, without a last newline
+                f.write_text("key\tgroup\twhat\tlocal_path\tpolicy\n" + "\n".join(f"mine{i}\tg\tmy copy\tdata/x\tinternal" for i in range(n)))
+                for i, w in enumerate(say): sources.add(f"new{i}", group="g", what=w, policy="public")
+                t = sources.table().set_index("key"); self.assertEqual([t.loc[f"new{i}", "what"] for i in range(4)], say); self.assertEqual([t.loc[f"mine{i}", "policy"] for i in range(n)], ["internal"] * n)
+            f.write_text('key\tgroup\twhat\tpolicy\na\tg\t"open\tinternal\nb\tg\tw\tinternal\nc\tg\tends"\tpublic\n')      # by hand: the quote swallows rows
+            with self.assertRaisesRegex(ValueError, "sources.tsv.*quote"): sources.table()
+            f.write_text('key\tgroup\twhat\tpolicy\na\tg\t"open\tinternal\n')
+            with self.assertRaisesRegex(ValueError, "sources.tsv.*quote"): sources.table()
+
+    def test_the_table_is_utf8_whatever_the_locale(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "sources.tsv").write_text("key\tgroup\twhat\tpolicy\nk\tg\t5° field, 空\tpublic\n", encoding="utf-8")
+            env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "LC_ALL": "en_US.ISO8859-1", "PYTHONUTF8": "0", "SNCANDLER_PRIVATE": d}
+            r = subprocess.run([sys.executable, "-c", "from sncandler import sources as S; S.add('n', group='g', what='\\xb5m', policy='public'); print(ascii(list(S.find(group='g').what)))"], capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(r.stdout.strip(), ascii(["5° field, 空", "µm"]), r.stderr[-500:])
+
+    def test_the_tests_run_on_this_checkout(self):
+        import sncandler
+        self.assertEqual(Path(sncandler.__file__).resolve().parents[2], ROOT)
+
+    def test_shipped_tables_and_an_empty_answer(self):
+        self.assertTrue(any('5" hides' in x for x in sources.traps().trap))          # quotes in the shipped table are read, not shown twice
+        t = sources.find("ztf", group="nogroup"); self.assertEqual((len(t), list(t.columns)), (0, sources.COLUMNS))
+
     def test_nothing_private_ships(self):
         bad = []
         for f in ROOT.rglob("*"):

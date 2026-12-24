@@ -61,7 +61,7 @@ class CloseOut(unittest.TestCase):
         self.assertRaises(FileNotFoundError, C.read, "exp/lane_one", "sub/空 b.bin", self.out); self.assertRaises(KeyError, C.read, "exp/lane_one", "nope", self.out)
         (self.out / "COPIES.txt").write_text(f"# full copies\n{self.t.name}/gone\n{far}   # second disk\n")
         self.assertEqual(C.read("exp/lane_one", "sub/空 b.bin", self.out), blob); self.assertTrue(b.exists())
-        shutil.rmtree(self.out / "bundles"); (far / rel).write_bytes((far / rel).read_bytes()[:-1] + b"x")      # a damaged copy is refused and not kept
+        shutil.rmtree(self.out / "bundles"); x = bytearray((far / rel).read_bytes()); x[-1] ^= 1; (far / rel).write_bytes(x)      # a damaged copy is refused and not kept
         self.assertRaises(FileNotFoundError, C.restore, "exp/lane_one", self.out, self.root); self.assertEqual([p for p in C.walk(self.out) if "bundles" in p], [])
 
     def test_keep_text_does_not_fork_beside_zstd_threads(self):
@@ -94,11 +94,145 @@ if __name__ == "__main__":
 
     def test_damaged_bundle_is_noticed(self):
         C.pack(self.root, "exp/lane_one", self.out); rows = {r[0]: r for r in C.manifest(self.out, "exp/lane_one")}
-        rows["a.txt"] = (*rows["a.txt"][:3], "0" * 64); self.assertEqual(C._differences(C.bundle_path(self.out, "exp/lane_one"), rows), ["a.txt"])
+        rows["a.txt"] = (*rows["a.txt"][:3], "0" * 64); self.assertEqual(C._differences(C.bundle_path(self.out, "exp/lane_one"), rows), (["a.txt"], set()))
 
     def test_trace(self):
         f, rc, text = C.trace(self.root / "exp/lane_two/use.py", self.root); self.assertEqual((f, rc, text.strip()), (["exp/lane_one/a.txt", "exp/lane_two/use.py"], 0, "Hello"))
         f, rc, text = C.trace(self.root / "exp/lane_two/bad.py", self.root); self.assertEqual(rc, 1); self.assertIn("may not change", text); self.assertFalse((self.root / "exp/lane_two/bad.py.out").exists())
+
+    # ---------------------------------------------------- nothing is lost and nothing damaged is handed out
+    def damaged(self, folder="exp/lane_one"):
+        """Two damaged forms of the packed bundle, both without a checksum error on the way: cut off, and one file changed."""
+        import io, tarfile, zstandard
+        b = C.bundle_path(self.out, folder); whole = b.read_bytes()
+        raw = zstandard.ZstdDecompressor(max_window_size=2 ** 31).stream_reader(io.BytesIO(whole)).read()
+        at = raw.index(b"Hello w"); flipped = raw[:at] + b"Jello w" + raw[at + 7:]
+        ends = [m.offset for m in tarfile.open(fileobj=io.BytesIO(raw)).getmembers()]
+        return {"empty": b"", "cut": whole[:len(whole) // 2], "short": zstandard.ZstdCompressor().compress(raw[:ends[-1]]), "flipped": zstandard.ZstdCompressor().compress(flipped)}
+
+    def test_clear_looks_into_the_bundle_first(self):
+        C.pack(self.root, "exp/lane_one", self.out); b = C.bundle_path(self.out, "exp/lane_one"); src = self.root / "exp/lane_one"; n = len(list(C.walk(src)))
+        for how, data in self.damaged().items():
+            with self.subTest(how):
+                b.write_bytes(data); self.assertTrue(C.clear(self.root, "exp/lane_one", self.out)); self.assertEqual(len(list(C.walk(src))), n)
+
+    def test_clear_keep_names_what_stays(self):
+        C.pack(self.root, "exp/lane_one", self.out); src = self.root / "exp/lane_one"; n = len(list(C.walk(src)))
+        self.assertIn("a.tx", C.clear(self.root, "exp/lane_one", self.out, keep=("a.tx",))[0]); self.assertEqual(len(list(C.walk(src))), n)       # a slip in the name deletes nothing
+        for k in (str(src / "a.txt"), "A.txt", "../lane_one/a.txt", ".", "a.txt/x"):                      # another spelling of the file would not protect it
+            self.assertIn("keep", C.clear(self.root, "exp/lane_one", self.out, keep=k)[0], k); self.assertEqual(len(list(C.walk(src))), n)
+        self.assertEqual(C.clear(self.root, "exp/lane_one", self.out, keep=("./a.txt", "sub/")), []); self.assertEqual(sorted(C.walk(src)), ["a.txt", "sub/空 b.bin"])
+
+    def test_restore_and_read_check_every_file(self):
+        import shutil
+        C.pack(self.root, "exp/lane_one", self.out); b = C.bundle_path(self.out, "exp/lane_one"); src = self.root / "exp/lane_one"; blob = (src / "sub/空 b.bin").read_bytes()
+        whole = b.read_bytes(); bad = self.damaged(); shutil.rmtree(src); b.write_bytes(bad["flipped"])
+        self.assertRaisesRegex(OSError, "a.txt", C.restore, "exp/lane_one", self.out, self.root); self.assertFalse((src / "a.txt").exists())
+        self.assertEqual((src / "sub/空 b.bin").read_bytes(), blob); self.assertEqual([p for p in C.walk(src) if ".restore" in p], [])        # the sound files are back
+        self.assertRaises(OSError, C.read, "exp/lane_one", "a.txt", self.out); self.assertEqual(C.read("exp/lane_one", "sub/空 b.bin", self.out), blob)
+        for how in ("empty", "cut", "short"):
+            with self.subTest(how):
+                b.write_bytes(bad[how]); self.assertRaises(OSError, C.restore, "exp/lane_one", self.out, self.root)
+        b.write_bytes(whole); C.restore("exp/lane_one", self.out, self.root); self.assertTrue((src / "a.txt").read_text().startswith("Hello"))
+
+    def test_pack_never_replaces_the_record_of_a_moved_bundle(self):
+        import shutil
+        C.pack(self.root, "exp/lane_one", self.out); C.clear(self.root, "exp/lane_one", self.out, keep=("a.txt",)); shutil.move(self.out / "bundles", Path(self.t.name, "far"))
+        self.assertRaises(FileExistsError, C.pack, self.root, "exp/lane_one", self.out); self.assertEqual(C.find("b.bin", self.out), [("exp/lane_one", "sub/空 b.bin")])
+        self.assertRaisesRegex(FileExistsError, "cut short.*lane_one.tsv.gz", C.pack, self.root, "exp/lane_one", self.out)      # a list without any bundle: what to delete is named
+        (self.out / "manifests/exp/lane_one.tsv.gz").unlink(); (self.out / "SHA256SUMS").write_text("0" * 64 + "  bundles/exp/lane_one.tar.zst\n")
+        self.assertRaises(FileExistsError, C.pack, self.root, "exp/lane_one", self.out)
+        self.assertEqual(C.pack(self.root, "exp/lane_one", Path(self.t.name, "arch2"))["files"], 1)            # the way out: another archive folder
+
+    def test_a_failed_pack_leaves_no_record(self):
+        from unittest import mock
+        with mock.patch.object(C, "_differences", lambda *a: (["a.txt"], set())): self.assertRaises(OSError, C.pack, self.root, "exp/lane_one", self.out)
+        self.assertEqual((C.folders(self.out), C.find("a.txt", self.out)), ([], [])); self.assertEqual(C.pack(self.root, "exp/lane_one", self.out)["files"], 5)
+
+    def test_grep_covers_folders_packed_after_keep_text(self):
+        import shutil, warnings
+        two = self.root / "exp/lane_two"; (two / "note.md").write_text("the unicorn result\n"); (two / "t.json").write_text('{"x": "unicorn"}\n')
+        three = self.root / "exp/lane_three"; three.mkdir(); (three / "only.bin").write_bytes(b"\0unicorn")
+        C.pack(self.root, "exp/lane_one", self.out); C.keep_text(self.out, workers=1); C.pack(self.root, "exp/lane_two", self.out); C.pack(self.root, "exp/lane_three", self.out)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error"); hit = [("exp/lane_two", "note.md", "the unicorn result")]
+            self.assertEqual(C.grep("unicorn", self.out), hit); self.assertEqual(C.grep("w.rld", self.out), [("exp/lane_one", "a.txt", "Hello wórld")])
+            self.assertEqual(C.grep("unicorn", self.out, names=r"\.json$"), [("exp/lane_two", "t.json", '{"x": "unicorn"}')])
+        b = C.bundle_path(self.out, "exp/lane_two"); far = Path(self.t.name, "far.zst"); shutil.move(b, far)
+        with self.assertWarnsRegex(UserWarning, "1 .*lane_two"): self.assertEqual(C.grep("unicorn", self.out), [])            # nothing found, and why that proves nothing
+        with self.assertWarnsRegex(UserWarning, "lane_two"): self.assertEqual(C.keep_text(self.out, workers=1)[0], 1)
+        shutil.move(far, b); C.bundle_path(self.out, "exp/lane_one").unlink()
+        self.assertEqual(C.keep_text(self.out, workers=1)[0], 4)                                                            # lane_one from the old file, lane_two (3) from its bundle
+        shutil.rmtree(self.out / "bundles"); self.assertEqual(C.grep("unicorn", self.out), hit); self.assertEqual(len(C.grep("w.rld", self.out)), 1)
+
+    def test_clear_leaves_a_git_folder_whole(self):
+        """Git does not accept a repository whose empty folders (refs/heads, refs/tags) are gone."""
+        e = self.root / "exp/lane_one"; (e / ".git/refs/tags").mkdir(parents=True); (e / ".git/HEAD").write_text("x"); (e / "plots").mkdir()
+        C.pack(self.root, "exp/lane_one", self.out); self.assertEqual(C.clear(self.root, "exp/lane_one", self.out, keep=("plots",)), [])
+        self.assertEqual(sorted(p.name for p in e.iterdir()), [".git", "plots"]); self.assertTrue((e / ".git/refs/tags").is_dir())
+
+    def test_pack_says_what_it_left_out(self):
+        e = self.root / "exp/lane_one"; (e / ".git").mkdir(); (e / ".git/HEAD").write_text("x"); (e / "plots").mkdir()
+        r = C.pack(self.root, "exp/lane_one", self.out); self.assertEqual(r["left_out"], dict(folders=[".git"], litter=1)); self.assertEqual(r["files"], 5)
+        self.assertEqual(C.clear(self.root, "exp/lane_one", self.out), []); self.assertTrue((e / ".git/HEAD").exists())
+
+    def test_empty_folders_come_back(self):
+        """A bare git repository with packed refs has empty folders without which git does not open it."""
+        e = self.root / "exp/lane_one"; (e / "bare.git/refs/heads").mkdir(parents=True); (e / "bare.git/HEAD").write_text("x"); (e / "plots").mkdir()
+        C.pack(self.root, "exp/lane_one", self.out); self.assertEqual(C.clear(self.root, "exp/lane_one", self.out), []); self.assertFalse(e.exists())
+        self.assertEqual(C.restore("exp/lane_one", self.out, self.root), (6, [])); self.assertTrue((e / "bare.git/refs/heads").is_dir() and (e / "plots").is_dir())
+        self.assertEqual(C.restore("exp/lane_one", self.out, self.root), (0, [])); self.assertEqual(C.clear(self.root, "exp/lane_one", self.out), [])
+
+    def test_an_empty_folder_the_bundle_does_not_hold_stays(self):
+        """Bundles made by version 0.8 hold no empty folders, and one may be new since packing: clear() must not lose them."""
+        e = self.root / "exp/lane_one"; (e / "bare.git/refs/heads").mkdir(parents=True); (e / "bare.git/HEAD").write_text("x"); real = C._left_out
+        from unittest import mock
+        with mock.patch.object(C, "_left_out", lambda src: (real(src)[0], [])): C.pack(self.root, "exp/lane_one", self.out)
+        self.assertEqual(C.clear(self.root, "exp/lane_one", self.out), []); self.assertEqual(sorted(str(p.relative_to(e)) for p in e.rglob("*")), ["bare.git", "bare.git/refs", "bare.git/refs/heads"])
+        self.assertEqual(C.restore("exp/lane_one", self.out, self.root), (6, [])); self.assertTrue((e / "bare.git/HEAD").exists())
+
+    def test_a_folder_with_only_caches_comes_back_empty(self):
+        e = self.root / "exp/lane_one"; (e / "refs").mkdir(); (e / "refs/.DS_Store").write_bytes(b"1")
+        C.pack(self.root, "exp/lane_one", self.out); self.assertEqual(C.clear(self.root, "exp/lane_one", self.out), []); self.assertFalse(e.exists())
+        C.restore("exp/lane_one", self.out, self.root); self.assertTrue((e / "refs").is_dir()); self.assertFalse((e / "__pycache__").exists())
+
+    def test_a_read_only_file_comes_back_read_only(self):
+        e = self.root / "exp/lane_one"; os.chmod(e / "a.txt", 0o444); os.chmod(e / "empty", 0o755)
+        C.pack(self.root, "exp/lane_one", self.out); C.clear(self.root, "exp/lane_one", self.out); C.restore("exp/lane_one", self.out, self.root)
+        self.assertEqual([(e / p).stat().st_mode & 0o777 for p in ("a.txt", "empty")], [0o444, 0o755])
+
+    def test_a_file_written_while_clear_reads_the_bundle_is_not_deleted(self):
+        from unittest import mock
+        C.pack(self.root, "exp/lane_one", self.out); src = self.root / "exp/lane_one"; n = len(list(C.walk(src))); real = C._differences
+        def meanwhile(*a): bad = real(*a); (src / "empty").write_text("a result of today"); (src / "new").write_text("n"); return bad
+        with mock.patch.object(C, "_differences", meanwhile): self.assertEqual(C.clear(self.root, "exp/lane_one", self.out), ["empty", "new"])
+        self.assertEqual(((src / "empty").read_text(), len(list(C.walk(src)))), ("a result of today", n + 1))
+
+    def test_a_linked_folder_is_emptied_not_removed(self):
+        C.pack(self.root, "exp/lane_one", self.out); os.rename(self.root / "exp/lane_one", self.root / "real"); os.symlink(self.root / "real", self.root / "exp/lane_one")
+        self.assertEqual(C.clear(self.root, "exp/lane_one", self.out), []); self.assertEqual(list((self.root / "real").iterdir()), []); self.assertEqual(C.restore("exp/lane_one", self.out, self.root), (5, []))
+
+    def test_names_under_another_locale(self):
+        """The list of a pack made where the locale is not UTF-8 is the same list."""
+        import subprocess
+        env = {**os.environ, "PYTHONPATH": str(Path(C.__file__).resolve().parents[1]), "LC_ALL": "en_US.ISO8859-1", "PYTHONUTF8": "0"}
+        r = subprocess.run([sys.executable, "-c", "import sys; from sncandler import closeout as C; C.pack(*sys.argv[1:4])", str(self.root), "exp/lane_one", str(self.out)], capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr[-500:]); self.assertEqual(C.find("b.bin", self.out), [("exp/lane_one", "sub/空 b.bin")])
+
+    def test_trace_guards_the_project_against_every_way_of_writing(self):
+        top = self.root / "exp/lane_one"; out = Path(self.t.name, "elsewhere"); out.mkdir(); os.symlink(out, self.root / "outlink")
+        ways = {"replace": f"open({str(out / 'x')!r}, 'w').write('new'); os.replace({str(out / 'x')!r}, {str(top / 'a.txt')!r})", "truncate": f"os.truncate({str(top / 'a.txt')!r}, 0)",
+                "symlink": f"os.symlink('a.txt', {str(top / 'l2')!r})", "link": f"os.link({str(out / 'y')!r}, {str(top / 'l3')!r})", "mkdir": f"os.mkdir({str(top / 'd')!r})",
+                "remove a link that leads out": f"os.remove({str(self.root / 'outlink')!r})", "move": f"import shutil; shutil.move({str(out / 'y')!r}, {str(top / 'l4')!r})"}
+        (out / "y").write_text("y"); before = {p: os.lstat(self.root / p).st_mtime_ns for p in C.walk(self.root)}
+        s = out / "s.py"; s.write_text("import os\nfor how, code in " + repr(ways) + ".items():\n    try: exec(code); print('DONE', how)\n    except PermissionError as e: print(how, e)\n")
+        f, rc, text = C.trace(s, self.root); self.assertEqual((rc, text.count("may not change"), "DONE" in text), (0, len(ways), False), text)
+        self.assertEqual({p: os.lstat(self.root / p).st_mtime_ns for p in C.walk(self.root)}, before); self.assertFalse((top / "d").exists())
+        s.write_text(f"import os, tempfile, pathlib\nos.chdir({str(top)!r})\npathlib.Path({str(top / 'sub')!r}).mkdir(exist_ok=True)\nwith tempfile.TemporaryDirectory() as d: open(d + '/a.txt', 'w').close(); os.mkdir(d + '/sub')\n")
+        self.assertEqual(C.trace(s, self.root)[1], 0, "work outside the project and an existing folder are allowed")
+        s.write_text(f"import subprocess\nsubprocess.run(['cp', '/dev/null', {str(top / 'a.txt')!r}])\n")                  # a child process stands for a compiled writer: not refused, but reported
+        with self.assertWarnsRegex(UserWarning, "a.txt"): f, rc, text = C.trace(s, self.root)
+        self.assertIn("exp/lane_one/a.txt", text)
 
     def test_graph(self): self.assertEqual(C.code_graph(self.root, lambda p: p.rsplit("/", p.count("/") - 1)[0]), {"exp/lane_two": {"exp/lane_one": 1}})
 

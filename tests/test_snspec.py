@@ -47,7 +47,65 @@ def narrow(ew=1.0, R=1500.0, snr=30.0, z=0.03, seed=0, pix=1.0):
     return lam * (1 + z), f + rng.normal(0, 1 / snr, lam.size)
 
 
+def trough(dips, snr, seed=0, z=0.02, pix=5.0, width=30.0, sodium=0.0, res=600.0, bumps=0.12):
+    """SYNTHETIC Si II region: two broad bumps, Gaussian dips [(depth, v km/s)] of sigma `width` A, host Na I D of EW `sodium`."""
+    lam = np.arange(5500.0, 6800.0, pix)
+    f = 1 + bumps * (np.exp(-0.5 * ((lam - 5820) / 30) ** 2) + np.exp(-0.5 * ((lam - 6420) / 50) ** 2))
+    for d, v in dips:
+        f = f - d * np.exp(-0.5 * ((lam - S._lam(v, 6355.0)) / width) ** 2)
+    s = 5893 * res / 2.3548 / C
+    for l0, frac in ((5889.95, 1.4 / 2.4), (5895.92, 1 / 2.4)):
+        f = f - sodium * frac / (s * np.sqrt(2 * np.pi)) * np.exp(-0.5 * ((lam - l0) / s) ** 2)
+    return lam * (1 + z), f + np.random.default_rng(seed).normal(0, 1 / snr, lam.size)
+
+
 class BroadLines(unittest.TestCase):
+    def test_unstable_minimum_gives_no_velocity(self):
+        """Two shallow dips of nearly equal depth: noise picks one of them, 8,700 km/s apart."""
+        for seed in (1, 3):
+            m = S.measure_line(*trough([(0.12, 6300.0), (0.125, 15000.0)], 30.0, seed), None, 0.02, res_kms=600.0, n_mc=40, seed=seed)
+            self.assertTrue(np.isnan(m["v"]) and m["reason"] == "unstable_minimum" and np.isfinite(m["v_raw"]), m)
+        m = S.measure_line(*trough([(0.12, 6300.0), (0.125, 15000.0)], 30.0, 1), None, 0.02, res_kms=600.0, n_mc=40, seed=1, doublet=False)
+        self.assertEqual(m["reason"], "unstable_minimum")                       # the check does not depend on the option
+
+    def test_missing_pixels_in_the_trough(self):
+        w, f = trough([(0.4, 11000.0)], 80.0, width=55.0)
+        r = w / 1.02 - S._lam(11000.0, 6355.0)
+        full = S.measure_line(w, f, None, 0.02, res_kms=600.0, n_mc=20, doublet=False)
+        self.assertEqual((full["reason"], full["flags"]), ("", ""))
+        hole, side = (r > -100) & (r < 0), np.abs(r - 70) < 15
+        for g, x in ((w[~hole], f[~hole]), (w, np.where(hole, np.nan, f)), (w, np.where(hole, 0.0, f))):         # cut out, nan, zero-filled
+            m = S.measure_line(g, x, None, 0.02, res_kms=600.0, n_mc=20, doublet=False)
+            self.assertTrue(np.isnan(m["v"]) and m["reason"] == "gap_at_minimum" and "gap_in_feature" in m["flags"], m)
+        m = S.measure_line(w, np.where(side, 0.0, f), None, 0.02, res_kms=600.0, n_mc=20, doublet=False)
+        self.assertIn("gap_in_feature", m["flags"])
+        self.assertLess(abs(m["v"] - full["v"]), 200.0)                           # zeros read as flux moved it by 3,000 km/s
+
+    def test_sodium_and_far_components_are_not_high_velocity_silicon(self):
+        def hvf(dips, na, seed=0, **k):
+            m = S.measure_line(*trough(dips, 80.0, seed, width=40.0, sodium=na, res=1200.0, bumps=0.0), None, 0.02, res_kms=1200.0, n_mc=10, **k)
+            return m["hvf"], m["v_hvf"], m["dbic"]
+        for seed in (0, 2):
+            self.assertFalse(hvf([(0.3, 11000.0)], 3.0, seed)[0])                 # host Na I D sits at 22,600 km/s
+        m = S.measure_line(*trough([(0.35, 10000.0), (0.12, 19500.0)], 80.0, width=40.0, res=1200.0, bumps=0.0), None, 0.02, res_kms=1200.0, n_mc=10)
+        self.assertTrue(not m["hvf"] and np.isnan(m["v_hvf"]))                    # 9,500 km/s apart: most often another line, so it is not
+        self.assertTrue("far_component" in m["flags"] and abs(m["v_far"] - 19500.0) < 600.0, m)          # called silicon, but it is reported
+        two = [(0.35, 11000.0), (0.2, 16500.0)]
+        for na, k in ((3.0, {}), (0.0, dict(phase=-8.0))):                         # a real one is found, also beside the sodium line
+            found, v, _ = hvf(two, na, **k)
+            self.assertTrue(found and abs(v - 16500.0) < 600.0, v)
+        found, _, dbic = hvf(two, 0.0, phase=9.0)
+        self.assertTrue(not found and np.isnan(dbic))                             # not tested after +5 d
+
+    def test_late_phase_gives_no_velocity(self):
+        w, f = trough([(0.4, 11000.0)], 80.0, width=55.0)
+        kw = dict(res_kms=600.0, n_mc=10, doublet=False)
+        a, b, c = (S.measure_line(w, f, None, 0.02, phase=p, **kw) for p in (None, 10.0, 35.0))
+        self.assertEqual((a["v"], a["reason"]), (b["v"], b["reason"]))
+        self.assertTrue(np.isnan(c["v"]) and c["reason"] == "phase_outside_range" and c["v_raw"] == a["v"])
+        self.assertAlmostEqual(a["v_err_tot"], np.hypot(a["v_err"], 100.0), 9)
+        self.assertEqual(S.phase_correct(11000.0, 100.0, np.nan, "Si6355")[2], "no_phase")
+
     def test_velocity_and_pew_recovery_and_coverage(self):
         v, e, p, pe = [], [], [], []
         for k in range(24):
@@ -124,7 +182,6 @@ class NarrowLines(unittest.TestCase):
         self.assertEqual(S.narrow_line(*narrow(z=0.001), None, 0.001, res_kms=200.0)["reason"], "masked_in_window")
 
     def test_stack_one_vote_per_sn_and_matched_filter(self):
-        rng = np.random.default_rng(0)
         R, IV, sid = [], [], []
         for k in range(60):
             for rep in range(1 + (k % 3 == 0) * 4):                         # some SNe observed five times
@@ -140,7 +197,43 @@ class NarrowLines(unittest.TestCase):
         self.assertLess(se, 0.15)
 
 
+    def test_zero_filled_box_is_not_an_absorption_line(self):
+        lam, f = narrow(ew=0.0)
+        f = np.where(np.abs(lam / 1.03 - 5892.0) < 4.0, 0.0, f)
+        self.assertEqual(S.narrow_line(lam, f, None, 0.03, res_kms=C / 1500, n_mc=20)["reason"], "missing_in_window")
+
+    def test_coarse_red_arm_is_not_missing_data(self):
+        """SYNTHETIC: blue arm in 1 A pixels, red arm in 4 A pixels.  The step at Na I D is normal for that arm."""
+        w, f = narrow(z=0.05, R=900.0, snr=60.0, pix=4.0)
+        w, f = np.r_[np.arange(3500.0, w[0], 1.0), w], np.r_[np.ones(np.arange(3500.0, w[0], 1.0).size), f]
+        m = S.narrow_line(w, f, None, 0.05, res_kms=C / 900, n_mc=50)
+        self.assertEqual(m["reason"], "")
+        self.assertLess(abs(m["ew"] - 1.0), 4 * m["ew_err"])
+        k = np.abs(w / 1.05 - 5893.0) > 8.0                                      # four of its pixels gone: that is missing data
+        self.assertEqual(S.narrow_line(w[k], f[k], None, 0.05, res_kms=C / 900, n_mc=50)["reason"], "missing_in_window")
+
+    def test_matched_filter_errors_hold_the_continuum(self):
+        """SYNTHETIC single spectra: pulls of the filter and the boxcar about the true EW (1.6 and 1.9 without the continuum term)."""
+        p = []
+        for k in range(100):
+            lam, f = narrow(ew=0.6, R=1200.0, snr=25.0, seed=k, pix=2.5)
+            g, r, iv, _ = S.line_residual(lam, f, None, 0.03)
+            m = S.matched_filter_ew(g, r, 1 / np.where(iv > 0, iv, np.nan), "NaID", 5893 / 1200)
+            p.append(((m["ew_mf"] - 0.6) / m["se_mf"], (m["ew_box"] - 0.6) / m["se_box"]))
+        self.assertTrue(np.all((np.std(p, 0) > 0.8) & (np.std(p, 0) < 1.4)), np.std(p, 0))
+        self.assertLess(m["se_mf_noise"], m["se_mf"])
+
+
 class StacksAndDifferences(unittest.TestCase):
+    def test_one_host_has_no_bootstrap_error(self):
+        R = 1 + np.random.default_rng(0).normal(0, 0.05, (3, 6))
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            se = S.bootstrap_stack(R, np.full(R.shape, 400.0), ["h"] * 3, lambda m, v: np.nanmean(m), n_boot=20)[1]
+            self.assertTrue(np.isnan(se) and any("host" in str(x.message) for x in w), se)
+            se = S.bootstrap_stack(R, np.full(R.shape, 400.0), ["h"] * 3, lambda m, v: (np.nanmean(m), 0.02), n_boot=20)[1]
+        self.assertAlmostEqual(se, 0.022, 9)
+
     def test_difference_recovers_planted_dust(self):
         rng = np.random.default_rng(1)
         w = np.linspace(3500, 8500, 400)
@@ -181,6 +274,83 @@ class Basics(unittest.TestCase):
         self.assertAlmostEqual(S.synth_mag(w, f, tophat)[0], 0.0, 3)
         self.assertEqual(S.synth_mag(w[w > 5500], f[w > 5500], tophat)[2], "band_not_covered")
 
+    def test_synthetic_magnitude_without_errors_or_across_a_gap(self):
+        w = np.arange(4000.0, 9000.0, 5.0)
+        f, e = 1e-15 * (1 + 3 * np.exp(-0.5 * ((w - 6200) / 150) ** 2)), np.full(w.size, 1e-16)
+        band = (np.linspace(5500, 7000, 151), np.ones(151))
+        m, s, why = S.synth_mag(w, f, band, e)
+        self.assertTrue(why == "" and 0 < s < 0.02)
+        for x in (np.nan, 0.0):                                                  # one bad pixel of 300 is no reason to drop the error
+            one = S.synth_mag(w, f, band, np.where(np.arange(w.size) == 450, x, e))
+            self.assertTrue(one[0] == m and abs(one[1] / s - 1) < 0.01, one)
+        for bad in (np.full(w.size, np.nan), np.where(np.arange(w.size) % 2, e, np.nan), np.zeros(w.size)):           # none, half, zeros
+            self.assertEqual(S.synth_mag(w, f, band, bad)[0], m)
+            self.assertTrue(np.isnan(S.synth_mag(w, f, band, bad)[1]))
+            self.assertTrue(np.isnan(S.synth_color(w, f, band, (np.linspace(7500, 8500, 101), np.ones(101)), bad)[1]))
+        g = (w > 5800) & (w < 6700)
+        self.assertEqual(S.synth_mag(w[~g], f[~g], band)[2], "gap_in_band")
+        for x in (np.nan, 0.0):                                                  # nan or zero-filled: missing, not dark
+            self.assertEqual(S.synth_mag(w, np.where(g, x, f), band)[2], "gap_in_band")
+        self.assertEqual(S.synth_mag(w, np.where(w > 6500, 0.0, f), band)[2], "band_not_covered")                        # a padded end
+        self.assertTrue(np.isfinite(S.synth_mag(w[~g], f[~g], band, max_gap=1.0)[0]))
+        mixed = np.r_[np.arange(4000.0, 6000.0, 1.0), np.arange(6000.0, 9000.0, 12.0)]                                   # a change of sampling is no gap
+        self.assertAlmostEqual(S.synth_mag(mixed, np.interp(mixed, w, f), band)[0], m, 2)
+
+    def test_named_error_columns(self):
+        d, w = Path(tempfile.mkdtemp()), np.arange(5000.0, 5010.0)
+        put = lambda name, head, *cols: (d / name).write_text(head + "\n" + "\n".join((", " if name.endswith("csv") else " ").join(f"{x:g}" for x in r) for r in zip(w, *cols)))   # noqa: E731
+        one = np.ones(w.size)
+        for name, head, cols in (("a.dat", "# lbda  flux  variance", (one, 0.04 * one)), ("b.csv", "WAVE,FLUX,ERR,BGFLUX", (one, 0.2 * one, 7 * one)),
+                                 ("c.flm", "# wl(A)   flm    er(optional)", (one, 0.2 * one)), ("d.txt", "# wavelength flux ivar", (one, 25 * one)),
+                                 ("e.ascii", "# note\n# wavelen flux sky_flux flux_unc", (one, 5 * one, 0.2 * one))):
+            put(name, head, *cols)
+            t = S.read_spectrum(d / name)
+            self.assertTrue(np.allclose(t.err, 0.2), (name, t.err.iloc[0]))
+            self.assertTrue(t.attrs["err_source"].startswith("header: column") and not t.attrs["notes"], t.attrs)
+        self.assertTrue(np.allclose(S.read_spectrum(d / "e.ascii", err_column="sigma").err, 0.2))                       # not the sky in column 3
+        put("f.dat", "# wave flux sky_flux", one, 5 * one)
+        self.assertTrue(S.read_spectrum(d / "f.dat").err.isna().all())
+        put("g.dat", "# wave flux fluxerr", one, 0 * one)                                                               # an error of 0 is no error
+        self.assertTrue(S.read_spectrum(d / "g.dat").err.isna().all())
+        with self.assertRaises(ValueError):
+            S.read_spectrum(d / "f.dat", err_column="err")
+        put("h.dat", "# filled", np.where(np.arange(w.size) < 4, 0.0, 1.0))
+        self.assertIn("4 pixels in runs of 3 or more exact zeros", S.read_spectrum(d / "h.dat").attrs["notes"][0])
+
+    def test_logarithmic_axes(self):
+        from astropy.io import fits
+        from astropy.wcs import WCS
+        d = Path(tempfile.mkdtemp())
+        for i, (h, truth) in enumerate(((dict(CTYPE1="WAVE-LOG", CRVAL1=4000.0, CDELT1=2.0, CUNIT1="Angstrom"), None),
+                                        (dict(CTYPE1="LOG-LAM", CRVAL1=3.6, CDELT1=1e-4), 10 ** (3.6 + 1e-4 * np.arange(1000))),
+                                        ({"DC-FLAG": 1, "CRVAL1": 3.6, "CDELT1": 1e-4}, 10 ** (3.6 + 1e-4 * np.arange(1000))))):
+            x = fits.PrimaryHDU(np.ones(1000))
+            x.header.update(h, CRPIX1=1.0)
+            x.writeto(d / f"{i}.fits")
+            truth = WCS(x.header).all_pix2world(np.arange(1000), 0)[0] * 1e10 if truth is None else truth                 # astropy: metres
+            self.assertTrue(np.allclose(S.read_spectrum(d / f"{i}.fits").wave_obs, truth, rtol=1e-9), h)
+        x = fits.PrimaryHDU(np.ones(1000))
+        x.header.update({"DC-FLAG": 1, "CRVAL1": 4000.0, "CDELT1": 2.0})
+        x.writeto(d / "bad.fits")
+        with self.assertRaises(ValueError):
+            S.read_spectrum(d / "bad.fits")
+
+    def test_medium_travels_with_the_table(self):
+        lam, f, _, _ = broad(seed=1)
+        d = Path(tempfile.mkdtemp())
+        for name, head in (("v.txt", "# vacuum = True"), ("u.txt", "# no word on it")):
+            np.savetxt(d / name, np.c_[lam, f], header=head, comments="")
+        kw = dict(res_kms=600.0, n_mc=10, doublet=False)
+        t = S.read_spectrum(d / "v.txt", medium="unknown")                    # an archive that does not know: the header decides
+        self.assertEqual(t.attrs["medium"], "vacuum")
+        self.assertEqual(S.measure_line(t.wave_obs, t.flux, None, 0.03, **kw)["v"], S.measure_line(lam, f, None, 0.03, medium="vacuum", **kw)["v"])
+        u = S.read_spectrum(d / "u.txt")
+        m = S.measure_line(u.wave_obs, u.flux, None, 0.03, **kw)
+        self.assertIn("medium_assumed_air", m["flags"])
+        self.assertEqual(m["v"], S.measure_line(lam, f, None, 0.03, **kw)["v"])
+        t = S.read_spectrum(d / "v.txt", medium="air")
+        self.assertEqual((t.attrs["medium"], len(t.attrs["notes"])), ("air", 1))                                         # given wins, and the clash is noted
+
     def test_air_vacuum_round_trip(self):
         lam = np.array([3500.0, 6563.0, 9000.0])
         self.assertTrue(np.allclose(S.vac_to_air(S.air_to_vac(lam)), lam, atol=1e-6))
@@ -198,6 +368,7 @@ class Basics(unittest.TestCase):
         t = S.read_spectrum(d / "csp.dat")
         self.assertAlmostEqual(t.wave_obs.iloc[0], 5100.0)
         self.assertEqual(t.attrs["medium"], "air")
+        self.assertEqual(t.attrs["mjd"], 2451001 - 2400000.5)
         from astropy.io import fits
         h = fits.PrimaryHDU(np.ones(50))
         h.header.update(CRVAL1=4000.0, CDELT1=2.0, CRPIX1=1.0, AIRORVAC="vac")

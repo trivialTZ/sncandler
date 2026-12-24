@@ -40,5 +40,16 @@ class Moments(unittest.TestCase):
             weighted_monomials(y, v, (), lambda _: 1.)
 
 
+    def test_a_result_may_be_changed_in_place(self):
+        o, v = np.array([[1.], [2.], [4.]]), np.full((3, 1, 1), .5)
+        g = weighted_monomials(o, v, (), lambda _: 1.)
+        for i in ((), (0,), (0, 0)):
+            m = g(i)
+            m -= m.mean() + 3.
+        x = o[:, 0]
+        for i, q in (((), 1.), ((0,), x), ((0, 0), x*x - .5), ((0, 0, 0), x**3 - 1.5*x)):
+            np.testing.assert_allclose(g(i), np.broadcast_to(q, 3), atol=1e-12)
+
+
 if __name__ == '__main__':
     unittest.main()

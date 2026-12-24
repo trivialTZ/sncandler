@@ -141,6 +141,38 @@ class Colour(unittest.TestCase):
         self.assertTrue(np.all(o["colour_err"] < 0.03) and o["ok"], o)
 
 
+    def curves(self, seed, shift=2.0):
+        """SYNTHETIC blue and red skewed Gaussians, 2-d cadence, 1.5 % noise."""
+        r = np.random.default_rng(seed)
+        out = []
+        for c in (0.0, shift):
+            t = 59000 + np.arange(-16, 45, 2.0) + r.uniform(0, 2, 31)
+            p = t - 59000 - c
+            f = 1000 * np.exp(-0.5 * (p / np.where(p < 0, 9.0, 16.0)) ** 2)
+            e = np.hypot(15.0, 0.01 * f)
+            out.append((t, f + r.normal(0, e), e, 25.0))
+        return out
+
+    def test_one_phase_and_bad_rows(self):
+        blue, red = self.curves(1)
+        want = P.colour(blue, red)
+        got = P.colour(blue, red, phases=(0.0,))
+        self.assertAlmostEqual(got["colour"][0], want["colour"][0], 9)
+        self.assertEqual(got["cov"].shape, (1, 1))
+        self.assertTrue(0.005 < got["colour_err"][0] < 0.1)
+        for f, e in ((np.nan, 5.0), (5.0, np.nan), (5.0, 0.0)):              # one bad row more changes nothing
+            worse = [tuple(np.append(v, x) for v, x in zip(b[:3], (59001.0, f, e))) + (25.0,) for b in (blue, red)]
+            np.testing.assert_allclose(P.colour(*worse)["colour"], want["colour"], atol=1e-6)
+        self.assertIn("lt3_points", P.colour(tuple(v[:2] for v in blue[:3]) + (25.0,), red)["reason"])
+
+    def test_errors_before_the_maximum(self):
+        """At -7 and -9 d the error came from the other end of the grid: 5 to 10 times the real scatter."""
+        ph = (-9.0, -7.0, 0.0)
+        o = [P.colour(*self.curves(s), phases=ph, n_draws=200) for s in range(25)]
+        ratio = np.median([x["colour_err"] for x in o], axis=0) / np.std([x["colour"] for x in o], axis=0)
+        self.assertTrue(np.all((ratio > 0.6) & (ratio < 2.5)), ratio)
+
+
 class SecondMax(unittest.TestCase):
     def test_inflection_and_strength(self):
         """SYNTHETIC two bands with a second bump: t2 = first + to - zero of d2F/dt2 13-35 d after the peak."""

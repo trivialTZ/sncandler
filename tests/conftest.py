@@ -1,8 +1,11 @@
 """The offline tests never fetch templates.  Tests that need a set which is not on this machine are skipped, with the reason."""
 import os
+import sys
+from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))      # before the first import: this checkout, not an installed copy
 from sncandler import sedgrids
 
 os.environ["SNCANDLER_NO_DOWNLOAD"] = "1"

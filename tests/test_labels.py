@@ -21,7 +21,14 @@ TABLE = {
     "SN Ia-pec": "pec", "02es": "pec", "18byg": "pec", "00cx": "pec", "19yvq": "pec", "SN Ia-Ca-rich": "pec", "Norm=N": "pec",
     "SN II": "non-Ia", "SN IIn": "non-Ia", "SN Ic-BL": "non-Ia", "SLSN-I": "non-Ia", "TDE": "non-Ia", "TDE-H-He": "non-Ia", "IIn-pec": "non-Ia",
     "Ic-norm": "non-Ia", "SN Ib-Ca-rich": "non-Ia", "SN Ien": "non-Ia", "NA/Unknown": None, "Galaxy": "non-Ia", "AGN": "non-Ia", "Nova": "non-Ia", "Other": "non-Ia", "SN I-faint": "non-Ia",
-    "SN": "unknown", "SN I": "unknown", "SN Ia?": "unknown", "Ia?": "unknown",
+    "SN": "unknown", "SN I": "unknown", "SN Ia?": "unknown", "Ia?": "unknown", "SN Ia*": "unknown", "SN*": "unknown",
+    # spellings of papers, telegrams and hand-made tables
+    "Type II": "non-Ia", "SN Type II": "non-Ia", "SN-II": "non-Ia", "Type IIP supernova": "non-Ia", "CC": "non-Ia", "CCSN": "non-Ia", "SN CC": "non-Ia",
+    "core-collapse": "non-Ia", "Core collapse SN": "non-Ia", "non-Ia": "non-Ia", "SN non-Ia": "non-Ia", "not a type Ia": "non-Ia", "PISN": "non-Ia",
+    "Seyfert 2": "non-Ia", "dwarf nova": "non-Ia", "Supernova Type Ib/c": "non-Ia",
+    "Type Ia": "normal", "SN-Ia": "normal", "type Ia supernova": "normal", "SN Type Ia-91bg": "91bg", "Type Iax": "Iax", "SN-Ia-CSM": "CSM", "type Ia pec": "pec",
+    # a text that the map cannot read is not an empty label
+    "Ia/Ic": "unknown", "typ la": "unknown", "E2": "unknown",
     "": None, "unclassified": None, "Computed-Ia": None, "Computed-IIP": None, "Gal-E": None, "Gal-Sc": None, None: None, float("nan"): None,
 }
 
@@ -76,6 +83,22 @@ class Merge(unittest.TestCase):
         self.assertEqual((m["family"], m["remove"], [r["source"] for r in m["beside"]]), ("normal", False, ["TNS"]))
         self.assertEqual(L.merge(["SN", "SN Ia?"])["family"], "unknown")
         self.assertIsNone(L.merge([])["family"])
+
+
+    def test_spelling_does_not_keep_a_core_collapse_supernova(self):
+        for lab in ("SN Type II", "CCSN", "non-Ia"):
+            m = L.merge([lab, "SN Ia"])
+            self.assertEqual((m["family"], m["remove"]), ("conflict", True), lab)
+
+    def test_unread_label_is_reported(self):
+        m = L.merge(["Ia/Ic", "SN Ia"], sources=["paper", "TNS"])
+        self.assertEqual((m["family"], m["remove"], m["unread"]), ("normal", False, ["Ia/Ic"]))
+        self.assertIn("paper 'Ia/Ic' -> unknown (label not recognised)", m["reason"])
+        m = L.merge(["Ia/Ic"])
+        self.assertEqual(m["family"], "unknown")
+        self.assertTrue(m["reason"].startswith("label not recognised"), m["reason"])
+        m = L.merge(["", "Computed-Ia"])
+        self.assertEqual((m["family"], m["unread"]), (None, []))
 
 
 class Compare(unittest.TestCase):

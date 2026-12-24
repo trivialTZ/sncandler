@@ -1,5 +1,6 @@
 import unittest
-from sncandler.mixture_bounds import *
+import numpy as np
+from sncandler.mixture_bounds import binary_floor,endpoint_weights,ratio_upper,turnover
 class TestTurnover(unittest.TestCase):
     def test_contrasts(self):
         rng=np.random.default_rng(85)
@@ -35,5 +36,13 @@ class TestTurnover(unittest.TestCase):
         self.assertEqual(turnover(a,np.zeros((6,6)))['joint']['min_binary'],0.)
         np.testing.assert_allclose(ratio_upper([.10,.4],np.diag([.01,0.]),2),.75,atol=1.e-10)
         self.assertEqual(ratio_upper([.02,.03],np.diag([.01,.01]),2),1.)
+    def test_missing_input_gives_no_bound(self):
+        """An upper bound of 0 says that a component is entirely replaced: missing input must not say it."""
+        v=np.array([[.1,.5],[np.nan,.5],[.1,np.nan],[.1,.5]])
+        c=np.tile(np.eye(2)*1.e-4,(4,1,1));c[3,0,1]=np.nan
+        u=ratio_upper(v,c,1.64)
+        self.assertTrue(.2<u[0]<.3)
+        np.testing.assert_array_equal(np.isnan(u),[False,True,True,True])
+        self.assertTrue(np.isnan(binary_floor(u[1],.2)))
 if __name__=='__main__':unittest.main()
 

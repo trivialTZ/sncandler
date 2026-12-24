@@ -1,5 +1,6 @@
 import unittest,numpy as np
-from sncandler.lightcurve_bounds import *
+from scipy.spatial.distance import cdist
+from sncandler.lightcurve_bounds import augmented,cost_bound,deleted_influence,graph_weights,mixed_bound,one_dimension,survey_blocks
 class TestBounds(unittest.TestCase):
     def test_interaction(self):
         xy=np.array([[0.,0.],[1.,0.],[0.,1.],[1.,1.]])

@@ -11,18 +11,24 @@ Steps, each service with a status found / not_found / service_failed / not_asked
              A firm host's spectroscopic redshift replaces the supernova's when the two agree; the card says so.
   4 light    ZTF alert photometry through ALeRCE (difference-image PSF fluxes of >= 5 sigma detections: not survey-grade),
              or a file (--lc); lcparams.peak per band; lightcurves.fit_salt with Milky Way dust applied once in the model.
+             salt_quality and peak_quality_<band> say 'ok' or why not.  As for the hosts, a number that is not usable is kept
+             out of its own key: salt_x1_rejected, not salt_x1, when a parameter sits at its fit limit, the date of maximum is not
+             known or the fluxes do not start from zero (zero_level); dm15_<band>_rejected, t_max_<band>_rejected when
+             lcparams.peak calls them unreliable.
   5 spectra  TNS and WISeREP public spectra listed with phase; the six nearest maximum downloaded and Si II 6355 measured
              (snspec) only when asked.
   6 hostspec SDSS DR17 fibre spectrum of the host: lines, BPT / WHAN class, Dn4000 (DESI DR1 spectra are noted, not fetched).
 
 Rules.  The host and the redshift are chosen from position and redshift only, never from the light curve.  A service that
-fails is never reported as 'nothing there', and one missing part never stops the rest.  Every number carries an error or
-says it has none, a unit and a source.  Names and positions are sent to public archives: use this for public transients.
+fails, or a step that could not run, is never reported as 'nothing there', and one missing part never stops the rest.  Every
+number carries an error or says it has none, a unit and a source.  Names and positions are sent to public archives: use this
+for public transients.
 TNS: TNS_API_KEY, TNS_TNS_ID, TNS_MARKER_TYPE, TNS_MARKER_NAME are read inside this process, sent only to wis-tns.org,
 never printed or cached (cache keys and files hold the public request and reply only).  Without them TNS is not_asked.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import http.client
 import io
@@ -35,6 +41,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -173,8 +180,11 @@ class Dossier:
         return default if e is None else e
 
     def status(self, step):
-        """found if any service of the step found something; else service_failed if one failed; else not_found; else not_asked."""
+        """found if any service of the step found something; else service_failed if one failed; else not_found; else not_asked.
+        The host step is found only when a host was chosen: rows of other galaxies near the position are not one."""
         s = {a["status"] for a in self.asked if a["step"] == step}
+        if step == "host" and self.get("host_class", "") in ("no_host", "incomplete"):
+            s = (s - {FOUND}) | {NONE}
         return next((x for x in (FOUND, FAILED, NONE) if x in s), NOT_ASKED)
 
     def as_dict(self):
@@ -303,6 +313,17 @@ def tns_post(endpoint, data, refresh=False, timeout=40):
     return j["data"]
 
 
+def _tns(d, endpoint, data, refresh):
+    """tns_post for the dossier.  An empty answer or a record without a type changes with time, so after a day it is asked again; an old
+    record that has to stand in, because TNS cannot be asked now, is said in the notes."""
+    from . import services
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        got = services._tns_ask(endpoint, data, refresh)[0]
+    d.notes.extend(str(w.message) for w in said if issubclass(w.category, UserWarning))
+    return got
+
+
 def tns_file(url, refresh=False, timeout=60):
     """Bytes of a public TNS file (spectrum), with the bot marker, cached under its own name."""
     if not url.startswith(TNS + "/"):
@@ -335,6 +356,22 @@ def _sexa(jpos):
     sg = -1.0 if b.strip().startswith("-") else 1.0
     d, dm, ds = (abs(float(x)) for x in b.split(":"))
     return 15 * (h + m / 60 + s / 3600), sg * (d + dm / 60 + ds / 3600)
+
+
+def _cell(text, column, name):
+    """Number in a user's table cell: None for an empty cell (or nan, none, null, -), degrees for a sexagesimal ra (hours) or dec.
+    Anything else raises ValueError with the row and the column: a position or redshift is never dropped in silence."""
+    t = str(text).strip()
+    if t.lower() in ("", "nan", "none", "null", "na", "n/a", "-", "--"):
+        return None
+    v = _f(t)
+    if v is None and column in ("ra", "dec") and re.fullmatch(r"[-+\u2212]?\d+[:hd\u00b0 ]\s*\d+([:m' ]\s*\d+(\.\d*)?s?\"?)?", t):
+        a = [float(x) for x in re.findall(r"\d+(?:\.\d*)?", t)]
+        v = (15 if column == "ra" else 1) * (-1 if t[0] in "-\u2212" else 1) * sum(x / 60 ** i for i, x in enumerate(a)) if all(x < 60 for x in a[1:]) else None
+    lo, hi = {"ra": (0, 360), "dec": (-90, 90), "z": (-0.01, 20), "z_err": (0, 1)}[column]
+    if v is None or not lo <= v <= hi:
+        raise ValueError(f"{name}: {column} = '{t}' is not {'a number' if v is None else f'between {lo} and {hi}'}; leave the cell empty if it is not known")
+    return v
 
 
 def sesame(name):
@@ -511,25 +548,76 @@ def coverage(t, t0, z, snr=5.0, window=(-10.0, 40.0)):
 
 def read_lc(path, t_discovery=None):
     """A light-curve file in a format lightcurves reads (SNANA text, ZTF DR2 csv, IPAC ZTF forced, ATLAS forced) or a plain
-    csv with mjd, band, flux, flux_err, zp.  Returns (table, source text)."""
+    csv with mjd, band, flux, flux_err, zp; .gz too.  Returns (table, source text)."""
     from . import lightcurves as L
-    head = Path(path).read_text(errors="replace")[:6000]
-    if "VARLIST:" in head:
+    kind = ""
+    with L._open(path) as f:                          # the line that names the columns decides, however long the header is
+        for line in f:
+            w = line.replace("###", "", 1).split()
+            kind = ("snana" if w[:1] == ["VARLIST:"] else "ipac" if line.lstrip().startswith("sindex") else "atlas" if {"MJD", "uJy"} <= set(w)
+                    else "dr2" if re.search(r"mjd\s+filter\s+flux\s+flux_err", line) else "")
+            if kind:
+                break
+    if kind == "snana":
         return L.read_snana(path)[1], "SNANA text file"
-    if "sindex" in head:
+    if kind == "ipac":
         if _f(t_discovery) is None:
             raise ValueError("IPAC forced photometry needs a discovery date for its baseline: none known")
-        t, rep = L.clean_ztf_forced(L.read_ztf_forced(path)[2], t_discovery)
-        return t, f"IPAC ZTF forced photometry, cleaned (baseline before MJD {t_discovery - 20:.0f}; {rep['kept']} of {rep['rows']} rows)"
-    if "uJy" in head and "MJD" in head:
-        return L.read_atlas_forced(path), "ATLAS forced photometry (template-change zero steps NOT removed)"
-    if re.search(r"mjd\s+filter\s+flux\s+flux_err", head):
+        with L._open(path) as f:
+            t, rep = L.clean_ztf_forced(L.read_ztf_forced(f.read())[2], t_discovery)
+        few = [g["group"] for g in rep["groups"] if g["used"] and g["few_baseline"]]
+        lost = [g["group"] for g in rep["groups"] if not g["used"]]
+        return t, (f"IPAC ZTF forced photometry, cleaned (baseline before MJD {t_discovery - 20:.0f}; {rep['kept']} of {rep['rows']} rows"
+                   + (f"; rows lost by status code {rep['lost_codes']}" if rep["lost_codes"] else "") + (f"; too few baseline epochs, dropped: {', '.join(lost)}" if lost else "")
+                   + (f"; fewer than 30 baseline epochs: {', '.join(few)}" if few else "") + ")")
+    if kind == "atlas":
+        with L._open(path) as f:
+            return L.read_atlas_forced(f.read()), "ATLAS forced photometry (template-change zero steps NOT removed)"
+    if kind == "dr2":
         return L.read_ztf_dr2(path)[1], "ZTF DR2 light-curve file (flag & 31 == 0)"
     t = pd.read_csv(path, comment="#")
     need = {"mjd", "band", "flux", "flux_err", "zp"}
     if not need <= set(t.columns):
         raise ValueError(f"unknown light-curve format; a plain csv needs columns {sorted(need)}")
     return t, "user table (mjd, band, flux, flux_err, zp)"
+
+
+def zero_level(t, z=None):
+    """(text, usable): the text says that the fluxes do not start from zero ('' when they do), usable is False when that spoils them.
+    Not usable: over 30 % of the points of 5 sigma or more are negative (alerts are all such points); on REAL alerts that happened
+    with .3 to .7 of the peak in the reference.  Doubtful: before the supernova (more than 30 rest days ahead of the brightest
+    point) the median of a band that saw the supernova is beyond 1 sigma; not usable when it is also a tenth of the band's peak.  The
+    noise of empty forced-photometry epochs, half of it negative, is neither.  A table that left out its negative fluxes (YSE DR1) has
+    a positive median without any offset: doubtful, and nothing to subtract."""
+    x = t.flux.to_numpy(float) / t.flux_err.to_numpy(float)
+    big = np.abs(x) >= 5
+    neg = float((x[big] < 0).mean()) if big.any() else 0.0
+    if neg > 0.3:
+        return (f"{neg:.0%} of the light-curve points above 5 sigma are negative: the reference image probably contains the supernova (or its host varies); "
+                "the light curve cannot be used as it is"), False
+    if (x >= 5).any():
+        f = t.flux.to_numpy(float) * 10 ** (-0.4 * (t.zp.to_numpy(float) - 25))
+        before = t.mjd.to_numpy(float) < t.mjd.to_numpy(float)[np.argmax(np.where(x >= 5, f, -np.inf))] - 30 * (1 + (_f(z) or 0.0))
+        off = []
+        for b in sorted(set(t.band[before])):
+            here = (t.band == b).to_numpy()
+            q, seen = x[before & here], here & ~before & (x >= 5)
+            if len(q) >= 10 and abs(np.median(q)) > 1 and seen.any():
+                off.append((abs(np.median(f[before & here])) / f[seen].max(),
+                            f"the {b} fluxes before the supernova are not zero (median {np.median(q):+.1f} sigma of {len(q)} points): subtract a baseline first"))
+        if off and (x >= 0).all() and (x < 2).sum() >= 3:
+            return ("not one flux is negative, though several are within 2 sigma of zero: negative fluxes were probably left out of this table; "
+                    "its faint epochs are too bright"), True
+        if off:
+            return max(off)[1], max(off)[0] < 0.1
+    return "", True
+
+
+def bloom_chance(sep, r_half, r_mag):
+    """Chance that an unrelated galaxy of magnitude r or brighter lies within sep of a point (arcsec): Bloom+02, 1 - exp(-pi R^2 n),
+    R^2 = sep^2 + 4 r_half^2, with the sky counts of Hogg+97, n = 10^(.334 (r - 22.963) + 4.320) / (3600^2 .334 ln 10)."""
+    n = 10 ** (0.334 * (r_mag - 22.963) + 4.320) / (3600.0 ** 2 * 0.334 * math.log(10))
+    return 1 - math.exp(-math.pi * (sep ** 2 + 4 * (_f(r_half) or 0.0) ** 2) * n)
 
 
 # ------------------------------------------------------------------ the steps
@@ -562,7 +650,7 @@ def _resolve(d, name, refresh):
     def ask_tns(objname, how):
         try:
             if not objname:
-                hits = tns_post("get/search", {"internal_name": pn["name"]}, refresh)
+                hits = _tns(d, "get/search", {"internal_name": pn["name"]}, refresh)
                 names = sorted({h["objname"] for h in hits or []})
                 if len(names) > 1:
                     message = f"Multiple TNS events for {pn['name']}: {', '.join(names)}. Specify the IAU name and check the epoch."
@@ -571,7 +659,7 @@ def _resolve(d, name, refresh):
                     d.put("tns_candidates", names, source="TNS")
                     return
                 objname = names[0] if len(names) == 1 else ""
-            o = tns_post("get/object", {"objname": objname, "spectra": "1", "photometry": "0"}, refresh) if objname else None
+            o = _tns(d, "get/object", {"objname": objname, "spectra": "1", "photometry": "0"}, refresh) if objname else None
             o = o if isinstance(o, dict) and o.get("objname") else None
             d.ask("name", "TNS", FOUND if o else NONE, f"{o.get('name_prefix', '')} {o['objname']} ({how})" if o else f"TNS does not know {objname or pn['name']}")
             if o:
@@ -671,7 +759,7 @@ def _tns_cone(d, ra, dec, refresh, radius=3.0):
         d.ask("name", svc, NOT_ASKED, "TNS bot marker and key are not in the environment")
         return None
     try:
-        hits = tns_post("get/search", {"ra": f"{ra:.6f}", "dec": f"{dec:.6f}", "radius": f"{radius:g}", "units": "arcsec"}, refresh)
+        hits = _tns(d, "get/search", {"ra": f"{ra:.6f}", "dec": f"{dec:.6f}", "radius": f"{radius:g}", "units": "arcsec"}, refresh)
     except SourceDown as e:
         d.ask("name", svc, FAILED, e)
         return None
@@ -744,16 +832,22 @@ def _host(d, ra, dec, z, z_err, pos_err, refresh):
         d.put("host_name", h.name, source="HyperLEDA")
     d.put("host_ra", h.ra, unit="deg", source=h.catalog, note="catalogue position, no error given")
     d.put("host_dec", h.dec, unit="deg", source=h.catalog)
-    d.put("host_named_by", sorted(set(h.voters)), source="find_host")
+    fam = sorted(getattr(h, "families", None) or [])
+    d.put("host_named_by", sorted(set(h.voters)), source="find_host", note=f"{len(fam)} independent: {', '.join(fam)} (CAT: all galaxy catalogues together, they share data; DLR: nearest in units of the galaxy's size)" if fam else "")
     d.put("host_reasons", [f"{w} ({p:+g})" for w, p in r.reasons], source="find_host")
-    d.put("host_sep_arcsec", r.sep_arcsec, pos_err, "arcsec", "find_host", "error = supernova position error only")
+    d.put("host_sep_arcsec", r.sep_arcsec, pos_err, "arcsec", "find_host", "error = supernova position error only" if _f(pos_err) is not None else "")
     if _f(r.sep_kpc) is not None:
         d.put("host_sep_kpc", r.sep_kpc, None, "kpc", "find_host", "at the redshift given to find_host")
     d.put("host_d_dlr_catalogue", r.d_dlr, None, "", "find_host", "catalogue ellipse; see sn_d_dlr for the error")
     if _f(r.x_d25) is not None:
         d.put("host_x_d25", r.x_d25, None, "", "find_host", "distance in units of the galaxy's isophotal radius D25 / 2 (HyperLEDA)")
+    if (fr := _f(getattr(h, "flux_r", None))) is not None and fr > 0:
+        rm = 22.5 - 2.5 * math.log10(fr)
+        d.put("host_p_chance", bloom_chance(r.sep_arcsec, getattr(h, "r_half", None), rm), None, "", "dossier.bloom_chance",
+              f"chance alignment with a galaxy this bright (r {rm:.1f}), Bloom+02 with the mean sky counts")
     if _f(r.p_chance) is not None:
-        d.put("host_p_chance", r.p_chance, None, "", "find_host", "chance alignment (Bloom+02)")
+        d.put("host_p_chance_local", r.p_chance, None, "", "find_host", "from a count of sources within 60 arcsec, never below half a source: crowding, "
+              "one of the inputs of host_p_host; near 1 for any bright host far out")
     if r.runner_up is not None:
         u = r.runner_up
         d.put("host_runner_up", dict(name=u.name or None, ra=round(float(u.ra), 6), dec=round(float(u.dec), 6), named_by=sorted(set(u.voters)),
@@ -843,7 +937,6 @@ def _host_centre_z(d, hd, z_sn, z_sn_err, refresh=False):
 
 
 def _lightcurve(d, name_ztf, ra, dec, z, ebv_sf11, lc_file, band_map, salt, refresh):
-    from . import lcparams as LP
     from . import lightcurves as L
     t, src = None, ""
     if lc_file:
@@ -851,7 +944,7 @@ def _lightcurve(d, name_ztf, ra, dec, z, ebv_sf11, lc_file, band_map, salt, refr
             t, src = read_lc(lc_file, d.get("discovery_mjd", None))
             if band_map:
                 t = t.assign(band=t.band.map(lambda b: band_map.get(b, b)))
-            d.ask("lightcurve", "user file", FOUND, f"{src}: {len(t)} points")
+            d.ask("lightcurve", "user file", FOUND if len(t) else NONE, f"{src}: {len(t)} points")
         except (ValueError, OSError, KeyError) as e:
             d.ask("lightcurve", "user file", FAILED, f"{type(e).__name__}: {e}")
     else:
@@ -899,57 +992,101 @@ def _lightcurve(d, name_ztf, ra, dec, z, ebv_sf11, lc_file, band_map, salt, refr
                 d.ask("lightcurve", "ALeRCE classifier", _down_or_absent(e), e)
     if t is None or not len(t):
         return None
+    t, lost = L.good_rows(t)
+    lost = ", ".join(f"{k} {n}" for k, n in lost.items())
+    if not len(t):
+        d.ask("lightcurve", "usable points", NONE, f"every row was dropped: {lost}")
+        return None
     d.extra["lc"], d.extra["lc_source"] = t, src
-    neg = float((t.flux < 0).mean())
-    if neg > 0.3:
-        d.notes.append(f"{neg:.0%} of the light-curve fluxes are negative: the reference image probably contains the supernova (or its host varies); "
-                       "the light curve cannot be used as it is")
+    zero, usable = zero_level(t, z)
+    if zero:
+        d.notes.append(zero)
     d.put("lc_source", src, source="")
-    d.put("lc_points", int(len(t)), source="", note="per band: " + ", ".join(f"{b} {n}" for b, n in t.band.value_counts().items()))
-    zh = z if _f(z) is not None else 0.0
-    tm = {}
-    for b, x in t.groupby("band"):
-        if len(x) < 5 or x.zp.nunique() != 1:
-            continue
-        p = LP.peak(x.mjd, x.flux, x.flux_err, zh, zp=float(x.zp.iloc[0]))
-        if _f(p["t_max_mjd"]) is None:
-            continue
-        tm[b] = p["t_max_mjd"]
-        nt = "; ".join(x for x in ("" if p["ok"] else "not reliable: " + p["reason"], "" if _f(z) is not None else "no redshift: observer days") if x)
-        d.put(f"t_max_{b}", p["t_max_mjd"], p["t_max_err"], "MJD", "lcparams.peak (GP)", nt)
-        d.put(f"dm15_{b}", p["dm15"], p["dm15_err"], "mag", "lcparams.peak", "; ".join(x for x in ("observer band, no K-correction", nt) if x))
-        d.put(f"peak_mag_{b}", p["peak_mag"], p["peak_mag_err"], "mag", "lcparams.peak", "zero point of the source; NOT corrected for Milky Way dust")
-    d.ask("lightcurve", "peak per band", FOUND if tm else NONE, ", ".join(tm) or "no band with 5 points and a maximum")
+    d.put("lc_points", int(len(t)), source="", note="per band: " + ", ".join(f"{b} {n}" for b, n in t.band.value_counts().items()) + (f"; rows dropped: {lost}" if lost else ""))
+    tm, why = _peaks(d, t, z, bool(zero), usable)
+    d.ask("lightcurve", "peak per band", FOUND if tm else NONE, "; ".join([", ".join(tm)] * bool(tm) + why) or "no band with 5 points")
     if _f(z) is None:
         d.ask("lightcurve", "SALT fit", NOT_ASKED, "no redshift")
     elif _f(ebv_sf11) is None:
         d.ask("lightcurve", "SALT fit", NOT_ASKED, "no Milky Way E(B-V)")
     else:
-        model, version = salt
-        try:
-            f = L.fit_salt(t, z, ebv_sf11, model=model, version=version)
-        except Exception as e:           # sncosmo: unknown band names, degenerate data
-            f = dict(converged=False, reason=f"{type(e).__name__}: {e}")
-        d.extra["salt"] = f
-        tag = f"{model} {version or 'default'} (sncosmo); MW dust F99 R_V 3.1 E(B-V)_SF11 {ebv_sf11:.3f} in the model, once; z fixed at {z:.5f}"
-        d.put("salt_model", tag, source="lightcurves.fit_salt")
-        if f.get("converged"):
-            d.ask("lightcurve", "SALT fit", FOUND, f"{f['n']} points, chi2 {f['chi2']:.1f} / {f['ndof']}")
-            C = np.asarray(f["cov"])
-            d.put("salt_t0", f["t0"], f.get("t0_err"), "MJD", "fit_salt")
-            d.put("salt_x1", f["x1"], math.sqrt(C[1, 1]), "", "fit_salt", "at the bound: not usable" if f["at_bound"] else "")
-            d.put("salt_c", f["c"], math.sqrt(C[2, 2]), "mag", "fit_salt", "redshift error not propagated")
-            d.put("salt_mB", f["mB"], math.sqrt(C[0, 0]), "mag", "fit_salt", "SNANA convention 10.635 - 2.5 log10 x0 - 0.27")
-            d.put("salt_x0", f["x0"], math.sqrt(C[0, 0]) * f["x0"] * np.log(10) / 2.5, "", "fit_salt")
-            d.put("salt_cov_mB_x1_c", np.round(C, 8).tolist(), None, "", "fit_salt", "covariance of (mB, x1, c), model covariance included")
-            d.put("salt_chi2_ndof", f"{f['chi2']:.1f} / {f['ndof']}", source="fit_salt", note=("bands dropped: " + ", ".join(f["bands_dropped"])) if f["bands_dropped"] else "")
-        else:
-            d.ask("lightcurve", "SALT fit", NONE, f.get("reason", "did not converge"))
+        _salt(d, t, z, ebv_sf11, salt, bool(zero), usable)
     t0 = d.get("salt_t0", None) or tm.get("ztfg") or (next(iter(tm.values())) if tm else None)
     ok, why, c = coverage(t, t0, z)
     d.put("lc_coverage_pass", bool(ok), source="dossier.coverage", note=("; ".join(why) or "7+ points, 2 bands, 2 before and 2 after maximum")
           + (f"; S/N >= 5 at -10..+40 d: {c['n']} points, {c['bands']} bands, {c['before']} before, {c['after']} after" if c else ""))
     return t0
+
+
+def _keep(d, key, value, err, unit, source, note, bad):
+    """A light-curve number under its own key, or under <key>_rejected when bad says why it is not usable."""
+    d.put(key + "_rejected" if bad else key, value, err, unit, source, f"NOT usable: {bad}" + (f"; {note}" if note else "") if bad else note)
+
+
+def _peaks(d, t, z, offset=False, usable=True):
+    """lcparams.peak per band.  Returns ({band: MJD of a usable maximum}, [why the other bands have none]).
+    offset, usable: from zero_level.  A constant offset does not move the maximum; it changes the magnitude and dm15."""
+    from . import lcparams as LP
+    tm, none = {}, []
+    for b, x in t.groupby("band"):
+        if len(x) < 5:
+            none.append(f"{b}: {len(x)} points")
+            continue
+        zp = float(x.zp.iloc[0]) if x.zp.nunique() == 1 else 25.0          # a zero point per epoch: bring the band to one
+        s = 10 ** (-0.4 * (x.zp - zp))
+        p = LP.peak(x.mjd, x.flux * s, x.flux_err * s, z if _f(z) is not None else 0.0, zp=zp)
+        day = (x.mjd - p["t_max_mjd"]) / (1 + (_f(z) or 0.0))
+        early = not day.between(-10, -1).any()
+        d.put(f"peak_quality_{b}", ";".join(x for x in (p["reason"], "" if p["reason"] or p["bracketed"] else "not_bracketed", "zero_level" * offset) if x) or "ok", source="lcparams.peak",
+              note="" if p["reason"] or p["bracketed"] else "no point 1-10 d before the maximum: a first point 1 d before to 5 d after it puts t_max off by 1-2 d and dm15 by .1-.15 mag (SYNTHETIC, rms)"
+              if early else "no point 1-10 d after the maximum")
+        if _f(p["t_max_mjd"]) is None:
+            none.append(f"{b}: {p['reason']}")
+            continue
+        bad = ";".join(r for r in p["reason"].split(";") if r in ("max_at_window_edge", "no_snr5_within_3d_of_tmax", "lt3_points_in_m10_p25"))      # no maximum was seen
+        if bad:
+            none.append(f"{b}: {bad}")
+        else:
+            tm[b] = p["t_max_mjd"]
+        days, spoilt = "" if _f(z) is not None else "no redshift: observer days", "" if usable else "zero_level"
+        _keep(d, f"t_max_{b}", p["t_max_mjd"], p["t_max_err"], "MJD", "lcparams.peak (GP)", days, bad)
+        _keep(d, f"dm15_{b}", p["dm15"], p["dm15_err"], "mag", "lcparams.peak", "; ".join(x for x in ("observer band, no K-correction", days) if x), p["reason"] or spoilt)
+        _keep(d, f"peak_mag_{b}", p["peak_mag"], p["peak_mag_err"], "mag", "lcparams.peak", "zero point of the source; NOT corrected for Milky Way dust", bad or spoilt)
+    return tm, none
+
+
+def _salt(d, t, z, ebv_sf11, salt, offset=False, usable=True):
+    """The SALT fit and its keys; offset, usable: from zero_level.  A fit that could not run (no sncosmo, no template, unknown band)
+    is a failure; one the data do not allow is 'not found' with the reason."""
+    from . import lightcurves as L
+    model, version = salt
+    tag = f"{model} {version or 'default'} (sncosmo); MW dust F99 R_V 3.1 E(B-V)_SF11 {ebv_sf11:.3f} in the model, once; z fixed at {z:.5f}"
+    try:
+        f = L.fit_salt(t, z, ebv_sf11, model=model, version=version)
+    except Exception as e:
+        d.ask("lightcurve", "SALT fit", FAILED, f"could not run: {type(e).__name__}: {e}")
+        return
+    d.extra["salt"] = f
+    d.put("salt_model", tag, source="lightcurves.fit_salt")
+    q = f.get("quality", "ok" if f.get("converged") else "no_fit")
+    if offset and f.get("converged"):
+        q = "zero_level" if q == "ok" else q + ";zero_level"
+    d.put("salt_quality", q, source="fit_salt", note="" if f.get("converged") else f.get("reason", ""))
+    if not f.get("converged"):
+        d.ask("lightcurve", "SALT fit", NONE, f.get("reason", "did not converge"))
+        return
+    d.ask("lightcurve", "SALT fit", FOUND, f"{f['n']} points, chi2 {f['chi2']:.1f} / {f['ndof']}" + ("" if q == "ok" else f"; {q}"))
+    bad = q if f["at_bound"] or "t0_ambiguous" in q or not usable else ""
+    if q != "ok":
+        d.notes.append(f"the SALT fit is {'NOT usable' if bad else 'doubtful'}: {q} (see lightcurves.fit_salt" + (" and dossier.zero_level)" if offset else ")"))
+    C, src = np.asarray(f["cov"], float), "fit_salt"
+    e = np.sqrt(np.diag(C))
+    flag = "" if q == "ok" or bad else f"doubtful: {q}"
+    for k, v, err, unit, note in (("t0", f["t0"], f.get("t0_err"), "MJD", ""), ("x1", f["x1"], e[1], "", ""), ("c", f["c"], e[2], "mag", "redshift error not propagated"),
+                                  ("mB", f["mB"], e[0], "mag", "SNANA convention 10.635 - 2.5 log10 x0 - 0.27"), ("x0", f["x0"], e[0] * f["x0"] * np.log(10) / 2.5, "", ""),
+                                  ("cov_mB_x1_c", np.round(C, 8).tolist(), None, "", "covariance of (mB, x1, c), model covariance included")):
+        _keep(d, f"salt_{k}", v, err, unit, src, "; ".join(x for x in (note, flag) if x), bad)
+    d.put("salt_chi2_ndof", f"{f['chi2']:.1f} / {f['ndof']}", source=src, note=("bands dropped: " + ", ".join(f["bands_dropped"])) if f["bands_dropped"] else "")
 
 
 def _tns_rows(d, z, t_peak):
@@ -1041,7 +1178,7 @@ def _spectra(d, z, t_peak, download, refresh, at_most=6):
             else:
                 _, path = tns_file(r["file"], refresh)
                 t = S.read_spectrum(path)
-            m = S.measure_line(t.wave_obs.to_numpy(), t.flux.to_numpy(), t.err.to_numpy(), z, "Si6355", medium=t.attrs["medium"])
+            m = S.measure_line(t.wave_obs.to_numpy(), t.flux.to_numpy(), t.err.to_numpy(), z, "Si6355", medium=t.attrs["medium"], phase=r["phase"])
         except SourceDown as e:
             d.ask("spectra", "TNS spectrum file", FAILED, e)
             continue
@@ -1225,6 +1362,16 @@ def _build_galaxy(d, name, ra, dec, z, z_err, templates, host_mode, parts, refre
     return d
 
 
+@functools.lru_cache(1)
+def _code():
+    """Digest of the package's files.  A saved row is made again after any change of the code or its tables, not only with a new version
+    number: a rule that changed in between would otherwise leave old and new rows in one summary."""
+    here, h = Path(__file__).parent, hashlib.sha256()
+    for p in sorted(p for x in ("*.py", "data/**/*") for p in here.glob(x) if p.is_file()):
+        h.update(p.relative_to(here).as_posix().encode() + b"\0" + p.read_bytes())
+    return h.hexdigest()
+
+
 def _list_signature(row, kw):
     """Record the effective inputs without persisting local configuration or credentials."""
     from . import _env
@@ -1240,7 +1387,7 @@ def _list_signature(row, kw):
                 files.append((p, stat.st_size, stat.st_mtime_ns))
             except OSError:
                 files.append((p, None, None))
-    return query._batch_signature((options, files, tns_ready(), NEARBY))
+    return query._batch_signature((options, files, tns_ready(), NEARBY, _code()))
 
 
 def _list_record(out, name, used):
@@ -1276,7 +1423,8 @@ def _resume_record(old, signature):
 
 
 def run_list(path, outdir, picture_too=False, theme="light", **kw):
-    """One JSON per row (and with picture_too a .png in the theme, light or dark). Resume successful rows with unchanged inputs and options unless refresh=True.
+    """One JSON per row (and with picture_too a .png in the theme, light or dark). Resume successful rows while
+    inputs, options and the package's own code are unchanged, unless refresh=True.
 
     The summary covers only the current list in input order. The list_file column identifies each JSON even when
     several rows have the same name. A row's z and z_err take precedence over list-wide defaults.
@@ -1317,15 +1465,15 @@ def run_list(path, outdir, picture_too=False, theme="light", **kw):
 
 
 def table_rows(path):
-    """Rows of a user table: name plus optional ra, dec (degrees), z and z_err; comma- or tab-separated with a 'name' header.
-    Plain text: one name per line."""
+    """Rows of a user table: name plus optional ra, dec (degrees, or 14:03:05.7 +54:16:25), z and z_err; comma- or tab-separated with
+    a 'name' header.  An empty cell means 'not given'; one that cannot be read raises ValueError.  Plain text: one name per line."""
     lines = [x for x in Path(path).read_text(errors="replace").splitlines() if x.strip() and not x.startswith("#")]
     sep = "\t" if lines and "\t" in lines[0] else ","
     if lines and "name" in [c.strip().lower() for c in lines[0].split(sep)]:
         t = pd.read_csv(path, sep=sep, comment="#", dtype=str, keep_default_na=False)
         t.columns = [c.strip().lower() for c in t.columns]
-        rows = [{"name": str(r["name"]).strip(), **{k: _f(r[k]) for k in ("ra", "dec", "z", "z_err") if k in t and _f(r[k]) is not None}}
-                for _, r in t.iterrows() if str(r["name"]).strip()]
+        rows = [{"name": n, **{k: v for k in ("ra", "dec", "z", "z_err") if k in t for v in [_cell(r[k], k, n)] if v is not None}}
+                for _, r in t.iterrows() for n in [str(r["name"]).strip()] if n]
         for r in rows:
             if ("ra" in r) != ("dec" in r):
                 raise ValueError(f"{r['name']}: give both ra and dec")
@@ -1355,12 +1503,12 @@ LABELS = {
                type="类型", z="采用的红移", z_supernova_side="解析器给的红移", tns_hostname="TNS 记的宿主名", discovery_mjd="发现日期",
                ebv_sfd="E(B-V) SFD", ebv_sf11="E(B-V) SF11", z_cmb="CMB 红移", host_class="宿主可信度", host_name="宿主名", host_x_d25="几倍 D25 半径", host_ra="宿主赤经", host_dec="宿主赤纬",
                host_named_by="哪些来源指认", host_reasons="扣分理由", host_sep_arcsec="与宿主中心距离", host_sep_kpc="投影距离",
-               host_d_dlr_catalogue="d_DLR（星表椭圆）", host_p_chance="偶然重合概率", host_runner_up="次选", host_zspec="宿主光谱红移",
+               host_d_dlr_catalogue="d_DLR（星表椭圆）", host_p_chance="偶然重合概率", host_p_chance_local="附近源的拥挤程度", host_runner_up="次选", host_zspec="宿主光谱红移",
                host_logm="恒星质量", host_logm_w1="W1 质量（核对）", host_p_logm_above_10="质量 > 10 的概率", host_model="宿主模型",
                host_re_kpc="半光半径", host_re_arcsec="半光半径（角）", host_q="轴比", sn_d_dlr="d_DLR", sn_r_kpc="超新星离中心", sn_light_inside="内侧光比例",
                sn_angle_major_deg="与长轴夹角", host_inclination_deg="倾角", v_esc_sn="超新星处逃逸速度", v_esc_re="半光半径处逃逸速度",
                ztf_name="ZTF 名", alerce_lc_class="ALeRCE 光变分类", lc_source="光变来源", lc_points="点数", salt_model="SALT 模型", salt_t0="SALT t0",
-               salt_x1="x1", salt_c="c", salt_mB="mB", salt_x0="x0", salt_chi2_ndof="chi2 / 自由度", salt_cov_mB_x1_c="协方差 (mB, x1, c)",
+               salt_x1="x1", salt_c="c", salt_mB="mB", salt_x0="x0", salt_chi2_ndof="chi2 / 自由度", salt_quality="SALT 拟合能不能用", **{f"salt_{k}_rejected": f"{k}（不能用）" for k in ("t0", "x1", "c", "mB", "x0")}, salt_cov_mB_x1_c="协方差 (mB, x1, c)",
                lc_coverage_pass="采样是否够", spectra_tns="TNS 光谱", spectra_wiserep="WISeREP 光谱", si6355_v="Si II 6355 速度", si6355_v_at_max="极大时 Si II 速度",
                spectra_measured="测过的光谱", hostspec_file="宿主光谱文件", hostspec_bpt="BPT 分类", hostspec_whan="WHAN 分类", hostspec_dn4000="Dn4000",
                hostspec_ew_halpha="Hα 等值宽度", hostspec_log_n2ha="log [N II]/Hα", hostspec_balmer_ebv="Balmer E(B-V)",
@@ -1373,20 +1521,21 @@ LABELS = {
                host_log_age_lw="恒星年龄（光加权）", host_log_age_lw_rejected="恒星年龄（不能用）", host_log_age_lw_grade="年龄评级",
                host_re_sersic_arcsec="半光半径（图像拟合）", host_size_source="大小来自", hostspec_list="公开光谱", hostspec_cubes="积分视场数据",
                hostspec_class="光谱分类", hostspec_hda="Hδ 吸收", hostspec_mgfe="[MgFe]'", hostspec_log_sfr_ha_ap="光纤内 Hα 恒星形成率",
+               hostspec_log_sfr_ha_ap_lower="光纤内 Hα 恒星形成率（下限）", hostspec_log_sfr_ha_ap_upper="光纤内 Hα 恒星形成率（上限）", host_logm_scale="质量用的标度",
                hostspec_oh_pp04_n2="金属丰度 N2", hostspec_oh_d16="金属丰度 D16", hostspec_lage_lw="光谱年龄（光加权）", hostspec_zh_lw="恒星金属丰度 [Z/H]",
-               hostspec_sigma_star="恒星速度弥散", hostspec_fibre_light_fraction="光纤内的光占比", hostspec_oh_re="半光半径处金属丰度",
+               hostspec_sigma_star="恒星速度弥散", hostspec_flags="标记的原因 (hostspec_flags)", hostspec_fibre_light_fraction="光纤内的光占比", hostspec_oh_re="半光半径处金属丰度",
                hostspec_log_age_lw_fibre="中心年龄（光纤测光+谱指数）", hostspec_log_age_lw_fibre_rejected="中心年龄（不能用）", hostspec_log_age_lw_fibre_grade="中心年龄评级"),
     "en": dict(ra="RA", dec="Dec", pos_err_arcsec="position error", position_offsets_arcsec="offsets of other sources", iau_name="IAU name",
                other_names="other names", z="adopted redshift", z_supernova_side="redshifts from resolvers", tns_hostname="host named in TNS",
                discovery_mjd="discovery", ebv_sfd="E(B-V) SFD", ebv_sf11="E(B-V) SF11", z_cmb="CMB redshift", host_class="host class", host_name="host name", host_x_d25="in D25 radii",
                host_named_by="named by", host_reasons="points lost", host_sep_arcsec="SN to host centre", host_sep_kpc="projected distance",
-               host_d_dlr_catalogue="d_DLR (catalogue)", host_p_chance="chance alignment", host_runner_up="runner-up", host_zspec="host spec-z",
+               host_d_dlr_catalogue="d_DLR (catalogue)", host_p_chance="chance alignment", host_p_chance_local="local crowding", host_runner_up="runner-up", host_zspec="host spec-z",
                host_logm="stellar mass", host_logm_w1="W1 mass (check)", host_p_logm_above_10="P(log M > 10)", host_model="host model",
                host_re_kpc="half-light radius", host_re_arcsec="half-light radius", host_q="axis ratio", host_inclination_deg="inclination",
                sn_d_dlr="d_DLR", sn_r_kpc="SN radius", sn_light_inside="light inside SN", sn_angle_major_deg="angle to major axis",
                v_esc_sn="escape speed at SN", v_esc_re="escape speed at R_e", ztf_name="ZTF name", alerce_lc_class="ALeRCE class",
                lc_source="light curve from", lc_points="points", lc_coverage_pass="coverage enough", salt_model="SALT model",
-               salt_chi2_ndof="chi2 / dof", salt_cov_mB_x1_c="cov (mB, x1, c)", spectra_tns="TNS spectra", spectra_wiserep="WISeREP spectra", si6355_v="Si II 6355 velocity",
+               salt_quality="SALT fit quality", **{f"salt_{k}_rejected": f"SALT {k} (NOT usable)" for k in ("t0", "x1", "c", "mB", "x0")}, salt_chi2_ndof="chi2 / dof", salt_cov_mB_x1_c="cov (mB, x1, c)", spectra_tns="TNS spectra", spectra_wiserep="WISeREP spectra", si6355_v="Si II 6355 velocity",
                si6355_v_at_max="Si II at maximum", hostspec_file="spectrum file", hostspec_bpt="BPT class", hostspec_whan="WHAN class",
                hostspec_ew_halpha="EW(Halpha)", hostspec_log_n2ha="log [N II]/Ha", hostspec_balmer_ebv="Balmer E(B-V)",
                hostspec_oh_pp04_o3n2="12+log O/H (O3N2)", hostspec_sn_light_in_fibre="SN site in fibre", name_parsed="parsed name",
@@ -1398,8 +1547,9 @@ LABELS = {
                host_log_age_lw="age (light-weighted)", host_log_age_lw_rejected="age (NOT usable)", host_log_age_lw_grade="age grade",
                host_re_sersic_arcsec="half-light radius (image fit)", host_size_source="size from", hostspec_list="public spectra", hostspec_cubes="IFU cubes",
                hostspec_class="spectral class", hostspec_dn4000="Dn4000", hostspec_hda="HdA", hostspec_mgfe="[MgFe]'", hostspec_log_sfr_ha_ap="log SFR in the aperture",
+               hostspec_log_sfr_ha_ap_lower="log SFR in the aperture >", hostspec_log_sfr_ha_ap_upper="log SFR in the aperture <", host_logm_scale="mass scale",
                hostspec_oh_pp04_n2="12+log O/H (N2)", hostspec_oh_d16="12+log O/H (D16)", hostspec_lage_lw="age from the spectrum", hostspec_zh_lw="[Z/H] of the stars",
-               hostspec_sigma_star="stellar dispersion", hostspec_fibre_light_fraction="light inside the fibre", hostspec_oh_re="12+log O/H at R_e",
+               hostspec_sigma_star="stellar dispersion", hostspec_flags="why flagged (hostspec_flags)", hostspec_fibre_light_fraction="light inside the fibre", hostspec_oh_re="12+log O/H at R_e",
                hostspec_log_age_lw_fibre="age of the centre (fibre + indices)", hostspec_log_age_lw_fibre_rejected="age of the centre (NOT usable)",
                hostspec_log_age_lw_fibre_grade="centre age grade"),
 }
@@ -1407,20 +1557,20 @@ ORDER = {"name": ("name", "iau_name", "name_parsed", "ra", "dec", "pos_err_arcse
                   "other_names", "tns_hostname", "discovery_mjd"),
          "dust": ("ebv_sfd", "ebv_sf11", "z_cmb"),
          "host": ("#which", "host_class", "host_p_host", "host_p_none", "host_name", "host_ra", "host_dec", "host_named_by", "host_reasons", "host_sep_arcsec", "host_sep_kpc",
-                  "host_review_flags", "host_nearby_spectra", "host_d_dlr_catalogue", "host_x_d25", "host_p_chance", "host_runner_up", "host_zspec", "host_zspec_catalogue",
+                  "host_review_flags", "host_nearby_spectra", "host_d_dlr_catalogue", "host_x_d25", "host_p_chance", "host_p_chance_local", "host_runner_up", "host_zspec", "host_zspec_catalogue",
                   "#phot", "host_photometry", "host_bands", "host_distance_mpc",
-                  "#mass", "host_logm", "host_logm_rejected", "host_logm_grade", "host_p_logm_above_10", "host_logm_colour", "host_logm_w1",
+                  "#mass", "host_logm", "host_logm_rejected", "host_logm_grade", "host_logm_scale", "host_p_logm_above_10", "host_logm_colour", "host_logm_w1",
                   "#sfr", "host_log_sfr", "host_log_sfr_rejected", "host_log_sfr_grade", "host_log_ssfr", "host_p_passive", "host_log_sfr_uvir", "host_log_sfr_halpha",
                   "#age", "host_log_age_lw", "host_log_age_lw_rejected", "host_log_age_lw_grade",
                   "#size", "host_model", "host_re_arcsec", "host_re_kpc", "host_re_sersic_arcsec", "host_size_source", "host_q", "host_inclination_deg",
                   "#site", "sn_d_dlr", "sn_r_kpc", "sn_light_inside", "sn_angle_major_deg", "v_esc_sn", "v_esc_re"),
-         "lightcurve": ("ztf_name", "alerce_lc_class", "lc_source", "lc_points", "lc_coverage_pass", "salt_model", "salt_t0", "salt_x1", "salt_c",
-                        "salt_mB", "salt_chi2_ndof", "salt_cov_mB_x1_c"),
+         "lightcurve": ("ztf_name", "alerce_lc_class", "lc_source", "lc_points", "lc_coverage_pass", "salt_model", "salt_quality",
+                        *(k + x for x in ("", "_rejected") for k in ("salt_t0", "salt_x1", "salt_c", "salt_mB")), "salt_chi2_ndof", "salt_cov_mB_x1_c"),
          "spectra": ("spectra_tns", "spectra_wiserep", "si6355_v", "si6355_v_at_max"),
          "hostspec": ("#speclist", "hostspec_list", "hostspec_cubes", "hostspec_file",
                       "#specval", "hostspec_class", "hostspec_bpt", "hostspec_whan", "hostspec_ew_halpha", "hostspec_dn4000", "hostspec_hda", "hostspec_mgfe",
-                      "hostspec_log_n2ha", "hostspec_balmer_ebv", "hostspec_log_sfr_ha_ap", "hostspec_oh_pp04_o3n2", "hostspec_oh_pp04_n2", "hostspec_oh_d16",
-                      "hostspec_lage_lw", "hostspec_zh_lw", "hostspec_sigma_star", "hostspec_sn_light_in_fibre",
+                      "hostspec_log_n2ha", "hostspec_balmer_ebv", "hostspec_log_sfr_ha_ap", "hostspec_log_sfr_ha_ap_lower", "hostspec_log_sfr_ha_ap_upper", "hostspec_oh_pp04_o3n2", "hostspec_oh_pp04_n2", "hostspec_oh_d16",
+                      "hostspec_lage_lw", "hostspec_zh_lw", "hostspec_sigma_star", "hostspec_sn_light_in_fibre", "hostspec_flags",
                       "#specmore", "hostspec_fibre_light_fraction", "hostspec_oh_re", "hostspec_log_age_lw_fibre", "hostspec_log_age_lw_fibre_rejected",
                       "hostspec_log_age_lw_fibre_grade")}
 
@@ -1441,10 +1591,12 @@ def _show(k, v, w):
     if k == "hostspec_cubes":
         return f"{len(x)}: " + "; ".join(f"{r['survey']} {r['id']}" + (f" ({r['size_mb']:.0f} MB)" if r.get("size_mb") is not None else "")
                                          + (" covers the SN" if r.get("covers_sn") else "") for r in x[:6]) + (" ..." if len(x) > 6 else "")
+    if k == "hostspec_flags":
+        return "; ".join(x)
     if isinstance(x, list):
         return ", ".join(str(i) for i in x[:12]) + (" ..." if len(x) > 12 else "") if x else "-"
     if isinstance(x, dict):
-        return ", ".join(f"{a} {b}" for a, b in x.items() if b is not None)
+        return ", ".join(f"{a} {b}" for a, b in x.items() if b is not None) + (f" {v['unit']}" if v.get("unit") else "")
     if k in ("ra", "dec", "host_ra", "host_dec") and _f(x) is not None:
         return f"{x:.6f}"
     return fmt(x, v.get("err"), v.get("unit", ""), none_text=w["none"] if isinstance(x, float) and not k.endswith("err_arcsec") else "")
@@ -1459,7 +1611,7 @@ def card(dct, lang="en"):
     lines = [f"{V.get('name', {}).get('value') or dct['input'].get('text')}   ({w['given']}: {dct['input'].get('text')})", ""]
     for s in STEPS:
         lines.append(f"[{w['step'][s]}]  {w['status'][dct['steps'][s]]}")
-        keys = [k for k in ORDER[s] if k in V or k[0] == "#"] + sorted(k for k in V if k.startswith(("t_max_", "dm15_", "peak_mag_")) and s == "lightcurve")
+        keys = [k for k in ORDER[s] if k in V or k[0] == "#"] + sorted(k for k in V if k.startswith(("t_max_", "dm15_", "peak_mag_", "peak_quality_")) and s == "lightcurve")
         keys += sorted(k for k in V if k.startswith("hostspec_") and k not in ORDER["hostspec"] and s == "hostspec")       # other regions: _site, _whole, _off
         keys = [k for i, k in enumerate(keys) if k[0] != "#" or (i + 1 < len(keys) and keys[i + 1][0] != "#")]              # a sub-heading only above something
         for k in keys:
@@ -1467,7 +1619,7 @@ def card(dct, lang="en"):
                 lines.append(f"  - {w.get('sub', {}).get(k[1:], k[1:])}")
                 continue
             v = V[k]
-            if k.endswith("_grade") and v["value"] == "ok":
+            if (k.endswith("_grade") or k.startswith("peak_quality_")) and v["value"] == "ok":
                 continue
             src = f"  [{v['source']}]" if v.get("source") else ""
             note = f"  ({v['note']})" if v.get("note") and k not in ("ra",) else ""
@@ -1655,7 +1807,7 @@ def _draw_lightcurve(ax, d, c):
     from . import _style
     t = d.extra["lc"]
     f = d.extra.get("salt") or {}
-    f = f if f.get("converged") else {}
+    f = f if f.get("converged") and "salt_x1" in d.values else {}                    # a rejected fit is not drawn as a measurement
     t0 = f.get("t0") or float(t.mjd[t.flux.idxmax()])
     y = t.flux * 10 ** (-0.4 * (t.zp - 25)) * 0.36308                                # microjansky, AB zero point
     e = t.flux_err * 10 ** (-0.4 * (t.zp - 25)) * 0.36308
@@ -1706,9 +1858,10 @@ def _draw_lightcurve(ax, d, c):
     src = "ZTF alerts" if src.startswith("ZTF alerts") else src.split(":")[0].split("(")[0].strip()[:40]
     if f:
         _head(ax, f"Light curve and {str(d.input.get('salt', 'salt3')).split(' ')[0].upper()} fit",
-              f"width $x_1$ = {_pm(fmt(d.get('salt_x1'), d.err('salt_x1')))}, colour $c$ = {_pm(fmt(d.get('salt_c'), d.err('salt_c')))}; {src}")
+              f"width $x_1$ = {_pm(fmt(d.get('salt_x1'), d.err('salt_x1')))}, colour $c$ = {_pm(fmt(d.get('salt_c'), d.err('salt_c')))}; "
+              + (src if d.get("salt_quality", "ok") == "ok" else str(d.get("salt_quality")).replace("_", " ").replace(";", ", ")))
     else:
-        why = next((a["note"] for a in d.asked if a["service"] == "SALT fit" and a["status"] != FOUND), "")
+        why = next((a["note"] for a in d.asked if a["service"] == "SALT fit" and a["status"] != FOUND), "") or f"not usable, {str(d.get('salt_quality')).replace('_', ' ').replace(';', ', ')}" * ("salt_x1_rejected" in d.values)
         _head(ax, "Light curve", f"{src}; no SALT fit: {why}"[:75] if why else src)
 
 

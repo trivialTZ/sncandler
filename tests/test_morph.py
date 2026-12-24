@@ -43,6 +43,24 @@ class Profile(unittest.TestCase):
         self.assertAlmostEqual(rice(e / 0.07, scale=0.07).median(), 0.15, delta=0.002)
 
 
+class PixelScales(unittest.TestCase):
+    def test_oversampled_psf_keeps_the_flux(self):
+        """SYNTHETIC: a unit-flux galaxy sums to 1 over the image pixels, however fine the PSF grid is."""
+        for k in (1, 3, 5):
+            b = M.Band(np.zeros((61, 61)), np.ones((61, 61)), M.moffat_psf(3.8 * k, 3.5, half=20 * k), psf_oversample=k)
+            self.assertAlmostEqual(b.render(30.3, 29.8, 2.0, 1.0, 0.8, 0.3).sum(), 1.0, delta=0.01)
+
+    def test_optical_psf_at_the_native_sampling(self):
+        """SYNTHETIC: a PSF without the detector pixel (psf_has_pixel=False) must be integrated over the pixel, also when it is not
+        oversampled; reference: the independent real-space renderer."""
+        P = M.moffat_psf(2.6, 3.5, half=20)
+        ref = M.render((61, 61), 30.3, 29.8, 2.0, 1.0, 1.0, 0.0, 1.0, P, psf_has_pixel=False)
+        d = {h: np.abs(M.Band(ref, np.ones(ref.shape), P, psf_has_pixel=h).render(30.3, 29.8, 2.0, 1.0, 1.0, 0.0) - ref).max() / ref.max()
+             for h in (False, True)}
+        self.assertLess(d[False], 0.01)
+        self.assertGreater(d[True], 0.03)
+
+
 class Fit(unittest.TestCase):
     def test_noise_free_recovery(self):
         img = galaxy(5.0, 1.0, 0.5, 0.4)
@@ -73,6 +91,32 @@ class Fit(unittest.TestCase):
         self.assertAlmostEqual(f["flux"]["z"] / f["flux"]["r"], 0.3, delta=0.003)
         self.assertAlmostEqual(np.log10(f["re_arcsec"] / (4.0 * 0.262)), 0.0, delta=0.005)
 
+    def test_bands_are_paired_by_name(self):
+        """SYNTHETIC two-band galaxy with different PSFs: dicts in another order, one mask or one ivar for both, wrong counts."""
+        P2 = M.moffat_psf(5.0, 3.5, half=20)
+        ims = {"g": galaxy(3.0, 1.0, 0.7, 1.0, 1000.0), "r": M.render((61, 61), 30.3, 29.8, 3.0, 1.0, 0.7, 1.0, 2000.0, P2)}
+        iv, bad = np.full((61, 61), 1e4), np.zeros((61, 61), bool)
+        bad[5:9, 5:9] = True
+        f = M.fit_sersic(ims, {"r": iv, "g": iv}, {"r": P2, "g": PSF}, 30, 30, 0.262, masks=bad, psf_fwhm_err=0.0)
+        self.assertAlmostEqual(np.log10(f["re_arcsec"] / (3.0 * 0.262)), 0.0, delta=0.005)
+        self.assertAlmostEqual(f["flux"]["g"], 1000.0, delta=10)
+        self.assertAlmostEqual(f["flux"]["r"], 2000.0, delta=20)
+        g = M.fit_sersic(list(ims.values()), iv, {"r": P2, "g": PSF}, 30, 30, 0.262, bands=["g", "r"], psf_fwhm_err=0.0)     # one ivar for both
+        self.assertEqual(set(g["flux"]), {"g", "r"})
+        self.assertAlmostEqual(g["flux"]["r"], f["flux"]["r"], delta=1)
+        for kw in (dict(psfs={"g": PSF}), dict(psfs=[PSF] * 3), dict(ivars=[iv] * 3), dict(images=list(ims.values()), psfs={"g": PSF, "r": P2})):
+            with self.assertRaises(ValueError):
+                M.fit_sersic(**(dict(images=ims, ivars=iv, psfs=PSF, x0=30, y0=30, pixscale=0.262) | kw))
+
+    def test_flux_error_holds_the_free_shape(self):
+        """SYNTHETIC, 16 draws of an n = 4 galaxy at S/N 100: the total flux scatters 6 times more than its error at fixed shape."""
+        rng, img = np.random.default_rng(8), galaxy(3.0, 4.0, 0.7, 0.5, shape=(51, 51), x0=25.2, y0=24.9)
+        sig = np.sqrt((img ** 2).sum()) / 100
+        F = [M.fit_sersic(img + rng.normal(0, sig, img.shape), np.full(img.shape, sig ** -2), PSF, 25, 25, 0.262, psf_fwhm_err=0.0) for _ in range(16)]
+        f, e, e0 = (np.array([x[k]["b0"] for x in F]) for k in ("flux", "flux_err", "flux_err_fixed_shape"))
+        self.assertGreater(np.std((f - 1000) / e0), 3.0)
+        self.assertTrue(0.6 < np.std((f - 1000) / e) < 1.5, np.std((f - 1000) / e))
+
     def test_point_source_is_an_upper_limit(self):
         rng = np.random.default_rng(1)
         img = galaxy(0.05, 1.0, 1.0, 0.0, 200.0) + rng.normal(0, 0.5, (61, 61))
@@ -80,6 +124,17 @@ class Fit(unittest.TestCase):
         self.assertEqual(f["status"], "unresolved")
         self.assertTrue(np.isnan(f["re_arcsec"]))
         self.assertTrue(0.05 * 0.262 < f["re_upper_arcsec"] < 3.8 * 0.262)
+
+    def test_a_bright_star_is_not_resolved(self):
+        """SYNTHETIC stars at S/N 500: a PSF wider by the quoted error fits them worse than the nominal PSF, which is no extent.  A
+        small galaxy of the same S/N stays resolved."""
+        rng = np.random.default_rng(6)
+        for re, status in ((0.01, "unresolved"), (1.5, "ok")):
+            img = M.render((51, 51), 25.2, 24.9, re, 1.0, 1.0, 0.0, 1000.0, PSF)
+            s = np.sqrt((img ** 2).sum()) / 500
+            f = M.fit_sersic(img + rng.normal(0, s, img.shape), np.full(img.shape, s ** -2), PSF, 25, 25, 0.262, psf_fwhm_err=0.05)
+            self.assertEqual(f["status"], status)
+            self.assertTrue(np.isnan(f["re_arcsec"]) and f["re_upper_arcsec"] < 0.4 if re < 1 else abs(f["re_arcsec"] / 0.262 / re - 1) < 0.1)
 
     def test_marginal_extent_gives_a_limit_not_a_number(self):
         rng = np.random.default_rng(3)
@@ -212,6 +267,32 @@ class Legacy(unittest.TestCase):
         self.assertGreater(f["masked_frac"], 0.005)                               # the neighbour is masked
         self.assertEqual(f["re_sys_dex"], 0.05)                                   # R_e = 0.8 FWHM: the COSMOS floor
         self.assertTrue(0 <= f["pa_deg"] < 180)
+
+
+    def test_only_bands_without_stars_take_the_viewer_psf(self):
+        """SYNTHETIC griz cutout: i holds no data and z no two stars.  g and r keep the PSF of their stars, z alone takes the viewer's;
+        without z in the fit the empty i band changes nothing."""
+        from sncandler import imphot
+        keep, asked = (imphot.legacy_cutout, imphot.legacy_psf, M.psf_from_stars), []
+        img = np.stack([galaxy(3.0, 1.0, 0.6, 0.5, f, shape=(55, 55), x0=27.0, y0=27.0) for f in (100.0, 200.0, 0.0, 300.0)])
+        iv = np.full(img.shape, 400.0)
+        iv[2] = 0.0
+        img = img + np.random.default_rng(9).normal(0, 0.05, img.shape)
+        imphot.legacy_cutout = lambda *a, **k: dict(image=img, ivar=iv, bands=list("griz"), wcs=None, pixscale=0.262, layer="ls-dr10", xy=(27.0, 27.0))
+        imphot.legacy_psf = lambda ra, dec, layer, bands, **k: asked.append(bands) or {b: PSF for b in bands}
+        M.psf_from_stars = lambda ra, dec, bands, **k: ({b: PSF for b in bands if b in "gr"}, {b: dict(width_sd=0.03) for b in bands if b in "gr"})
+        try:
+            f = M.from_legacy(150.0, 2.0, size_arcsec=14.0, catalogue=[], mask_neighbours=False)
+            self.assertEqual((f["psf_source"], f["bands_used"], asked, f["psf_fwhm_err"]), ("stars (viewer: z)", "grz", ["z"], 0.1))
+            f = M.from_legacy(150.0, 2.0, size_arcsec=14.0, catalogue=[], mask_neighbours=False, fit_bands="gri")
+            self.assertEqual((f["psf_source"], f["bands_used"], asked, f["psf_fwhm_err"]), ("stars", "gr", ["z"], 0.03))
+            import pandas as pd
+            for size_r, n in ((1.2, 0), (1.9, 1)):                               # a stamp of 1.0" against the Tractor's PSF size
+                cat = pd.DataFrame(dict(type=["EXP"], ra=[150.0], dec=[2.0], shape_r=[0.8], shape_e1=[0.0], shape_e2=[0.0], sersic=[1.0], sep=[0.1], psfsize_r=[size_r]))
+                f = M.from_legacy(150.0, 2.0, size_arcsec=14.0, catalogue=cat, mask_neighbours=False, psf="viewer")
+                self.assertEqual(sum("wrong pixel scale" in x for x in f["flags"]), n)
+        finally:
+            imphot.legacy_cutout, imphot.legacy_psf, M.psf_from_stars = keep
 
 
 if __name__ == "__main__":

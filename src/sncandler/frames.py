@@ -38,14 +38,16 @@ def zcmb(z_hel, ra, dec):
     """Heliocentric to CMB frame.  Toward the apex (ra 168, dec -7) z_cmb is LARGER than z_hel by 0.00123.
 
     Check that sign in any other code you use: reversed, it shifts every distance and host mass.
+    The three arguments broadcast: one redshift with many positions gives one value per position.
     """
     r = (1 + np.asarray(z_hel, float)) / (1 - _beta_apex(ra, dec)) - 1
-    return r if np.ndim(z_hel) else float(r[0])
+    return r if np.ndim(z_hel) or np.ndim(ra) or np.ndim(dec) else float(r[0])
 
 
 def zhel(z_cmb, ra, dec):
+    """Inverse of zcmb."""
     r = (1 + np.asarray(z_cmb, float)) * (1 - _beta_apex(ra, dec)) - 1
-    return r if np.ndim(z_cmb) else float(r[0])
+    return r if np.ndim(z_cmb) or np.ndim(ra) or np.ndim(dec) else float(r[0])
 
 
 def zcosmo(z_cmb, v_pec_kms):
@@ -97,7 +99,7 @@ def ebv(ra, dec, scale="sf11", sfd_dir=None):
             fx, fy = x - i, y - j
             out[sel] = img[j, i] * (1 - fx) * (1 - fy) + img[j, i + 1] * fx * (1 - fy) + img[j + 1, i] * (1 - fx) * fy + img[j + 1, i + 1] * fx * fy
     out *= {"sfd": 1.0, "sf11": SF11_SCALE}[scale]
-    return out if np.ndim(ra) else float(out[0])
+    return out if np.ndim(ra) or np.ndim(dec) else float(out[0])
 
 
 # A_b / E(B-V)_SFD98 for R_V = 3.1, Fitzpatrick 1999 (Schlafly & Finkbeiner 2011, Table 6; Legacy Surveys DR9/DR10 for decam and WISE).
@@ -116,7 +118,8 @@ def mw_extinction(band, ebv_sfd):
 
 # ------------------------------------------------------------------ air and vacuum wavelengths
 def refractive_index(lam_A):
-    """Air index (Edlen 1966 / Morton 1991 form used by SDSS); good for either frame to 1e-8."""
+    """Air index (Edlen 1966 / Morton 1991 form used by SDSS); good for either frame to 1e-8 above
+    3300 A and to 4e-8 (1e-4 A) at 2100 A."""
     s2 = (1e4 / np.asarray(lam_A, float)) ** 2
     return 1 + 1e-8 * (8342.13 + 2406030 / (130 - s2) + 15997 / (38.9 - s2))
 

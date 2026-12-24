@@ -51,8 +51,13 @@ def paired_flux(flux,variance,scale=1.5,cov=None):
     of the two components (in that order). Positive = brighter target.
     A spatially uniform multiplicative rescaling, including its uncertainty
     in flux *units*, cancels in the contrast. The symmetric component is
-    expressed relative to one native flux unit. Same scale factor for both
-    apertures per band. Calibration, cross-band and PSF errors are not inferred.
+    expressed relative to one native flux unit. Calibration, cross-band and PSF errors are not inferred.
+
+    scale (one per band, same for both apertures) is a noise factor: the input
+    standard deviations are multiplied by it, in the softening AND in the returned
+    covariance. The default 1.5 stands for correlated pixel noise that a variance map
+    leaves out; pass scale=1 if the variances already hold all noise, or the factor
+    measured with empty apertures.
     """
     f=np.asarray(flux,float)
     v=np.broadcast_to(np.asarray(variance,float),f.shape)

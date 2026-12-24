@@ -48,6 +48,13 @@ class TestMarks(unittest.TestCase):
         jac=np.column_stack([(D(f+h)-D(f-h))/.00002 for h in .00001*np.eye(2)])
         V=paired_flux(f,v.diagonal(),scale=1.,cov=.1)[2]
         np.testing.assert_allclose(V,jac@v@jac.T)
+    def test_scale_multiplies_the_noise(self):
+        """SYNTHETIC fluxes: with scale 1 the quoted error is the scatter; scale s says that the true noise is s times the input."""
+        f=np.random.default_rng(2).normal([30.,20.],[3.,4.],(20000,2))
+        for s in (1.,1.5):
+            d,_,V=paired_flux(f if s==1. else np.array([30.,20.])+s*(f-[30.,20.]),[9.,16.],scale=s)
+            self.assertAlmostEqual(d.std()/np.sqrt(np.median(V[:,0,0])),1.,delta=.05)
+        self.assertIn("standard deviations are multiplied by",paired_flux.__doc__)       # said, not only done
     def test_pair_choice(self):
         X=np.array([[1.,0.],[-1.,0.],[0.,.5],[0.,-.5]])
         u=np.array([[3.,1.,2.,1.],[1.,3.,1.,2.],[0.,0.,0.,0.],[1.,0.,2.,1.]])

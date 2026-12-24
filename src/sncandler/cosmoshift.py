@@ -4,7 +4,8 @@ Give a distance change delta_mu per supernova (or per redshift bin, with edges) 
 the redshifts and distance covariance of your Hubble diagram.  shift() fits the parameters before and after the change by
 full nonlinear minimisation of chi-square and quotes the difference (the reference), beside the linear estimate from the
 observed Hessian and the Fisher (Gauss-Newton) one, in absolute numbers and in units of the fitted parameter error.  A
-warning is raised when linear and refit differ by more than tol (default 0.1) parameter sigma.
+row is flagged when linear and refit differ by more than tol (default 0.1) parameter sigma, or when a fit is no proper minimum
+or sits at a bound; the reasons are raised as one UserWarning and listed in df.attrs['warnings'], which a csv file loses.
 
 Models: flat LCDM (Om), flat wCDM (Om, w0), flat w0wa / CPL (Om, w0, wa), with radiation (Chen, Huang & Wang 2019
 convention: Omega_r = Omega_m / (1 + z_eq), z_eq = 2.5e4 omega_m (T/2.7 K)^-4, T = 2.7255 K) and massive neutrinos
@@ -40,10 +41,14 @@ Checked (tests/test_cosmoshift.py; tests/validate_cosmoshift.py on the public fi
     calibration (which moves w by 0.0002), costs part of the CMB information.  Use it for shifts, not for tension claims.
   * with z* = 'hs96' an independent code gives the same best fit to 6e-8 and the same shift for 10 mmag below z 0.1
     (w0wa, SN + CMB + DESI DR1: refit +0.0447, -0.1424; observed-Hessian +0.0442, -0.1397).
+  * errors from the observed Hessian: within 2.5 % of a fourth-order difference in 1,131 fits of 72 SYNTHETIC samples (100 to 1,200 SNe;
+    wCDM and w0wa; SN alone, with CMB, BAO or both), and within 0.02 % on DES-SN5YR.
   * linear against refit on DES-SN5YR + CMB + DESI DR2: within 0.04 sigma at 10 mmag for three shapes; at 30 mmag
     SN-only wCDM differs by up to 0.42 sigma (flagged).
 """
 from __future__ import annotations
+
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -359,7 +364,8 @@ class Likelihood:
     def fit(self, dmu=None, x0=None):
         """Best fit by bounded least squares (trf, tolerances 1e-14) on the whitened residuals.
 
-        Returns dict(x, params, chi2, cov (inverse observed Hessian), cov_fisher, ok, at_bound)."""
+        Returns dict(x, params, chi2, cov (inverse observed Hessian), cov_fisher, ok, at_bound).  Where the observed Hessian is not
+        positive definite the point is no minimum: ok is False and cov is nan."""
         x0 = self.x0() if x0 is None else np.asarray(x0, float)
         lo, hi = np.array([BOUNDS[k][0] for k in self.free]), np.array([BOUNDS[k][1] for k in self.free])
         r = least_squares(self.resid, np.clip(x0, lo + 1e-9, hi - 1e-9), jac=lambda x, *a: -self.whiten(self.jac_model(x)),
@@ -368,13 +374,19 @@ class Likelihood:
         F = J.T @ J
         H = self.hessian_obs(r.x, dmu, F)
         at = [k for k, v, a, b in zip(self.free, r.x, lo, hi) if min(v - a, b - v) < 1e-6]
-        return dict(x=r.x, params=dict(zip(self.free, map(float, r.x))), chi2=float(2 * r.cost), cov=np.linalg.inv(H),
-                    cov_fisher=np.linalg.inv(F), H=H, F=F, J=J, ok=bool(r.success), at_bound=at)
+        s = np.sqrt(np.diag(F))
+        proper = bool(np.linalg.eigvalsh(H / np.outer(s, s))[0] > 0)
+        return dict(x=r.x, params=dict(zip(self.free, map(float, r.x))), chi2=float(2 * r.cost),
+                    cov=np.linalg.inv(H) if proper else np.full(H.shape, np.nan), cov_fisher=np.linalg.inv(F), H=H, F=F, J=J,
+                    ok=bool(r.success and proper), at_bound=at)
 
-    def hessian_obs(self, x, dmu=None, F=None, rel=1e-3):
-        """Observed Hessian of chi2/2 by central differences of the analytic-in-data gradient J^T r."""
+    def hessian_obs(self, x, dmu=None, F=None, rel=1e-5):
+        """Observed Hessian of chi2/2 by central differences of the analytic-in-data gradient J^T r.
+
+        The step is rel x the Fisher error, but at most 10 x STEP: along a nearly degenerate direction (w0wa without BAO) chi-square is
+        quadratic only very close to the minimum, and with rel 1e-3 true minima came out with a negative curvature."""
         F = F if F is not None else (lambda J: J.T @ J)(self.whiten(self.jac_model(x)))
-        s = rel * np.sqrt(np.diag(np.linalg.inv(F)))
+        s = np.minimum(rel * np.sqrt(np.diag(np.linalg.inv(F))), [10 * STEP[k] for k in self.free])
         grad = lambda y: -self.whiten(self.jac_model(y)).T @ self.resid(y, dmu)  # noqa: E731
         H = np.empty((len(x), len(x)))
         for k in range(len(x)):
@@ -413,8 +425,9 @@ def shift(dmu, sn, cmb=None, bao=None, models=("lcdm", "wcdm", "w0wa"), combos=N
     Returns a DataFrame, one row per (data, model, parameter): base, sigma, shift (refit), shift_linear (observed
     Hessian), shift_fisher, shift_over_sigma, linear_minus_refit_over_sigma, err_shift, flag; plus rows param='ellipse'
     with the joint size sqrt(d^T C^-1 d) of the refit shift in the (Om, w0) plane (wcdm) or (w0, wa) plane (w0wa).
-    df.attrs['warnings'] lists the cases where linear and refit differ by more than tol sigma, fits at a bound, and
-    SN-only CPL (prior-dominated).
+    flag is True where linear and refit differ by more than tol sigma, where a fit is no proper minimum (the shifts are then nan) and
+    where one sits at a bound; one UserWarning names them.  df.attrs['warnings'] lists them, and says when SN-only CPL (prior-dominated)
+    is among the fits.
     """
     dmu = np.asarray(dmu, float)
     Z = None
@@ -428,7 +441,7 @@ def shift(dmu, sn, cmb=None, bao=None, models=("lcdm", "wcdm", "w0wa"), combos=N
         Cd = Z @ Cd @ Z.T if Z is not None else Cd
     if combos is None:
         combos = ["SN"] + (["SN+CMB"] if cmb else []) + (["SN+BAO"] if bao else []) + (["SN+BAO+CMB"] if cmb and bao else [])
-    rows, warn = [], []
+    rows, warn, cpl = [], [], []              # warn: raised as one UserWarning at the end; cpl: known beforehand, only listed
     for combo in combos:
         for model in models:
             L = Likelihood(model, sn, cmb if "CMB" in combo else None, bao if "BAO" in combo else None, fiducial, asimov)
@@ -439,16 +452,21 @@ def shift(dmu, sn, cmb=None, bao=None, models=("lcdm", "wcdm", "w0wa"), combos=N
             sig = np.sqrt(np.diag(f0["cov"]))
             es = np.sqrt(np.maximum(np.diag(K @ Cd @ K.T), 0)) if Cd is not None else np.full(len(sig), np.nan)
             tag = f"{combo} {model}"
+            bad = bool(f0["at_bound"] or f1["at_bound"] or not (f0["ok"] and f1["ok"]))
+            for name, f in (("before", f0), ("after", f1)):
+                if not f["ok"]:
+                    warn.append(f"{tag}: the fit {name} the change is no proper minimum of chi-square: no error and no shift can be quoted")
+                    d_ref, d_lin, d_fis = (np.full(len(sig), np.nan) for _ in range(3))
             if f0["at_bound"] or f1["at_bound"]:
                 warn.append(f"{tag}: fit at a parameter bound ({f0['at_bound'] or f1['at_bound']})")
             if combo == "SN" and model == "w0wa":
-                warn.append(f"{tag}: SN-only CPL is barely constrained; shifts and sigma are local and prior-dependent")
+                cpl.append(f"{tag}: SN-only CPL is barely constrained; shifts and sigma are local and prior-dependent")
             for i, k in enumerate(L.free):
                 if k not in MODELS[model]:
                     continue
                 gap = (d_lin[i] - d_ref[i]) / sig[i]
-                flag = abs(gap) > tol
-                if flag:
+                flag = bad or not abs(gap) <= tol                  # nan is not agreement
+                if abs(gap) > tol:
                     warn.append(f"{tag} {k}: linear and refit differ by {gap:+.2f} sigma: quote the refit")
                 rows.append(dict(data=combo, model=model, param=k, base=f0["x"][i], sigma=sig[i], shift=d_ref[i],
                                  shift_linear=d_lin[i], shift_fisher=d_fis[i], shift_over_sigma=d_ref[i] / sig[i],
@@ -461,10 +479,12 @@ def shift(dmu, sn, cmb=None, bao=None, models=("lcdm", "wcdm", "w0wa"), combos=N
                                  shift=np.nan, shift_linear=np.nan, shift_fisher=np.nan,
                                  shift_over_sigma=float(np.sqrt(d_ref[j] @ np.linalg.solve(C2, d_ref[j]))),
                                  linear_minus_refit_over_sigma=float(np.sqrt(d_lin[j] @ np.linalg.solve(C2, d_lin[j]))) -
-                                 float(np.sqrt(d_ref[j] @ np.linalg.solve(C2, d_ref[j]))), err_shift=np.nan, flag=False,
+                                 float(np.sqrt(d_ref[j] @ np.linalg.solve(C2, d_ref[j]))), err_shift=np.nan, flag=bad,
                                  chi2_base=f0["chi2"]))
     df = pd.DataFrame(rows)
-    df.attrs["warnings"] = warn
+    df.attrs["warnings"] = cpl + warn
+    if warn:
+        warnings.warn("cosmoshift: " + "; ".join(warn), stacklevel=2)
     df.attrs["input_span_mmag"] = 1000 * float(np.ptp(dmu))
     df.attrs["sign"] = "shift = after - before; dmu > 0 makes supernovae fainter"
     return df

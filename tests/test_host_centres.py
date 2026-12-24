@@ -160,3 +160,27 @@ def test_ps1_only_displaced_vote_names_a_brighter_peak_but_does_not_force_a_swit
     assert d.host.ra == X and np.isnan(d.host.zspec)
     assert d.runner_up.zspec_src == "NED"
     assert d.runner_up.ra == X + 3*A
+
+
+def test_a_blank_redshift_is_no_evidence():
+    c = [H.candidates_from_tractor(pd.DataFrame([ls(3, 4., 1000.)]))]
+
+    def decide(z, src, rank):
+        spec = None if z is None else H.SpecZ(pd.DataFrame(dict(ra=X + 3*A, dec=0., z=z, src=src, rank=rank)))
+        return H.decide(X, 0., .05, [H.Vote("DLR", X + 3*A, 0.)], c, spec, rules=H.NEARBY)
+    none = decide(None, None, None)
+    for blank in (np.nan, None, -99., np.inf):
+        d = decide([blank], "mine", 0)
+        assert (d.host.zspec_state, d.klass, d.p_host) == ("none", none.klass, none.p_host)
+        for rank in ([0, 1], [0, 0]):                           # nor may it hide a good spectrum of the same galaxy
+            d = decide([blank, .05], ["mine", "SDSS"], rank)
+            assert d.host.zspec_state == "consistent" and d.host.zspec == .05 and not d.review_flags
+
+
+def test_without_a_transient_redshift_a_spectrum_does_not_break_a_tie():
+    c = [H.candidates_from_tractor(pd.DataFrame([ls(8, 4., 1000.), ls(-8, 4., 400.)]))]
+    votes = [H.Vote("DLR", X + 8*A, 0.), H.Vote("MOST", X - 8*A, 0.)]
+    faint = H.SpecZ(pd.DataFrame(dict(ra=[X - 8*A], dec=[0.], z=[.11], src="SDSS", rank=1)))
+    for spec in (None, faint):
+        assert H.decide(X, 0., np.nan, votes, c, spec, rules=H.NEARBY).host.flux_r == 1000.       # nothing to compare it with
+    assert H.decide(X, 0., .11, votes, c, faint, rules=H.NEARBY).host.flux_r == 400.              # with a redshift it counts

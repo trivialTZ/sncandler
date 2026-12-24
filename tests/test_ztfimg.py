@@ -61,12 +61,86 @@ class Photometry(unittest.TestCase):
             d = src + rng.normal(0, 1, src.shape) * np.sqrt(sig ** 2 + src / g)
             f = Z.fit_psf(d, P, (x, y), sigma=sig, gain=g)
             r.append(f["amp"][0] / F)
-            pu.append((f["amp"][0] - F) / np.sqrt(f["cov"][0, 0]))
+            pu.append((f["amp"][0] - F) / np.sqrt(f["cov_stat"][0, 0]))         # the stamp is exact here: no PSF-model error
         r, pu = np.array(r), np.array(pu)
         self.assertLess(abs(r.mean() - 1), 3 * r.std() / np.sqrt(len(r)) + 0.002)
         self.assertTrue(0.9 < pu.std() < 1.1, pu.std())
         f0 = Z.fit_psf(d, P, (x, y), sigma=sig, gain=g, poisson=False)       # the original form omits the source's noise
         self.assertLess(f0["cov"][0, 0], f["cov"][0, 0])
+
+    def test_shift_of_an_undersampled_stamp(self):
+        """SYNTHETIC noise-free stars, stamp FWHM 1.95 pixels, random sub-pixel phases: the flux must not depend on the phase."""
+        rng, s, r = np.random.default_rng(11), 0.77, {3: [], 5: []}
+        for _ in range(30):
+            x, y = 20 + rng.uniform(-0.5, 0.5, 2)
+            d = gpix((41, 41), x, y, s)
+            for o in r:
+                r[o].append(Z.fit_psf(d, stamp(s), (x, y), sigma=1.0, order=o)["amp"][0])
+        self.assertLess(np.abs(np.mean(r[5]) - 1), 0.001)
+        self.assertGreater(np.mean(r[3]) - 1, 0.005)                          # the cubic shift of version 0.8.0
+        self.assertEqual(Z.fit_psf(d, stamp(s), (x, y), sigma=1.0)["amp"][0], r[5][-1])     # quintic is the default
+
+    def test_error_holds_a_wrong_psf_model(self):
+        """SYNTHETIC: bright source (statistical error 0.2 %) whose width differs from the stamp's by 1.4 % (1 sigma)
+        from epoch to epoch.  The error covers the scatter, and the epochs stay usable."""
+        rng, P, h, F = np.random.default_rng(12), stamp(1.0), header(), 60000.0
+        ms = []
+        for _ in range(60):
+            src = F * gpix((41, 41), 20.0, 20.0, 1.0 + rng.normal(0, 0.014))
+            ms.append(Z.psf_flux(src + rng.normal(0, 1, src.shape) * np.sqrt(36 + src / 6.2), h, P, RA0, DEC0))
+        f = np.array([m["flux_dn"] for m in ms])
+        self.assertTrue(0.6 < np.std(f) / np.median([m["err_dn"] for m in ms]) < 1.4)
+        k = ms[0]["flux"] / ms[0]["flux_dn"]
+        self.assertGreater(np.std(f), 5 * np.median([m["flux_err_stat"] for m in ms]) / k)       # pixel and source noise alone
+        self.assertTrue(all(m["usable"] for m in ms))
+        faint = Z.psf_flux(100 * gpix((41, 41), 20.0, 20.0, 1.0) + rng.normal(0, 6, (41, 41)), h, P, RA0, DEC0)
+        self.assertLess(faint["flux_err"] / faint["flux_err_stat"], 1.03)
+
+    def test_second_source_is_not_usable(self):
+        """SYNTHETIC: an unmodelled source 3 pixels away: no error of the PSF model explains that misfit."""
+        rng, P, h = np.random.default_rng(13), stamp(1.0), header()
+        d = 400 * gpix((41, 41), 20.0, 20.0, 1.0) + 900 * gpix((41, 41), 23.0, 20.5, 1.0) + rng.normal(0, 6, (41, 41))
+        m = Z.psf_flux(d, h, P, RA0, DEC0)
+        self.assertEqual((m["quality"], m["usable"]), ("chi2", False))
+
+    def test_a_cosmic_ray_on_the_source_is_not_usable(self):
+        """SYNTHETIC: one pixel under the source holds as much extra light as the source's peak: 12 to 40 % too much flux, which the
+        test of chi2 against a PSF model wrong by 10 % lets pass.  Without it every epoch is usable, at any S/N."""
+        rng, P, h, k = np.random.default_rng(19), stamp(1.0), header(), 10 ** (0.4 * 4.0)
+        for F in (1000.0, 3000.0, 60000.0):                                    # S/N about 40, 100 and 600
+            for dx, dy in ((0, 0), (1, 0), (0, -1)):
+                d = F * gpix((41, 41), 20.0, 20.0, 1.0)
+                d = d + rng.normal(0, 1, d.shape) * np.sqrt(36 + d / 6.2)
+                self.assertTrue(Z.psf_flux(d, h, P, RA0, DEC0)["usable"])
+                d[20 + dy, 20 + dx] += F * P.max()
+                m = Z.psf_flux(d, h, P, RA0, DEC0)
+                self.assertGreater(m["flux"] / k / F, 1.12)
+                self.assertTrue("bad pixel" in m["quality"] and not m["usable"], (F, dx, dy, m["flux"] / k / F, m["chi2dof"]))
+
+    def test_aperture_ratio(self):
+        """SYNTHETIC: 1 for the right stamp, below 1 where the stamp is broader than the source, also with a neighbour fitted."""
+        rng, h = np.random.default_rng(14), header()
+        dec2 = DEC0 + 5 * PS / 3600
+        d = 40000 * gpix((41, 41), 20.0, 20.0, 1.0) + 20000 * gpix((41, 41), 20.0, 25.0, 1.0) + rng.normal(0, 6, (41, 41)) + 2.0
+        a = Z.psf_flux(d, h, stamp(1.0), RA0, DEC0, others=[(RA0, dec2)])
+        self.assertLess(abs(a["ap_ratio"] - 1), 4 * a["ap_ratio_err"])
+        self.assertLess(a["ap_ratio_err"], 0.01)
+        b = Z.psf_flux(d, h, stamp(1.04), RA0, DEC0, others=[(RA0, dec2)])
+        self.assertLess(b["ap_ratio"], 0.97)
+        self.assertTrue(np.isnan(Z.psf_flux(rng.normal(0, 6, (41, 41)), h, stamp(), RA0, DEC0)["ap_ratio"]))
+
+    def test_no_pixels_and_duplicate_positions(self):
+        """No answer instead of a crash (numpy: Singular matrix), and the other epochs of a light curve go on."""
+        rng, P, h = np.random.default_rng(15), stamp(), header()
+        d = 1000 * gpix((41, 41), 20.0, 20.0, 1.1) + rng.normal(0, 5, (41, 41))
+        yy, xx = np.mgrid[:41, :41]
+        m = Z.psf_flux(np.where(np.hypot(xx - 20, yy - 20) < 19, np.nan, d), h, P, RA0, DEC0)
+        self.assertTrue(np.isnan(m["flux"]) and np.isnan(m["flux_err"]) and m["quality"] == "masked" and not m["usable"])
+        alone, dup = Z.psf_flux(d, h, P, RA0, DEC0), Z.psf_flux(d, h, P, RA0, DEC0, others=[(RA0, DEC0), (RA0, DEC0 + 0.1 / 3600)])
+        self.assertAlmostEqual(alone["flux"], dup["flux"], 6)
+        h2 = h.copy()
+        h2["MAGZP"] = -999.0
+        self.assertEqual(Z.psf_flux(d, h2, P, RA0, DEC0)["quality"], "no MAGZP")
 
     def test_joint_fit_with_neighbour(self):
         rng, P = np.random.default_rng(2), stamp(1.3)
@@ -107,6 +181,17 @@ class Photometry(unittest.TestCase):
         o = Z.mask_edges(d, fill=False)                                      # the original rule: border only
         self.assertFalse(np.isnan(o[5:12, 28:34]).any())
 
+    def test_mask_edges_when_most_of_the_cutout_is_fill(self):
+        """SYNTHETIC: fill on 30, 50 and 70 % of the columns.  A MAD of all pixels calls the distance to the fill noise and masks nothing."""
+        rng = np.random.default_rng(16)
+        for k in (19, 31, 43):
+            d = rng.normal(0, 5, (62, 62))
+            d[:, :k] = -1e4 + rng.uniform(-0.5, 0.5, (62, k))
+            m = Z.mask_edges(d)
+            self.assertTrue(np.isnan(m[:, :k]).all() and np.isfinite(m[:, k + 2:]).all(), k)
+        m = Z.psf_flux(d + 1000 * gpix(d.shape, 30.5, 30.5, 1.1), header(62), stamp(), RA0, DEC0)
+        self.assertTrue("masked" in m["quality"] and not m["usable"])
+
     def test_centroid_finds_offset(self):
         """SYNTHETIC: the source sits 0.5" east and 0.3" south of the given position on 6 images."""
         rng, P, h = np.random.default_rng(5), stamp(1.2), header()
@@ -133,6 +218,14 @@ class Injection(unittest.TestCase):
         self.assertEqual(list(b.n), [120, 120])
         self.assertTrue(b.SYNTHETIC.all())
         self.assertTrue((b.pull_rsd.between(0.8, 1.25)).all(), list(b.pull_rsd))
+
+    def test_recover_at_the_supernova_and_nowhere(self):
+        P, rng = stamp(), np.random.default_rng(17)
+        ims = [dict(data=2000 * gpix((41, 41), 20.0, 20.0, 1.1) + rng.normal(0, 5, (41, 41)), header=header(), psf=P)]
+        s = pd.DataFrame(dict(ra=[RA0], dec=[DEC0]))
+        r = Z.recover(ims, s, [2e5], rng=rng, others=[(RA0, DEC0)])            # the site is the supernova that others names
+        self.assertLess(abs(r.ratio.iloc[0] - 1), 0.05)
+        self.assertEqual(len(Z.bias_table(Z.recover(ims, s.assign(dec=DEC0 + 0.01), [2e5], rng=rng))), 0)
 
     def test_inject_noise(self):
         P, rng = stamp(), np.random.default_rng(8)
@@ -287,6 +380,11 @@ class LightCurve(unittest.TestCase):
             self.assertLess(abs(grp["baseline"] + 800), 4 * grp["baseline_err"] + 1)
             self.assertTrue(grp["ref_holds_sn"])
         self.assertEqual(len(ims), len(t) - 1)
+        self.assertFalse(t.usable[t.quality == "no image"].any())
+        self.assertTrue(t.usable[t.quality == ""].all())
+        self.assertIsNone(rep["seeing_check"]["ztfg"]["depends"])              # one seeing only
+        n = Z.light_curve(RA0, DEC0, (58480, 58600), n_baseline=2, max_files=1000, verbose=False)
+        self.assertTrue(n.quality.str.contains("no baseline").all() and not n.usable.any())
         t2 = Z.light_curve(RA0, DEC0, (58480, 58600), max_epochs=10, n_baseline=4, max_files=1000, verbose=False)
         self.assertEqual((~t2.is_baseline).sum(), 10)
         self.assertEqual(t2.is_baseline.sum(), 8)
@@ -296,6 +394,43 @@ class LightCurve(unittest.TestCase):
             self.assertEqual(sorted(x.mjd), want)
         t3 = Z.light_curve(RA0, DEC0, (58480, 58600), n_baseline=4, pick="spread", max_files=1000, verbose=False)
         self.assertGreater(t3[t3.is_baseline].mjd.max() - t3[t3.is_baseline].mjd.min(), 400)
+
+    def test_seeing_dependent_psf_error_is_reported(self):
+        """SYNTHETIC bright source (S/N about 400): below 1.8" it is 4 % narrower than the stamp.  The table shows it and a warning says it;
+        with a right stamp there is no warning."""
+        import warnings
+        self.E["seeing"] = np.where(np.arange(len(self.E)) % 4 < 2, 1.5, 2.3)
+
+        def bright(narrow):
+            def cut(e, ra, dec, size_pix=41, kind="diff", **k):
+                s = 1.2 * (narrow if e["seeing"] < 1.8 else 1.0)
+                src = 40 * self.truth(e["mjd"]) * 10 ** (-0.4 * 4.0) * gpix((41, 41), *pix_of(0, 0), s)
+                return src + self.rng.normal(0, 1, src.shape) * np.sqrt(36 + src / 6.2), header(magzp=26.0), self.P
+            return cut
+        for narrow, n in ((0.96, 2), (1.0, 0)):
+            Z.cutout = bright(narrow)
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                t = Z.light_curve(RA0, DEC0, (58480, 58600), max_files=1000, verbose=False)
+            self.assertEqual(sum("aperture-to-PSF" in str(x.message) for x in w), n)
+            g = t[~t.is_baseline & t.ap_ratio.notna() & (t.flux > 5e4)]
+            self.assertAlmostEqual(g.ap_ratio[g.seeing > 1.8].median(), 1.0, delta=0.01)
+            self.assertAlmostEqual(g.ap_ratio[g.seeing < 1.8].median(), 0.963 if narrow < 1 else 1.0, delta=0.01)
+
+    def test_baseline_error_carries_the_measured_scatter(self):
+        """SYNTHETIC: the level under the source jumps by 3 x the quoted error from epoch to epoch: the error of the mean must show it."""
+        clean = Z.light_curve(RA0, DEC0, (58480, 58600), max_files=1000, min_rescale=12, verbose=False)
+        cut, rng = Z.cutout, np.random.default_rng(18)
+
+        def jumpy(*a, **k):
+            d, h, P = cut(*a, **k)
+            return d + rng.normal(0, 3 * 28.0) * gpix(d.shape, 20.0, 20.0, 1.2), h, P      # 28 DN: error of one epoch
+        Z.cutout = jumpy
+        t = Z.light_curve(RA0, DEC0, (58480, 58600), max_files=1000, min_rescale=12, verbose=False)
+        for b, g in t.groupby("band"):
+            self.assertGreater(g.err_scale.iloc[0], 1.5)
+            c = clean[clean.band == b]
+            self.assertAlmostEqual(g.baseline_err.iloc[0] / (c.baseline_err.iloc[0] / max(c.err_scale.iloc[0], 1)) / g.err_scale.iloc[0], 1.0, delta=0.15)
 
 
 if __name__ == "__main__":

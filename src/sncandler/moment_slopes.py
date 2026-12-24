@@ -14,6 +14,7 @@ uncertainty does not protect against those effects.
 """
 from dataclasses import dataclass
 import numpy as np
+from .samples import host_key
 
 @dataclass
 class MomentSlopes:
@@ -25,10 +26,9 @@ class MomentSlopes:
 def _groups(group,n):
     if group is None:
         return []
-    a=np.asarray(group)
-    if a.shape!=(n,):
+    if np.shape(group)!=(n,):
         raise ValueError("group must contain one key per row")
-    _,iv,count=np.unique(a.astype(str),return_inverse=True,return_counts=True)
+    _,iv,count=np.unique(host_key(group),return_inverse=True,return_counts=True)
     return [np.flatnonzero(iv==k) for k in np.flatnonzero(count>1)]
 
 def slope_moments(design, response, noise, weights, coefficients, *,
@@ -38,7 +38,8 @@ def slope_moments(design, response, noise, weights, coefficients, *,
     Parameters have dimensions (n,p), (n,d) or (b,n,d), (n,d,d),
     (b,n) and (k,), respectively. The leading dimension b runs over
     distinct weight sets or distinct realizations, with broadcasting.
-    A missing group means leave one row out. Any copies of a row encoded
+    A missing group means leave one row out, also for the single rows whose
+    key is missing (samples.host_key). Any copies of a row encoded
     by a frequency weight are left out together. Pass y relative to a
     fixed origin near its mean for precision.
 

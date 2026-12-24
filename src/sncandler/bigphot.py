@@ -45,8 +45,9 @@ Units and conventions
   18.82 (FUV), 20.08 (NUV).  Legacy Surveys images are AB nanomaggies.
 - Position angles north through east; a, R semi-major axes in arcsec; q = b/a.
 - PSF: no matching is done.  Apertures here are >= 30" in radius; a point source loses < 2 % beyond 5 FWHM in every band
-  except W4 (FWHM 12": loses ~5-10 % inside 40").  Matched colours of galaxies with a25 < 15" carry this (flag
-  'psf_aperture').  Half-light radii below 2 FWHM are flagged (W1 FWHM 6.1": below 12").
+  except W4 (FWHM 12": loses ~5-10 % inside 40") and W3 (wide wings: six isolated stars read 0.05-0.14 mag fainter than AllWISE
+  inside 60", 0.01 at the median inside 100").  Matched colours of galaxies with a25 < 15" carry this, in W3 with an aperture below 100"
+  (flag 'psf_aperture').  Half-light radii below 2 FWHM are flagged (W1 FWHM 6.1": below 12").
 
 Lessons (tests/validate_bigphot.py; numbers there)
 - GALEX pipeline background maps (-intbgsub, the viewer's galex layer) absorb the diffuse UV of large galaxies: M101 NUV
@@ -55,9 +56,15 @@ Lessons (tests/validate_bigphot.py; numbers there)
 - The viewer answers parallel clients with HTTP 429: waited for and asked again (_patient), never reported as no data.
 - Northern MzLS z mosaics lose the smooth light of big galaxies: M101 r - z = -1.5 inside 0.5 a25 (a disc is +0.3 to +0.5).
   MzLS z is measured and reported, never fitted, for a25 >= LARGE_A25 (status 'rejected').
-- Distances: below z ~ 0.01 a redshift is not a distance (peculiar velocities of 200-300 km/s); distance() returns a
-  redshift-independent distance where a public compilation has one.  hostsed.fit takes z_cmb: pass
-  z_cmb_for_distance(D_L, z_hel), and widen the mass with fit(): 2 log10 D enters log M and log SFR.
+- The unWISE W3 and W4 coadds have a median background subtracted from every frame, taken in boxes of 101 native pixels (Lang
+  2014): 278" in W3, 556" in W4.  It takes the light of large galaxies.  Against z0MGS, whose coadds of the same frames skip the filter
+  (27 and 20 REAL galaxies), W3 is 0.06 mag faint for a25 < 45", 0.14 at 80-139" and 0.3-1.4 beyond; W4 0.01-0.05 below 160",
+  0.12-0.15 at 330-360" and 0.8 for M101.  So W3 from a25 139" and W4 from 278" (half a box, FILTER_A25) are measured, not used;
+  z0MGS fills them where it can.
+- Distances: below z ~ 0.01 a redshift is not a distance (peculiar velocities of 300 km/s); distance() returns a
+  redshift-independent distance where a public compilation has one.  assemble() takes the heliocentric redshift and moves it to
+  the CMB frame for the flow distance.  hostsed.fit takes z_cmb: pass z_cmb_for_distance(D_L, z_hel), and widen the mass with
+  fit(): 2 log10 D enters log M and log SFR.
 """
 from __future__ import annotations
 
@@ -69,7 +76,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import hostsed, query, sky
+from . import frames, hostsed, query, sky
 
 VIEWER = "https://www.legacysurvey.org/viewer/fits-cutout"
 NATIVE = {"ls-dr10": 0.262, "ls-dr9-north": 0.262, "unwise-neo7": 2.75, "unwise-w3w4": 2.75, "galex": 1.5}
@@ -92,6 +99,7 @@ MAX_APERTURE = 2.0        # largest aperture semi-major axis in units of a25
 SKY_IN = 2.3              # sky annulus inner semi-major axis in units of a25 (outer: the image edge)
 MAX_PIXSCALE = {"unwise-w3w4": 5.5}       # the viewer serves zeros beyond this (checked on M101)
 MAX_PIXELS = 600
+FILTER_A25 = {"W3": 139.0, "W4": 278.0}   # arcsec: from this D25 / 2 on (half a box of the coadds' background filter) the band is not used
 BLEED_G = 11.0            # Gaia G: brighter stars also get a cross (3 x their radius long) for bleed trails and spikes
 STAR_SNR = 4.0            # parallax or proper-motion S/N above which a Gaia source on the galaxy is a foreground star
 GROW = 2.5                # catalogued size too small (the light still rises at the largest aperture): a25 x GROW, at most twice
@@ -104,14 +112,6 @@ def flag(code, text, level="note"):
 
 
 # ------------------------------------------------------------------ which galaxy, how big
-def _box_where(ra, dec, radius):
-    a, b, c, d = query._box(ra, dec, radius)
-    if a < 0 or b > 360:
-        a, b = a % 360, b % 360
-        return f"(ra >= {a:.6f} OR ra <= {b:.6f}) AND dec BETWEEN {c:.6f} AND {d:.6f}"
-    return f"ra BETWEEN {a:.6f} AND {b:.6f} AND dec BETWEEN {c:.6f} AND {d:.6f}"
-
-
 SGA_COLS = ("galaxy, pgc, ra, dec, d25_leda, ba_leda, pa_leda, ba, pa, d26, sma_sb26, r_sma50, g_sma50, z_sma50, g_cog_params_mtot, "
             "r_cog_params_mtot, z_cog_params_mtot, z_leda, morphtype, group_name, group_mult, ellipsebit")
 
@@ -120,7 +120,7 @@ def sga2020(ra, dec, radius=1800.0):
     """SGA-2020 ellipse table (Moustakas+23, NOIRLab Data Lab sga2020.ellipse) within radius arcsec: D25 (HyperLEDA),
     moments' b/a and PA, r-band 26 mag/arcsec^2 radius, half-light semi-major axes and curve-of-growth totals (g r z, AB,
     not dereddened).  Covers the Legacy Surveys DR9 footprint only."""
-    t = query.tap("noirlab", f"SELECT {SGA_COLS} FROM sga2020.ellipse WHERE {_box_where(ra, dec, radius)}", "galaxy")
+    t = query.tap("noirlab", f"SELECT {SGA_COLS} FROM sga2020.ellipse WHERE {query._where(ra, dec, radius)}", "galaxy")
     return query._cone(t, ra, dec, radius) if len(t) else t
 
 
@@ -145,7 +145,7 @@ def s4g(ra, dec, radius=1800.0):
     """S4G catalogue (Sheth+10, IRSA s4gcat) within radius: HyperLEDA D25, axis ratio, PA, IRAC 3.6/4.5 micron asymptotic AB
     magnitudes, log stellar mass, mean redshift-independent distance (Mpc).  2,352 galaxies within 40 Mpc."""
     q = (f"SELECT object, ra, dec, logd25, logr25, pa, mag1, emag1, mag2, emag2, mstar, dmean, dstd, dmed, t, type, v, sma1_25p5 FROM s4gcat "
-         f"WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra:.6f}, {dec:.6f}, {radius / 3600:.6f})) = 1")
+         f"WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {query._ra(ra)}, {dec:.6f}, {radius / 3600:.6f})) = 1")
     t = query.tap("https://irsa.ipac.caltech.edu/TAP/sync", q, "object")
     return query._cone(t, ra, dec, radius) if len(t) else t
 
@@ -157,7 +157,7 @@ def z0mgs(ra, dec, radius=60.0):
     cols = ("pgc_name, pgc, ra, dec, afuv, anuv, " + ", ".join(f"flux_{b}, std_flux_{b}, rms_flux_{b}" for b in ("fuv", "nuv", "wise1", "wise2", "wise3", "wise4"))
             + ", dist_mpc, e_dist_dex, mtol, method_mtol, logmass, e_logmass, logsfr, e_logsfr, method_sfr, galaxy_overlap_flag, "
             "star_flag_fuv, star_flag_nuv, star_flag_wise1")
-    q = f"SELECT {cols} FROM z0mgsdr1index WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra:.6f}, {dec:.6f}, {radius / 3600:.6f})) = 1"
+    q = f"SELECT {cols} FROM z0mgsdr1index WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {query._ra(ra)}, {dec:.6f}, {radius / 3600:.6f})) = 1"
     t = query.tap("https://irsa.ipac.caltech.edu/TAP/sync", q, "pgc_name")
     return query._cone(t, ra, dec, radius) if len(t) else t
 
@@ -313,8 +313,12 @@ def cf4(ra, dec, radius=30.0, pgc=None):
 FLOW_Z = 0.01             # from this redshift on, the Hubble flow is a better distance than Tully-Fisher / group / compiled ones (only a ladder distance replaces it)
 
 
-def distance(ra, dec, z=None, *, pgc=None, sources=("cf4", "z0mgs", "s4g"), match_arcsec=30.0, sigma_v=300.0, h0=70.0, flow_z=FLOW_Z):
+def distance(ra, dec, z=None, *, pgc=None, sources=("cf4", "z0mgs", "s4g"), match_arcsec=30.0, sigma_v=300.0, h0=70.0, flow_z=FLOW_Z, z_hel=None):
     """A distance for a nearby galaxy: dict(mpc, err_mpc, mu, mu_err, source, kind, note).
+
+    z is the redshift in the CMB frame, frames.zcmb(z_hel, ra, dec): with the heliocentric one a flow distance is up to 12 % off
+    at z 0.01 and 4 % at 0.03, with the sign of the CMB dipole at that place (0.11 and 0.04 dex in log M).  z_hel only sets the
+    (1 + z_hel) of D_L (default z).
 
     At z >= flow_z only a 'ladder' distance (Cepheid, TRGB, SBF, maser: Cosmicflows-4) replaces the redshift: other catalogue
     distances there are less exact than the flow (Tully-Fisher 0.4 mag; 300 km/s is 0.2 mag at z 0.01, 0.09 at 0.025) and sit
@@ -323,9 +327,10 @@ def distance(ra, dec, z=None, *, pgc=None, sources=("cf4", "z0mgs", "s4g"), matc
 
     Order: Cosmicflows-4 (cf4(): the galaxy's ladder distance, else its group's, else its Tully-Fisher / fundamental-plane
     distance; offline), the distance adopted by z0MGS (Leroy+19: EDD / Cosmicflows where available, else flow), the mean
-    redshift-independent distance of S4G (NED-D), else the Hubble flow at z (taken as CMB-frame, H0 = h0, flat LCDM Om 0.3) with sigma_v km/s
-    of peculiar velocity.  kind: 'ladder', 'combined' (CF4 all methods, error <= 0.15 mag), 'group', 'tf_fp', 'ladder_or_flow' (z0MGS), 'hubble'.  Without z and without a catalogue
-    distance: None.  A ladder distance does not depend on H0; a Hubble-flow one does (keep h0 equal to the sample's)."""
+    redshift-independent distance of S4G (NED-D), else the Hubble flow at z (H0 = h0, flat LCDM Om 0.3) with sigma_v km/s
+    of peculiar velocity (c z_cmb - 75 D of Cosmicflows-4 ladder distances, one per group: 1.48 MAD 430 km/s within 5 Mpc, 320-350 at
+    5-20, 250-270 at 20-60, where heliocentric redshifts give 400).  kind: 'ladder', 'combined' (CF4 all methods, error <= 0.15
+    mag), 'group', 'tf_fp', 'ladder_or_flow' (z0MGS), 'hubble'.  Without z > 0 and without a catalogue distance: None.  A ladder distance does not depend on H0; a Hubble-flow one does (keep h0 equal to the sample's)."""
     notes = []
     far = flow_z is not None and z is not None and np.isfinite(z) and z >= flow_z
     if "cf4" in sources:
@@ -360,10 +365,11 @@ def distance(ra, dec, z=None, *, pgc=None, sources=("cf4", "z0mgs", "s4g"), matc
     if z is None or not np.isfinite(z) or z <= 0:
         return None
     cos = sky.COSMO if h0 == 70.0 else sky.Cosmology(H0=h0)
-    d = float(cos.luminosity_mpc(z, z))
+    zh = z if z_hel is None else z_hel
+    d = float(cos.luminosity_mpc(z, zh))
     ez = sigma_v / sky.C_KMS
-    lo, hi = float(cos.luminosity_mpc(max(z - ez, 1e-5), z)), float(cos.luminosity_mpc(z + ez, z))
-    return _dist(5 * np.log10(d) + 25, 2.5 * np.log10(hi / lo), f"Hubble flow at z = {z:.5f}, H0 {h0:g}, {sigma_v:g} km/s peculiar velocity", "hubble", "; ".join(notes))
+    lo, hi = float(cos.luminosity_mpc(max(z - ez, 1e-5), zh)), float(cos.luminosity_mpc(z + ez, zh))
+    return _dist(5 * np.log10(d) + 25, 2.5 * np.log10(hi / lo), f"Hubble flow at z_cmb = {z:.5f}, H0 {h0:g}, {sigma_v:g} km/s peculiar velocity", "hubble", "; ".join(notes))
 
 
 def _dist(mu, emu, source, kind, note):
@@ -380,23 +386,37 @@ def z_cmb_for_distance(d_l_mpc, z_hel):
 
 
 def fit(phot, z_hel, dist=None, **kw):
-    """hostsed.fit at a measured distance, with the distance error put into the mass and SFR: dist is a distance() dict (or
-    None: hostsed.fit at z_hel).  log M, log M formed and log SFR percentiles are widened in quadrature by 0.4 mu_err (dex,
-    = 2 sigma(log10 D)); sSFR, ages and dust do not depend on the distance.  Adds dist_* keys, z_cmb_equiv and the unwidened
-    percentiles as <key>_nodist (for comparisons made at one common distance)."""
+    """hostsed.fit at a measured distance, with the distance error put into the mass and SFR: dist is a distance() dict (or None:
+    the Hubble flow at z_hel moved to the CMB frame, with its error; for a bare table without a position hostsed.fit at z_hel).
+    log M, log M formed, log SFR and log dust luminosity are widened in quadrature by 0.4 mu_err (dex, = 2 sigma(log10 D)): the
+    percentiles, the intervals with systematics (<key>_p16_tot ...) and, with return_draws, the draws.  sSFR, ages and dust do not
+    depend on the distance.  A mass whose 68 % interval passes 0.5 dex this way is graded 'weak'.  Adds dist_* keys, z_cmb_equiv
+    and the unwidened percentiles as <key>_nodist (for comparisons made at one common distance)."""
     if dist is None:
-        return hostsed.fit(phot, z_hel, z_hel, **kw)
+        zc, known = hostsed._z_cmb(phot, z_hel)
+        dist = distance(phot.host["ra"], phot.host["dec"], zc, sources=(), z_hel=z_hel) if known else None
+        if dist is None:
+            return hostsed.fit(phot, z_hel, **kw)
     zc = z_cmb_for_distance(dist["mpc"], z_hel)
     out = hostsed.fit(phot, z_hel, zc, **kw)
     res = out[0] if isinstance(out, tuple) else out
     s = 0.4 * float(dist["mu_err"])
-    for k in ("logm", "logm_formed", "log_sfr"):
+    keys = ("logm", "logm_formed", "log_sfr", "log_ldust")
+    for k in keys:
         if f"{k}_p50" in res:
             m = res[f"{k}_p50"]
             for p, n, sg in (("p16", 1, -1), ("p84", 1, 1), ("p2.5", 2, -1), ("p97.5", 2, 1)):
-                if f"{k}_{p}" in res:
-                    res[f"{k}_{p}_nodist"] = res[f"{k}_{p}"]          # photometry and model only: for comparisons at one distance
-                    res[f"{k}_{p}"] = m + sg * np.hypot(res[f"{k}_{p}"] - m, n * s)
+                for q in (f"{k}_{p}", f"{k}_{p}_tot"):
+                    if q in res:
+                        res[f"{q}_nodist"] = res[q]          # photometry and model only: for comparisons at one distance
+                        res[q] = m + sg * np.hypot(res[q] - m, n * s)
+    if res["grade"]["logm"] == "ok" and res["logm_p84"] - res["logm_p16"] > hostsed.WEAK_MASS_DEX:
+        res["grade"]["logm"] = res["grade_logm"] = "weak"
+    if isinstance(out, tuple):
+        shift = np.random.default_rng(kw.get("seed", 0) + 1).normal(0.0, s, len(out[1]))        # one distance per draw
+        for k in keys:
+            if k in out[1]:
+                out[1][k] += shift
     res.update(z_cmb_equiv=zc, dist_mpc=dist["mpc"], dist_mu_err=dist["mu_err"], dist_source=dist["source"], dist_dex_in_mass=s)
     return out
 
@@ -439,7 +459,7 @@ def cutout(ra, dec, layer, bands, pixscale, npix, timeout=400):
     """Viewer FITS cutout: dict(image [band, y, x] in the layer's native unit PER OUTPUT PIXEL (the per-native-pixel values
     times (pixscale / native)^2), bands, wcs, pixscale, layer).  No inverse variance at coarse scales: 0 = no data."""
     from astropy.io import fits
-    p = dict(ra=f"{ra:.6f}", dec=f"{dec:.6f}", layer=layer, pixscale=f"{pixscale:.4f}", size=int(npix), bands=bands)
+    p = dict(ra=query._ra(ra), dec=f"{dec:.6f}", layer=layer, pixscale=f"{pixscale:.4f}", size=int(npix), bands=bands)
     with fits.open(io.BytesIO(_patient(VIEWER, p, _ok_fits, "fits", timeout))) as h:
         img, hdr = h[0].data.astype(np.float64), h[0].header
     img = img[None] if img.ndim == 2 else img
@@ -532,7 +552,7 @@ def gaia_stars(ra, dec, radius, gmax=19.0):
     """Gaia DR3 sources (ra, dec, g, plx_snr, pm_snr) within radius arcsec, G < gmax: ESA archive, else VizieR."""
     def esa():
         q = (f"SELECT ra, dec, phot_g_mean_mag, parallax_over_error, pmra, pmra_error, pmdec, pmdec_error FROM gaiadr3.gaia_source WHERE "
-             f"1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra:.6f}, {dec:.6f}, {radius / 3600:.6f})) AND phot_g_mean_mag < {gmax:g}")
+             f"1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {query._ra(ra)}, {dec:.6f}, {radius / 3600:.6f})) AND phot_g_mean_mag < {gmax:g}")
         t = query.tap("https://gea.esac.esa.int/tap-server/tap/sync", q, "ra", timeout=120)
         return pd.DataFrame({"ra": t.ra, "dec": t.dec, "g": t.phot_g_mean_mag, "plx_snr": t.parallax_over_error.abs(),
                              "pm_snr": np.hypot(t.pmra / t.pmra_error, t.pmdec / t.pmdec_error)})
@@ -953,8 +973,8 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
             d.update(r50=r50, r50_err=e50)
             if np.isfinite(r50) and r50 < 2 * BANDS[key][4]:
                 d["flags"].append(flag("r50_psf", f"{key} half-light radius {r50:.1f}\" < 2 x the PSF FWHM ({BANDS[key][4]}\"): biased large.", "check"))
-        if r_ap < 5 * BANDS[key][4]:
-            d["flags"].append(flag("psf_aperture", f"aperture {r_ap:.0f}\" < 5 x {key} FWHM: a point source would lose a few per cent.", "note"))
+        if r_ap < (100.0 if key == "W3" else 5 * BANDS[key][4]):
+            d["flags"].append(flag("psf_aperture", f"aperture {r_ap:.0f}\": a point source would lose {'5-13' if key == 'W3' else 'a few'} per cent of its {key} light.", "note"))
         if fa["fill_frac"] > 0.1:
             worst = fa["fill_ring_frac"] > 0.3 or fa["fill_frac"] > 0.6
             d["flags"].append(flag("filled_light", f"{key}: {fa['fill_frac']:.0%} of the flux is in masked pixels filled from the opposite side of the galaxy "
@@ -970,11 +990,14 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
         if key in ("FUV", "NUV") and results[key][6] == "galex" and a25 >= GALEX_TILE_A25:
             d["flags"].append(flag("uv_background_subtracted", f"{key}: no GALEX tile covers the galaxy and its sky; the viewer's background-subtracted "
                                                                 "mosaic loses diffuse light of large galaxies (M101 NUV: 0.5 mag).", "check"))
-        if key == "W3":
-            d["flags"].append(flag("w3_offset", "W3 totals here run 0.2-0.35 mag fainter than z0MGS and DustPedia (cause not found): "
-                                                "do not use W3 for star formation.", "note"))
         if not fa["flux"] > 2 * fa["err"]:
             d["status"] = "limit"
+        if a25 >= FILTER_A25.get(key, np.inf):
+            d["status"] = "rejected"
+            d["flags"].append(flag("wise_background_filter", f"{key}: the coadd's background filter takes light from a galaxy this large (D25/2 {a25:.0f}\"): measured, not used.", "check"))
+        elif key == "W3":
+            d["flags"].append(flag("w3_offset", "W3 totals run 0.06 mag (D25/2 < 45\") to 0.14 mag (80-139\") fainter than z0MGS, whose coadds skip the background "
+                                                "filter: inside the 15 % error floor.", "note"))
         out_bands[key] = d
     # northern z for large galaxies: the MzLS mosaics lose smooth light (module lessons)
     if "z" in out_bands and out_bands["z"].get("layer") == "ls-dr9-north" and a25 >= LARGE_A25:
@@ -1088,10 +1111,11 @@ def assemble(ra, dec, z=None, *, g=None, ebv_sfd=None, dist="auto", fallback=Tru
              verbose=False, **kw):
     """Photometry of a large galaxy from images, as hostsed.Photometry (table, ledger, checks, host), for hostsed.fit unchanged.
 
-    (ra, dec): a position inside the galaxy (normally its centre).  The table holds every band asked: measured on images
+    (ra, dec): a position inside the galaxy (normally its centre).  z: its HELIOCENTRIC redshift (used for the distance only, after
+    frames.zcmb).  The table holds every band asked: measured on images
     (source 'IMG_<layer>', aperture 'ellipse_<R>arcsec_matched'), filled from z0MGS integrated fluxes where a UV / WISE image
-    failed and fallback=True (source 'z0MGS_DR1', not independent of a z0MGS comparison), or a status saying why not.  A band
-    with a 'bad' flag is 'rejected' (not fitted).  Without any optical image, 2MASS J H Ks totals (LGA, else XSC) are added
+    failed or lost light to the coadds' filter (FILTER_A25) and fallback=True (source 'z0MGS_DR1', not independent of a z0MGS
+    comparison), or a status saying why not.  A band with a 'bad' flag is 'rejected' (not fitted).  Without any optical image, 2MASS J H Ks totals (LGA, else XSC) are added
     and fitted (flag 'no_optical').
     Fitted by default: FUV NUV g r (i) z W1 W2 (as hostsed.BANDS); W3 W4 are measured, not fitted.
     checks: warnings (plain sentences, as hostsed), flags (dicts code / text / level; 'bad' = do not use), the aperture,
@@ -1145,25 +1169,30 @@ def assemble(ra, dec, z=None, *, g=None, ebv_sfd=None, dist="auto", fallback=Tru
         for x in d.get("flags", []):
             flags.append(dict(x, band=b))
     if fallback and gal is not None:
-        meas, used = _fallback_z0mgs(meas, gal)
+        meas, used = _fallback_z0mgs(meas, gal, flags)
         if used:
-            flags.append(flag("z0mgs_fallback", f"bands {', '.join(used)} come from z0MGS integrated fluxes (Leroy+19): images failed there.", "note"))
+            flags.append(flag("z0mgs_fallback", f"bands {', '.join(used)} come from z0MGS integrated fluxes (Leroy+19): no usable image total there.", "note"))
     fit_2mass = []
     if gal is not None:
         meas, fit_2mass = _fallback_twomass(meas, gal, flags)
     table, ledger = hostsed.combine(meas, ebv_sfd if np.isfinite(ebv_sfd) else 0.0, None, {b: True for b in fit_2mass} or None)
     distd = None
+    zok = z is not None and np.isfinite(z)
+    zc = frames.zcmb(float(z), float(gal["ra"]), float(gal["dec"])) if zok and gal is not None else None
     if dist == "auto" and gal is not None:
         try:
-            distd = distance(float(gal["ra"]), float(gal["dec"]), z, pgc=gal.get("pgc"))
+            distd = distance(float(gal["ra"]), float(gal["dec"]), zc, pgc=gal.get("pgc"), z_hel=z if zok else None)
         except query.SourceDown as e:
             flags.append(flag("no_distance", f"distance catalogues not reachable ({str(e)[:60]})", "check"))
+        else:
+            if distd is None and zok:
+                flags.append(flag("no_distance", f"no catalogue distance, and the redshift in the CMB frame ({zc:.5f}) is not positive: no mass or rate.", "check"))
     elif isinstance(dist, dict):
         distd = dist
     if distd is not None:
         host["distance"] = distd
-        if z is not None and np.isfinite(z) and distd["kind"] != "hubble":
-            dz = sky.COSMO.luminosity_mpc(z, z)
+        if zok and distd["kind"] != "hubble":
+            dz = float(sky.COSMO.luminosity_mpc(max(zc, 0.0), z))
             if dz > 0 and abs(np.log10(distd["mpc"] / dz)) > 0.15:
                 flags.append(flag("distance_vs_redshift", f"the distance ({distd['mpc']:.1f} Mpc, {distd['source']}) differs from the redshift's "
                                                           f"({dz:.1f} Mpc) by {abs(np.log10(distd['mpc'] / dz)):.2f} dex: pass the distance to bigphot.fit.", "check"))
@@ -1221,15 +1250,17 @@ def _fallback_twomass(meas, gal, flags):
     return out, used
 
 
-def _fallback_z0mgs(meas, gal):
-    """Replace UV / WISE bands that failed on images by z0MGS integrated fluxes (Jy; UV already dereddened by z0MGS: the
-    applied extinction is put back as a released transmission so hostsed.combine removes it once)."""
+def _fallback_z0mgs(meas, gal, flags=None):
+    """Replace UV / WISE bands without a usable image total by z0MGS integrated fluxes (Jy; UV already dereddened by z0MGS: the
+    applied extinction is put back as a released transmission so hostsed.combine removes it once).  An outage is a flag."""
     need = {m.band for m in meas if m.status not in ("ok", "limit") and m.band in ("galex_fuv", "galex_nuv", "wise_w1", "wise_w2", "wise_w3", "wise_w4")}
     if not need:
         return meas, []
     try:
         t = z0mgs(float(gal["ra"]), float(gal["dec"]), max(30.0, 0.1 * float(gal["a25"])))
-    except query.SourceDown:
+    except query.SourceDown as e:
+        if flags is not None:
+            flags.append(flag("z0mgs_down", f"z0MGS not reachable ({str(e)[:60]}): no replacement for {', '.join(sorted(need))}.", "check"))
         return meas, []
     if not len(t):
         return meas, []

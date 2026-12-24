@@ -13,14 +13,16 @@ Families (FAMILIES):
   CSM      Ia-CSM, 02ic-like
   pec      other peculiar Ia: 'Ia-pec', 02es-, 00cx-, 18byg-, 19yvq-, 06gz-like, Ia Ca-rich, ZTF DR2 'snia-pec' without subtype
   non-Ia   every other class: II, Ib/c, Ien, SLSN, TDE, AGN, nova, galaxy, 'Other', Ca-rich Ib, ...
-  unknown  a label that says no more than 'a supernova' or 'Ia?' ('SN', 'SN I', 'SN Ia?')
+  unknown  a label that says no more than 'a supernova' or 'Ia?' ('SN', 'SN I', 'SN Ia?', 'SN Ia*'), or a text that this map cannot
+           read ('Ia/Ic'): merge() lists the second kind under 'unread', so that a person can look
   None     no label: empty, 'unclassified', 'candidate', 'Computed-*' (model fits WISeREP and TNS make by machine) and
            galaxy-template best matches ('Gal-E'); they never count, for or against.
 REMOVE = the families that leave a clean SN Ia sample (any such label removes the supernova; 91T
 stays, flagged).  A label counts for a supernova only through a designation or a documented alias whose year agrees with
 the supernova's (+-1 year), never through position alone: one galaxy hosts several transients, and a catalogue printed
 an IAU-style name TNS gives to another object 0.1 deg away.  Photometric classifications are kept apart and never decide.
-Checked: every TNS (55) and WISeREP (73) type and every ZTF DR2 subtype maps.
+Checked: every TNS (55) and WISeREP (73) type and every ZTF DR2 subtype maps.  Common spellings of papers and telegrams are read too:
+'Type II', 'SN-II', 'SN Type Ib/c', 'CCSN', 'core-collapse', 'non-Ia', 'type Ia supernova'.
 """
 from __future__ import annotations
 
@@ -34,19 +36,39 @@ FAMILIES = ("normal", "91T", "91bg", "Iax", "03fg", "CSM", "pec", "non-Ia", "unk
 REMOVE = frozenset({"91bg", "Iax", "03fg", "CSM", "pec", "non-Ia"})
 IA = frozenset({"normal", "91T", "91bg", "Iax", "03fg", "CSM", "pec"})
 _NONIA = re.compile(r"^(sn ?)?(ii|ib|ic|ie|slsn|tde|cv|agn|nova|galaxy|varstar|qso|m dwarf|impostor|lbv|frb|ilrt|lrn|kilonova|fbot|afterglow|"
-                    r"light-echo|light echo|wr|gap|blazar|wd\b|std-spec|other\b|i-faint|i-rapid|sn i-faint|sn i-rapid)")
-_NONE = {"", "nan", "-", "none", "(na)", "unclassified", "candidate", "na/unknown", "unknown", "unclear", "null"}
-_UNC = {"sn", "sn i", "i", "sn?", "sn ia?", "ia?", "snia?", "sn i?", "ia-?", "sn ia-?"}
+                    r"light-echo|light echo|wr|gap|blazar|wd\b|std-spec|other\b|i-faint|i-rapid|sn i-faint|sn i-rapid|"
+                    r"cc\b|ccsn|core[- ]?collapse|non[- ]?(sn ?)?ia\b|not (an? )?(sn ?)?(type )?ia\b|pisn|pair[- ]instability|dwarf nova|seyfert)")
+_NONE = {"", "nan", "-", "--", "none", "(na)", "na", "n/a", "unclassified", "candidate", "na/unknown", "unknown", "unclear", "null"}
+_UNC = {"sn", "sne", "supernova", "sn i", "i", "sn?", "sn*", "sn ia?", "ia?", "snia?", "sn i?", "ia-?", "sn ia-?", "sn ia*", "ia*"}      # Ia*: 'probable Ia' of some surveys
+
+
+def _text(label):
+    """Lower case, single spaces, no '(phot)', and one spelling for 'SN-Ia', 'Type Ia', 'SN Type Ia' and 'type Ia supernova'."""
+    t = re.sub(r"\s+", " ", str(label).strip().lower())
+    t = re.sub(r"\s*\(?\bphot(ometric)?\)?\s*$", "", t)
+    t = re.sub(r"^(supernova|sn)[-_ ]+", "sn ", t)
+    t = re.sub(r"^(sn )?type[- ]?(?=i)", r"\1", t)
+    return re.sub(r"(?<=\S)[-_ ]+(supernovae?|sne?)$", "", t)
 
 
 def family(label, plain="normal"):
     """One label -> its family (see FAMILIES) or None.  Case and spacing do not matter.  plain: what a bare 'SN Ia'
     (no subtype stated) returns; compare() passes 'Ia' to keep those apart from explicit normals.
-    A label with 'phot' in it ('SN Ia (phot)') gets its family; merge() keeps photometric labels apart by their kind."""
-    if label is None or (isinstance(label, float) and np.isnan(label)):
+    A label with 'phot' in it ('SN Ia (phot)') gets its family; merge() keeps photometric labels apart by their kind.
+    A text that is not empty and cannot be read gives 'unknown', never None: None says that there is no label."""
+    return _read(label, plain)[0]
+
+
+def _read(label, plain="normal"):
+    """(family, was the text understood?)"""
+    f = _family(label, plain)
+    return ("unknown", False) if f == "" else (f, True)
+
+
+def _family(label, plain):
+    if not isinstance(label, str) and pd.isna(label):
         return None
-    t = re.sub(r"\s+", " ", str(label).strip().lower())
-    t = re.sub(r"\s*\(?\bphot(ometric)?\)?\s*$", "", t)
+    t = _text(label)
     if t in _NONE or t.startswith("computed") or re.match(r"gal-", t):
         return None
     if t in _UNC:
@@ -79,7 +101,7 @@ def family(label, plain="normal"):
         return plain
     if "?" in t and re.search(r"\bia\b", t):
         return "unknown"
-    return None
+    return ""                                # not understood
 
 
 # ------------------------------------------------------------------ years carried by a designation
@@ -131,9 +153,10 @@ def merge(labels, sources=None, names=None, match=None, kinds=None, mjd=None, sn
     Rules: a 'position' record never gives a label; a name / alias record counts if its year agrees with the supernova's
     within 1 year; where either side has no year, the dates must agree within window_days; with neither, it counts
     (said so).  Photometric labels are listed apart.  None-family labels (Computed-*, empty) give nothing.
-    Returns dict(family, remove, flag_91T, conflict, subtype_given, reason, used, ignored, photometric, beside).
+    Returns dict(family, remove, flag_91T, conflict, subtype_given, reason, used, ignored, photometric, beside, unread).
     family is one of FAMILIES, 'conflict' (two families that cannot both hold) or None (no label); a plain 'SN Ia'
-    agrees with any Ia subtype.  remove: any counted label in REMOVE removes the supernova.
+    agrees with any Ia subtype.  remove: any counted label in REMOVE removes the supernova.  unread: labels that are neither
+    empty nor understood; they count as 'unknown' and the reason says 'label not recognised'.  Look at them before calling a sample clean.
     """
     labels = list(labels)
     n = len(labels)
@@ -142,8 +165,8 @@ def merge(labels, sources=None, names=None, match=None, kinds=None, mjd=None, sn
     sny = set().union(*(years_of(x) for x in sn_names)) if len(sn_names) else set()
     used, ignored, phot = [], [], []
     for i, lab in enumerate(labels):
-        f, p = family(lab), family(lab, plain="Ia")
-        rec = dict(source=src[i], label=lab, family=f, plain=p == "Ia")
+        (f, read), p = _read(lab), family(lab, plain="Ia")
+        rec = dict(source=src[i], label=lab, family=f, plain=p == "Ia", read=read)
         if f is None:
             ignored.append({**rec, "why": "no label (empty, Computed-* or template)"})
             continue
@@ -183,14 +206,15 @@ def merge(labels, sources=None, names=None, match=None, kinds=None, mjd=None, sn
     else:
         fam = next(iter(sub)) if sub else "normal"
     remove = bool(fams & REMOVE)
-    why = [f"{r['source']} '{r['label']}' -> {r['family']}" + (" (no subtype)" if r["plain"] else "") + (f" [{r['test']}]" if r.get("test") else "") for r in used]
+    why = [f"{r['source']} '{r['label']}' -> {r['family']}" + (" (no subtype)" if r["plain"] else "" if r["read"] else " (label not recognised)") + (f" [{r['test']}]" if r.get("test") else "") for r in used]
     why += [f"ignored {r['source']} '{r['label']}': {r['why']}" for r in ignored]
     why += [f"photometric {r['source']} '{r['label']}' kept apart" for r in phot]
     why += ["beside, as " + "; ".join(f"{r['source']} says {r['family']}" for r in beside)] if beside else []
     why = "; ".join(why)
-    verdict = {None: "no label", "conflict": "conflict between " + " and ".join(sorted(info)), "unknown": "only uncertain labels"}.get(fam, fam)
+    verdict = {None: "no label", "conflict": "conflict between " + " and ".join(sorted(info)), "unknown": "only uncertain labels" if any(r["read"] for r in used) else "label not recognised"}.get(fam, fam)
     return dict(family=fam, remove=remove, flag_91T="91T" in fams, conflict=fam == "conflict", subtype_given=bool(sub),
-                reason=f"{verdict}{' -> removed' if remove else ''}: {why or 'nothing usable'}", used=used, ignored=ignored, photometric=phot, beside=beside)
+                reason=f"{verdict}{' -> removed' if remove else ''}: {why or 'nothing usable'}", used=used, ignored=ignored, photometric=phot, beside=beside,
+                unread=[r["label"] for r in used + beside + phot + ignored if not r["read"]])
 
 
 def compare(a, b, names=("a", "b")):

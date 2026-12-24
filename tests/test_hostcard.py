@@ -1,7 +1,7 @@
 """Offline tests of hostcard (sncandler host): which Dossier keys it writes, how grades and failed archives are handled.
 Every archive reply, photometry table, fit result and spectrum row here is SYNTHETIC; nothing is fetched.
 Run: python -m unittest tests/test_hostcard.py"""
-import io, os, sys, tempfile, unittest
+import io, json, os, sys, tempfile, unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +27,7 @@ def fit(logm=10.4, sfr=0.1, grades=("ok", "ok", "ok"), flags=(), p_passive=0.1):
     o = dict(n_bands=5, chi2_min=3.0, chi2_p=0.5, flags=list(flags), p_passive=p_passive)
     for k, v, w in (("logm", logm, 0.1), ("log_sfr", sfr, 0.3), ("log_ssfr", sfr - logm, 0.3), ("log_age_lw", 0.6, 0.2)):
         o.update({f"{k}_p50": v, f"{k}_p16": v - w, f"{k}_p84": v + w, f"{k}_p16_tot": v - 1.5 * w, f"{k}_p84_tot": v + 1.5 * w})
-    o.update(grade_logm=grades[0], grade_log_sfr=grades[1], grade_log_age_lw=grades[2])
+    o.update(grade_logm=grades[0], grade_log_sfr=grades[1], grade_log_age_lw=grades[2], grade=dict(logm=grades[0], log_sfr=grades[1], log_age_lw=grades[2]))
     return o
 
 
@@ -53,13 +53,13 @@ class Env(unittest.TestCase):
         self.env.stop()
         self.tmp.cleanup()
 
-    def body(self, p, o, hd=None, sn=(10.001, 20.001), mode="standard", uvir=None):
+    def body(self, p, o, hd=None, sn=(10.001, 20.001), mode="standard", uvir=None, z=0.03):
         d = D.Dossier("SYNTHETIC")
         uv = dict(log_sfr_fuv_w4=np.nan, log_sfr_nuv_w4=np.nan) if uvir is None else dict(log_sfr_fuv_w4=uvir, log_sfr_nuv_w4=np.nan)
         ass = mock.Mock(return_value=p) if not isinstance(p, Exception) else mock.Mock(side_effect=p)
         with mock.patch.object(hostsed, "assemble", ass), mock.patch.object(hostsed, "fit", mock.Mock(return_value=o)), \
                 mock.patch.object(hostsed, "sfr_uv_ir", mock.Mock(return_value=uv)):
-            HC.body(d, hd or HC.given_host(10.0, 20.0), sn[0] if sn else None, sn[1] if sn else None, 0.03, 0.031, 0.3, mode)
+            HC.body(d, hd or HC.given_host(10.0, 20.0), sn[0] if sn else None, sn[1] if sn else None, z, z + 0.001, 0.3, mode)
         return d, ass
 
 
@@ -67,17 +67,31 @@ class Body(Env):
     def test_good_fit_gives_values_with_total_errors(self):
         d, _ = self.body(phot(), fit())
         self.assertAlmostEqual(d.get("host_logm"), 10.4)
-        self.assertAlmostEqual(d.err("host_logm"), 0.15)                 # half of the 16-84 % interval with systematics
+        self.assertAlmostEqual(d.err("host_logm"), 0.153, 2)             # half of the 16-84 % interval with systematics, and 300 km/s
         self.assertGreater(d.get("host_p_logm_above_10"), 0.95)
+        self.assertEqual(d.get("host_logm_scale"), "hostsed")
         self.assertEqual(d.get("host_logm_grade"), "ok")
         self.assertAlmostEqual(d.get("host_log_ssfr"), -10.3)
         self.assertEqual(d.get("host_photometry"), "catalogues")
         self.assertIn("decam_r", d.get("host_bands"))
 
+    def test_peculiar_velocity_is_in_the_errors_of_a_nearby_host(self):
+        """300 km/s is 10 % of the distance at z_cmb .010: 0.09 dex in mass and star formation, 10 % in kpc; hardly anything at z .1."""
+        ir = phot(bands=("galex_fuv", "decam_g", "decam_r", "decam_z", "wise_w1", "wise_w3", "wise_w4"), host=dict(TRACTOR))
+        near, far = (self.body(ir, fit(sfr=0.8), z=z, uvir=0.8)[0] for z in (0.009, 0.099))
+        for key, alone, dex in (("host_logm", 0.15, 0.087), ("host_log_sfr", 0.45, 0.087), ("host_log_sfr_uvir", far.err("host_log_sfr_uvir"), 0.087)):
+            self.assertAlmostEqual(near.err(key), np.hypot(alone, dex), 2, key)
+            self.assertAlmostEqual(far.err(key), alone, 2, key)
+        for key in ("host_re_kpc", "sn_r_kpc"):
+            rel = [d.err(key) / d.get(key) for d in (near, far)]
+            self.assertAlmostEqual(np.sqrt(rel[0] ** 2 - rel[1] ** 2), 0.10, 1, key)
+            self.assertGreater(rel[0], 0.10, key)
+        self.assertAlmostEqual(near.get("host_logm"), far.get("host_logm"))          # an error, not a shift
+
     def test_bad_grade_is_never_written_under_its_own_key(self):
         f = [dict(code="mass_out_of_range", text="log M = 4.9 is outside 6-12.5", level="bad")]
         d, _ = self.body(phot(), fit(logm=4.9, grades=("bad", "bad", "bad"), flags=f))
-        for k in ("host_logm", "host_log_sfr", "host_log_age_lw", "host_p_logm_above_10", "host_log_ssfr", "v_esc_sn"):
+        for k in ("host_logm", "host_log_sfr", "host_log_age_lw", "host_p_logm_above_10", "host_logm_scale", "host_log_ssfr", "v_esc_sn"):
             self.assertNotIn(k, d.values)
         self.assertAlmostEqual(d.get("host_logm_rejected"), 4.9)
         self.assertIn("NOT usable", d.values["host_logm_rejected"]["note"])
@@ -93,13 +107,48 @@ class Body(Env):
         self.assertIn("grade weak", d.values["host_log_sfr"]["note"])
 
     def test_dusty_starburst_uv_ir_disagreement_downgrades_the_fit(self):
-        d, _ = self.body(phot(), fit(sfr=-0.1), uvir=0.8)                # SYNTHETIC M82-like case: fit -0.1, FUV + 22 micron +0.8
+        ir = phot(bands=("galex_fuv", "decam_g", "decam_r", "decam_z", "wise_w1", "wise_w3", "wise_w4"))
+        d, _ = self.body(ir, fit(sfr=-0.1), uvir=0.8)                    # SYNTHETIC M82-like case: fit -0.1, FUV + 22 micron +0.8
         self.assertAlmostEqual(d.get("host_log_sfr_uvir"), 0.8)
         self.assertEqual(d.get("host_log_sfr_grade"), "weak")
         self.assertIn("prefer host_log_sfr_uvir", d.values["host_log_sfr"]["note"])
-        d, _ = self.body(phot(), fit(sfr=-2.5, p_passive=0.95), uvir=-0.5)          # passive: the infrared is an upper bound, no downgrade
+        d, _ = self.body(ir, fit(sfr=-2.5, p_passive=0.95), uvir=-0.5)          # passive: the infrared is an upper bound, no downgrade
         self.assertEqual(d.get("host_log_sfr_grade"), "ok")
         self.assertIn("UPPER bound", d.values["host_log_sfr_uvir"]["note"])
+
+    def test_uv_and_infrared_rate_needs_a_detected_22_micron_flux(self):
+        """SYNTHETIC, dust-free: with W4 noise at 1-2 sigma the rate used to come out up to .6 dex too high and downgraded the fit."""
+        def one(w4, w3=(400.0, 40.0), big=False, uv=(5.0, 0.5), down=False):
+            p = phot("bigphot" if big else "catalogue", bands=("galex_fuv", "decam_g", "decam_r", "decam_z", "wise_w1", "wise_w3", "wise_w4"),
+                     host=dict(distance=dict(mpc=100.0, err_mpc=10.0, source="SYNTHETIC", kind="flow")) if big else None)
+            for b, (f, e) in (("galex_fuv", uv), ("wise_w3", w3), ("wise_w4", w4)):
+                p.table.loc[p.table.band == b, ["flux", "err_total"]] = f, e
+            d = D.Dossier("SYNTHETIC")
+            from sncandler import bigphot
+            broken = mock.patch.object(hostsed, "sfr_uv_ir", mock.Mock(side_effect=ZeroDivisionError("SIMULATED"))) if down else mock.patch.dict({})
+            with mock.patch.object(hostsed, "assemble", mock.Mock(return_value=p)), mock.patch.object(hostsed, "fit", mock.Mock(return_value=fit(sfr=-1.0))), \
+                    mock.patch.object(bigphot, "fit", mock.Mock(return_value=fit(sfr=-1.0))), broken:
+                HC.body(d, HC.given_host(10.0, 20.0), None, None, 0.03, 0.031, 0.3)
+            return d, {a["service"]: (a["status"], a["note"]) for a in d.asked}.get("UV + infrared star formation", ("", ""))
+        for w4, w3, big, why in (((3000.0, 2000.0), (400.0, 40.0), False, "S/N 1.5"), ((-900.0, 2000.0), (400.0, 40.0), False, "S/N -0.5"), ((3000.0, 2000.0), (400.0, 40.0), True, "S/N 1.5"),
+                                 ((9000.0, 2000.0), (50.0, 40.0), False, "without 12 micron"), ((9000.0, 2000.0), (400.0, 40.0), False, "outside")):
+            d, (status, note) = one(w4, w3, big)
+            self.assertNotIn("host_log_sfr_uvir", d.values, why)
+            self.assertEqual(status, D.NONE)
+            self.assertIn(why, note)
+            self.assertEqual(d.get("host_log_sfr_grade"), "ok")
+        p = phot(bands=("galex_fuv", "decam_g", "decam_r", "decam_z", "wise_w1", "wise_w4"))
+        for status, flags, want, said in (("source_down", {"why": "SIMULATED 502"}, D.FAILED, "SIMULATED 502"), ("rejected", {"why": "ghost of a star"}, D.NONE, "rejected: ghost of a star"),
+                                          ("limit", {}, D.NONE, "not detected")):
+            p.table = p.table.assign(status=["ok"] * 5 + [status], flags=["{}"] * 5 + [json.dumps(flags)])
+            p.table.loc[5, "flux"] = np.nan
+            a = next(a for a in self.body(p, fit())[0].asked if a["service"] == "UV + infrared star formation")
+            self.assertEqual(a["status"], want)                                  # an archive that did not answer is not a galaxy without dust
+            self.assertIn(said, a["note"])
+        d, _ = one((2000.0, 200.0))                                      # detected: 22 micron dominates, 10 % flux error and .15 dex calibration
+        self.assertAlmostEqual(d.err("host_log_sfr_uvir"), 0.16, 2)
+        self.assertAlmostEqual(one((2000.0, 200.0), big=True)[0].err("host_log_sfr_uvir"), np.hypot(0.1565, 0.2 / np.log(10)), 2)            # and 10 % in distance
+        self.assertEqual(one((2000.0, 200.0), down=True)[1][0], D.FAILED)
 
     def test_large_galaxy_that_cannot_be_measured_gives_no_number(self):
         f = [dict(code="inside_larger_galaxy", text="NGC 5195 lies inside the D25 ellipse of M51", level="bad")]
@@ -117,14 +166,18 @@ class Body(Env):
         g = dict(name="SYNTHETIC big", ra=10.0, dec=20.0, a25_arcsec=120.0, q=0.5, pa_deg=30.0, size_source="SYNTHETIC", r50_r_arcsec=40.0, r50_r_err=2.0,
                  distance=dict(mpc=20.0, err_mpc=1.0, mu=31.505, mu_err=0.11, source="SYNTHETIC ladder", kind="ladder", note=""))
         d = D.Dossier("SYNTHETIC")
+        d.put("host_sep_arcsec", 18.0, None, "arcsec")
+        d.put("host_sep_kpc", 1.65, None, "kpc", "find_host", "at the redshift given to find_host")
         from sncandler import bigphot
         with mock.patch.object(hostsed, "assemble", mock.Mock(return_value=phot("bigphot", host=g))), mock.patch.object(bigphot, "fit", mock.Mock(return_value=fit())) as bf, \
                 mock.patch.object(hostsed, "sfr_uv_ir", mock.Mock(return_value={})):
             HC.body(d, HC.given_host(10.0, 20.0), 10.005, 20.0, 0.0045, 0.0050, 0.3)
         self.assertEqual(bf.call_args[0][2]["kind"], "ladder")           # fitted at the measured distance
         self.assertAlmostEqual(d.get("host_distance_mpc"), 20.0)
+        self.assertAlmostEqual(d.err("host_re_kpc") / d.get("host_re_kpc"), np.hypot(2 / 40, 1 / 20), 2)           # kpc carry the distance error
         self.assertAlmostEqual(d.get("host_re_arcsec"), 40.0)
         self.assertAlmostEqual(d.get("host_re_kpc"), 40.0 * 20.0e3 / 206265 / (1 + 0.0045) ** 2, delta=0.15)       # kpc at the distance, not at z
+        self.assertAlmostEqual(d.get("host_sep_kpc"), 18.0 * 20.0e3 / 206265 / (1 + 0.0045) ** 2, delta=0.03)      # one card, one distance
         self.assertEqual(d.get("host_size_source"), "images")
         self.assertIn("sn_d_dlr", d.values)
 
@@ -134,6 +187,7 @@ class Body(Env):
         self.assertEqual(d.get("host_logm_grade"), "weak")               # a colour mass stands in, marked weak
         self.assertIn("host_logm", d.values)
         self.assertIn("Taylor+11", d.values["host_logm"]["note"])
+        self.assertEqual(d.row()["host_logm_scale"], "taylor11")         # 0.16 dex from the other: a table that mixes them must show it
         self.assertAlmostEqual(d.get("host_re_arcsec"), 4.0)             # size from the catalogue row all the same
 
     def test_quick_mode_asks_no_photometry_archive(self):
@@ -142,6 +196,17 @@ class Body(Env):
         self.assertIn("host_logm", d.values)
         self.assertIn("host_logm_colour", d.values)
         self.assertIn("sn_d_dlr", d.values)
+
+    def test_quick_mode_at_the_galaxys_own_position_reads_its_row(self):
+        """No host search has brought the row there: the card used to say that the galaxy has none."""
+        t = pd.DataFrame([TRACTOR | dict(sep=0.1)])
+        for reply, mass, status in ((mock.Mock(return_value=t), True, D.FOUND), (mock.Mock(return_value=t.assign(sep=9.0)), False, D.NONE),
+                                    (mock.Mock(side_effect=Q.SourceDown("SIMULATED")), False, D.FAILED)):
+            with mock.patch.object(hostsed, "_ls_rows", reply):
+                d, ass = self.body(phot(), fit(), sn=None, mode="quick")
+            ass.assert_not_called()
+            self.assertEqual(("host_logm" in d.values, "host_re_kpc" in d.values), (mass, mass))
+            self.assertEqual(next(a["status"] for a in d.asked if a["service"] == "Legacy Surveys"), status)
 
     def test_galaxy_alone_has_no_supernova_site(self):
         d, _ = self.body(phot(host=dict(TRACTOR)), fit(), sn=None)
@@ -164,7 +229,7 @@ def spec_rows():
                            z=0.0301, z_ok=True, flux_calibrated=True, size_mb=200.0, covers_centre=True, covers_sn=True)])
     s.attrs.update(down={"LAMOST": "SIMULATED outage"}, asked=["SDSS", "DESI", "LAMOST", "MaNGA", "MUSE"])
     m = pd.DataFrame([dict(survey="SDSS", id="spec-1", kind="fibre", ra=10.0, dec=20.0, z=0.0301, aperture_arcsec=1.5, snr_per_A=20.0, represents="centre", flux_calibrated=True,
-                           continuum_method="nnls", bpt="SF", whan="SF", ew_ha=25.0, ew_ha_err=1.0, dn4000=1.3, dn4000_err=0.02, sep_sn_arcsec=4.0, **{"class": "star-forming"}),
+                           continuum_method="nnls", bpt="SF", whan="SF", ew_ha=25.0, ew_ha_err=1.0, flags=[dict(what="oh_pp04_o3n2", code="x", text="SYNTHETIC reason, with a comma", level="check"), dict(what="all", code="y", text="a note", level="note")], dn4000=1.3, dn4000_err=0.02, sep_sn_arcsec=4.0, **{"class": "star-forming"}),
                       dict(survey="DESI", id="desi-2", kind="fibre", ra=10.0003, dec=20.0, z=0.2100, aperture_arcsec=0.75, snr_per_A=8.0, represents="centre", flux_calibrated=True,
                            continuum_method="nnls", bpt="", whan="", ew_ha=0.2, ew_ha_err=0.5, dn4000=1.9, dn4000_err=0.05, sep_sn_arcsec=4.5, **{"class": "passive"})])
     return s, m
@@ -201,6 +266,9 @@ class Spectra(Env):
         self.assertAlmostEqual(d.get("hostspec_ew_halpha"), 25.0)
         self.assertAlmostEqual(d.get("hostspec_oh_pp04_o3n2_site"), 8.6)         # another region gets its own key
         self.assertIn("12+log O/H (O3N2) (SN site)", d.card("en"))
+        self.assertIn("see hostspec_flags", d.values["hostspec_oh_pp04_o3n2_site"]["note"])
+        self.assertEqual(d.get("hostspec_flags"), ["oh_pp04_o3n2: SYNTHETIC reason, with a comma"])            # a flag without its reason helps nobody
+        self.assertIn("SYNTHETIC reason, with a comma", d.card("en"))
         self.assertIn("hostspec_sn_light_in_fibre", d.values)
         fib.assert_called_once()                                                 # an SDSS 3" fibre: carried to the whole galaxy
         st = {a["service"]: a["status"] for a in d.asked}
@@ -218,6 +286,20 @@ class Spectra(Env):
                     mock.patch.object(HSP, "combine", lambda use: got.setdefault(re, list(use.represents)) and pd.DataFrame(columns=["represents", "quantity", "value", "err", "n", "apertures", "contradictions", "flag"])):
                 HC.spectra(d, HC.given_host(10.0, 20.0), None, None, 0.030, 0.030, 0.02)
         self.assertEqual(got, {170.0: ["centre"], 4.0: ["off-centre"]})
+
+    def test_a_limit_of_the_rate_in_the_aperture_is_shown_where_there_is_no_rate(self):
+        s, m = spec_rows()
+        m = m.assign(z=0.0301, log_sfr_ha_ap_lower=[-1.5, np.nan], log_sfr_ha_ap_upper=[np.nan, -2.5], represents=["centre", "off-centre"])
+        rate = pd.DataFrame([dict(represents="centre", quantity="log_sfr_ha_ap", value=-1.0, err=0.1, n=1, apertures=[1.5], contradictions=[], flag="")])
+        for best, have in ((rate.iloc[:0], {"hostspec_log_sfr_ha_ap_lower", "hostspec_log_sfr_ha_ap_upper_off"}), (rate, {"hostspec_log_sfr_ha_ap", "hostspec_log_sfr_ha_ap_upper_off"})):
+            d = D.Dossier("SYNTHETIC")
+            with mock.patch.object(HSP, "search", mock.Mock(return_value=s)), mock.patch.object(HSP, "fetch", mock.Mock(return_value=pd.DataFrame())), \
+                    mock.patch.object(HSP, "measure", mock.Mock(return_value=m)), mock.patch.object(HSP, "combine", mock.Mock(return_value=best)), mock.patch.object(HC, "_fibre", mock.Mock()):
+                HC.spectra(d, HC.given_host(10.0, 20.0), None, None, 0.030, 0.030, 0.02)
+            self.assertEqual({k for k in d.values if "sfr_ha_ap" in k}, have)
+        d = D.Dossier("SYNTHETIC")
+        d.put("hostspec_log_sfr_ha_ap_lower", -1.5, None, "log10 Msun/yr")
+        self.assertIn("log SFR in the aperture >", d.card("en"))
 
     def test_nothing_public(self):
         e = pd.DataFrame(columns=HSP.COLUMNS)

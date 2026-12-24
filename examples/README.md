@@ -2,7 +2,7 @@
 
 # Examples
 
-Each script does one thing from public data and draws one picture. The first half is the part to copy.
+Each script does one thing, with public data or with SYNTHETIC supernovae, and draws one picture. The first half is the part to copy.
 
 ```bash
 git clone https://github.com/trivialTZ/sncandler.git
@@ -26,6 +26,7 @@ Replies are cached, so a second run takes seconds. The first-run times below wer
 | [`fit_a_galaxy.py`](fit_a_galaxy.py) | How much mass, how many new stars, how old? | `hostsed` | up to 5 min |
 | [`measure_a_spectrum.py`](measure_a_spectrum.py) | How fast does the explosion expand? | `services`, `snspec` | 20 s |
 | [`check_your_estimator.py`](check_your_estimator.py) | Does my method return the step that I put in? | `standardize` | 10 s, no network |
+| [`grey_or_dust.py`](grey_or_dust.py) | Is a brightness step between hosts dust, or is it grey? | `popfit`, `standardize` | 30 s, no network |
 | [`shift_cosmology.py`](shift_cosmology.py) | What does a small calibration error do to w0 and wa? | `cosmoshift` | 5 s, 16 MB |
 
 The scripts that fit masses also fetch star templates once (250 MB, see [Install](../docs/install.md#star-templates)).

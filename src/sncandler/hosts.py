@@ -10,11 +10,13 @@ class (firm / fair / doubtful / no_host / incomplete), the runner-up, and the re
 
 How sure (NEARBY, what query.find_host uses).  The model reports p_host (the named galaxy is
 the host), p_none (the host is in no catalogue asked: too faint) and p_other = 1 - p_host - p_none.
-They come from a small logistic model (MODEL) of numbers the decision already has: the transient's
-distance in light radii from the host and from the nearest other galaxy, a spectrum that agrees,
+They come from a small model (MODEL) of numbers the decision already has: the transient's distance in
+light radii from the host, the light of all other catalogued galaxies at the transient over the host's
+(each weighted by its redshift evidence; a galaxy counts with or without a vote), a spectrum that agrees,
 the chance-alignment probability, whether the host came from Legacy Surveys (PS1 and NSC shred big
-galaxies and keep faint stars), and a prior share of hosts below the catalogue depth (unseen_prior).  The model was fitted on one half of SYNTHETIC supernova positions planted in REAL
-galaxies with spectroscopic redshifts and checked on the other half (tests/validate_hosts_planted.py).
+galaxies and keep faint stars), and a prior share of hosts below the catalogue depth (unseen_prior).
+The model was fitted on one half of SYNTHETIC supernova positions planted in REAL galaxies with
+spectroscopic redshifts, alone and in pairs, and checked on the other half (tests/validate_hosts_planted.py).
 With NEARBY the class follows p_host (firm >= .95, fair >= .80); ties between families are broken by
 the light of each galaxy at the transient times its redshift evidence. For inconsistent or ambiguous
 host spectroscopy the default returns doubtful and withholds all three probabilities (NaN).
@@ -86,14 +88,18 @@ class Rules:
     dlr_light: bool = False             # the image vote weighs light at the transient and redshift evidence (dlr_vote; Legacy Surveys only)
     star_snr: float = 0.0               # Legacy Surveys: a PSF in Gaia is a star only if it moves at this significance (or G < 18); 0 = always
     blend_limit: float = 1.0            # neighbour flux / fitted source flux, as in the image vote
+    wide_dlr: float = 0.0               # beyond search_radius the image vote still takes a galaxy this many light radii away (in_circle); 0 = never
 
 
 RULES = Rules()                         # the original rule
-NEARBY = Rules(near_zmax=0.03, catalogue_only_cap=True, calibrated=True, light_tiebreak=True, extras=True, dlr_light=True, star_snr=5.0)   # find_host
+NEARBY = Rules(near_zmax=0.03, catalogue_only_cap=True, calibrated=True, light_tiebreak=True, extras=True, dlr_light=True, star_snr=5.0,
+               wide_dlr=5.0)            # find_host
 
 # typical r depth (AB, 5 sigma, small galaxy) of image catalogues without a depth column: Pan-STARRS1 3pi stack, NSC DR2 median,
 # 2MASS extended sources (K 13.5 + r - K 2.7)
 DEPTH_R = {"PS1": 21.8, "NSC": 23.0, "XSC": 16.2}
+
+Z_MIN = -0.005                          # no galaxy is blueshifted by more; some of the nearest (M31, M81, part of Virgo) are blueshifted
 
 # catalogues that share images, algorithm or pedigree are one family and count once
 FAMILY = {"DLR": "DLR", "DLR_DEEP": "DLR", "PROST": "PROST", "BLAST": "PROST", "SGA": "CAT", "GLADE": "CAT", "NEDLVS": "CAT",
@@ -264,7 +270,7 @@ class SpecZ:
     is_spec and native NED or GLADE+ flags are checked before matching. The pedigree
     'sn_targeted_site_fibre' marks a fibre that was aimed at the transient: it can carry the
     transient's own (template) redshift, so it counts only within 1" of a resolved galaxy's centre.
-    Anything starting 'sn_' is never treated as independent evidence.
+    Anything starting 'sn_' is never treated as independent evidence.  Rows without a finite position and redshift are dropped.
     """
 
     def __init__(self, table: pd.DataFrame | None = None):
@@ -272,7 +278,9 @@ class SpecZ:
             table = table[host_spec_mask(table, default=True)]
         if table is None or not len(table):
             table = pd.DataFrame({"ra": [], "dec": [], "z": [], "src": [], "rank": []})
-        t = table.reset_index(drop=True).copy()
+        # a blank or a sentinel such as -99 is no redshift: it must not disagree with the transient, nor hide a good spectrum
+        num = table[["ra", "dec", "z"]].apply(pd.to_numeric, errors="coerce").to_numpy(float)
+        t = table[np.isfinite(num).all(axis=1) & (num[:, 2] > Z_MIN)].reset_index(drop=True).copy()
         if "rank" not in t:
             t["rank"] = 2
         if "pedigree" not in t:
@@ -331,6 +339,17 @@ class SpecZ:
         else:
             direct_galaxy = direct
         return (direct_galaxy & inside).any() and not (direct & near & ~inside).any()
+
+
+def known_z(z):
+    """z as a float; nan for None, nan or a sentinel such as -9 or -99 (at or below Z_MIN)."""
+    z = float(z) if z is not None else np.nan
+    return z if z > Z_MIN else np.nan
+
+
+def is_nearby(z, rules=NEARBY):
+    """Is a transient at heliocentric z reviewed by catalogued galaxies (decide_nearby)?  Also at a blueshift: those are the nearest."""
+    return bool(rules.near_zmax > 0 and z is not None and np.isfinite(z) and Z_MIN < z < rules.near_zmax)
 
 
 def z_tolerance(z_err=np.nan, rules=RULES):
@@ -641,23 +660,47 @@ class _Scene:
                     break
         return alt, direct, blend, offset, switch
 
-    def competition(self, g, ra, dec, z):
-        """(smallest d_DLR of another galaxy that is not a piece of g, galaxies within 60", r depth) in the first image table.
+    def competition(self, g, ra, dec, z, x_d25=np.nan):
+        """Other galaxies in the first image table: (smallest d_DLR of one that is not a piece of g, galaxies within 60", r depth, light of
+        the others at the transient over that of g (nan where g has none), the one with most of it).  Stars are already out of the tables.
 
-        A piece is fainter by frag_ratio and lies within frag_dlr of g's own ellipse.  Stars are already out of the tables."""
+        A piece is fainter by frag_ratio and lies within frag_dlr of g's own ellipse.  Light counts times the redshift weight (_z_weight).
+        For it a source as faint that its neighbours outshine (`blend`) is a piece too, and so is any fainter source inside the D25 ellipse of
+        a nearby galaxy (x_d25 given), but never one whose spectrum differs from g's; point sources do not count.  PS1, NSC and 2MASS cut a
+        galaxy into parts of similar brightness: there only a source brighter than g and outside that ellipse counts."""
         d = self.primary if self.primary is not None else (self.cands[0] if self.cands else None)
         if d is None or not len(d):
-            return np.nan, 0, np.nan
+            return np.nan, 0, np.nan, np.nan, None
         dx, dy = sky.offsets(ra, dec, d.ra.to_numpy(float), d.dec.to_numpy(float))
         sep = np.hypot(dx, dy)
         dd = sky.ellipse_radius(dx, dy, d.a.to_numpy(float), d.q.to_numpy(float), d.pa.to_numpy(float))
         other = sky.separation(g.ra, g.dec, d.ra.to_numpy(float), d.dec.to_numpy(float)) > self.rules.counterpart_arcsec
+        other &= in_circle(sep, dd, z, self.rules)
+        f, small, within = d.flux_r.fillna(0).to_numpy(float), np.zeros(len(d), bool), np.zeros(len(d), bool)
         if g.matched and np.isfinite(g.flux_r) and g.flux_r > 0:
-            x = sky.ellipse_radius(*sky.offsets(d.ra.to_numpy(float), d.dec.to_numpy(float), g.ra, g.dec), g.a, g.q, g.pa)
-            other &= ~((x <= self.rules.frag_dlr) & (d.flux_r.fillna(0).to_numpy(float) * self.rules.frag_ratio <= g.flux_r))
-        other &= sep <= search_radius(z)
+            small = f * self.rules.frag_ratio <= g.flux_r
+            within = sky.ellipse_radius(*sky.offsets(d.ra.to_numpy(float), d.dec.to_numpy(float), g.ra, g.dec), g.a, g.q, g.pa) <= self.rules.frag_dlr
         depth = float(np.nanmedian(d.depth_r.to_numpy(float))) if "depth_r" in d and d.depth_r.notna().any() else np.nan
-        return float(dd[other].min()) if other.any() else np.inf, int((sep <= 60).sum()), depth
+        apart = other & ~(small & within)
+        out = float(dd[apart].min()) if apart.any() else np.inf, int((sep <= 60).sum()), depth
+        own, ratio, most, rival = _light(g, ra, dec) * _z_weight(g, self.rules, z), 0.0, 0.0, None
+        if not own > 0:
+            return *out, np.nan, None
+        if "blend" in d:
+            within |= d.blend.to_numpy(float) > self.rules.blend_limit
+        light = np.where(other & (d["type"] != "PSF").to_numpy(), np.nan_to_num(_source_light(d, dd)), 0.0)
+        for i in np.flatnonzero(light > 1e-3 * own):
+            o = self.galaxy(d.ra.iat[i], d.dec.iat[i], n=0)
+            inside = np.isfinite(x_d25) and g.in_isophote(o.ra, o.dec)
+            if g.catalog == "LS":
+                piece = (small[i] and within[i] or inside and f[i] < g.flux_r) and not abs(o.zspec - g.zspec) > 0.002
+            else:
+                piece = inside or f[i] <= g.flux_r
+            w = 0.0 if piece else light[i] * _z_weight(o, self.rules, z)
+            ratio += w / own
+            if w > most:
+                most, rival = w, o
+        return *out, float(ratio), rival
 
     def p_chance(self, g):
         """Chance that an unrelated source this bright lies this close (Bloom+02), with the local count and, if given, the sky count."""
@@ -696,10 +739,12 @@ class HostDecision:
     x_d25: float = np.nan                           # decide_nearby: transient's distance from the host in its catalogued D25 radii
     p_host: float = np.nan                          # probability that the named galaxy is the host (probability(); calibrated on planted positions)
     p_none: float = np.nan                          # probability that the host is in none of the catalogues asked (too faint, or hidden)
+    rival: Galaxy | None = None                     # the other catalogued galaxy with most light at the transient, redshifts considered; no vote needed
     evidence: dict = field(default_factory=dict)    # the numbers the probabilities come from (see evidence_of)
 
     review_flags: list[str] = field(default_factory=list)
     nearby_spectra: list[str] = field(default_factory=list)  # leads only, never adopted by proximity
+    image_catalog: str = ""                         # query.decide_tables: catalogue of the image vote (LS, PS1, NSC, XSC; ':ls_gap' after it)
 
     def require_review(self, flag, message):
         """Keep the candidate and the raw score. Do not report probabilities outside calibration."""
@@ -721,14 +766,20 @@ class HostDecision:
         """Probability that the host is another catalogued galaxy (the runner-up or a third)."""
         return 1.0 - self.p_host - self.p_none if np.isfinite(self.p_host) and np.isfinite(self.p_none) else np.nan
 
+    @property
+    def other_light_share(self):
+        """Share of the light at the transient held by all other catalogued galaxies, each weighted by its redshift evidence."""
+        r = self.evidence.get("rivals", np.nan)
+        return r / (1.0 + r)
+
     def row(self):
         """Flat dict for a table."""
         o = dict(status=self.status, host_class=self.klass, review_flags="|".join(self.review_flags),
                  nearby_spectra="|".join(self.nearby_spectra), p_host=self.p_host, p_other=self.p_other, p_none=self.p_none, score=self.score, d_dlr=self.d_dlr,
                  sep_arcsec=self.sep_arcsec, sep_kpc=self.sep_kpc, p_chance=self.p_chance, logm_proxy=self.logm_proxy,
                  runner_up_light_share=self.runner_up_light_share, n_dropped_far_votes=self.n_dropped_far_votes, x_d25=self.x_d25,
-                 d_dlr_other=self.evidence.get("d_other", np.nan), depth_r=self.evidence.get("depth_r", np.nan),
-                 reasons="; ".join(f"{w} ({p:+g})" for w, p in self.reasons))
+                 d_dlr_other=self.evidence.get("d_other", np.nan), other_light_share=self.other_light_share, depth_r=self.evidence.get("depth_r", np.nan),
+                 image_catalog=self.image_catalog, reasons="; ".join(f"{w} ({p:+g})" for w, p in self.reasons))
         for tag, g in (("host", self.host), ("alt", self.runner_up)):
             for k in ("ra", "dec", "catalog", "source_id", "type", "r_half", "flux_g", "flux_r", "flux_z", "blend", "zspec", "zspec_src", "zspec_state", "zphot", "name"):
                 o[f"{tag}_{k}"] = getattr(g, k) if g is not None else None
@@ -761,7 +812,7 @@ class HostDecision:
         return "named by " + ", ".join(sorted(set(g.voters))) if g.voters else "no positional vote"
 
 
-def decide(ra, dec, z, votes, candidates=(), specz=None, *, z_err=np.nan, z_cmb=None, tried=(), rules=RULES, counts=None, exclude=()) -> HostDecision:
+def decide(ra, dec, z, votes, candidates=(), specz=None, *, z_err=np.nan, z_cmb=None, tried=(), rules=RULES, counts=None, exclude=(), _last=True) -> HostDecision:
     """Identify the host from the votes.
 
     ra, dec      transient position, degrees
@@ -792,7 +843,7 @@ def decide(ra, dec, z, votes, candidates=(), specz=None, *, z_err=np.nan, z_cmb=
     tie = len(top) > 1
     pool = top
     shapes = sc.primary is not None and len(sc.primary) and str(sc.primary.catalog.iloc[0]) == "LS"     # PS1 shreds big galaxies: sizes too small
-    lit = [_light(c, ra, dec) * _z_weight(c, rules) for c in top] if rules.light_tiebreak and tie and shapes else []
+    lit = [_light(c, ra, dec) * _z_weight(c, rules, z) for c in top] if rules.light_tiebreak and tie and shapes else []
     if lit and all(np.isfinite(lit)) and max(lit) > 0:
         pool = [top[int(np.argmax(lit))]]        # the galaxy whose light at the transient, weighted by its redshift evidence, is largest
     for test in (lambda c: c.zspec_state == "consistent", lambda c: rules.prefer in c.voters):
@@ -882,7 +933,8 @@ def decide(ra, dec, z, votes, candidates=(), specz=None, *, z_err=np.nan, z_cmb=
                             pch, share, logm_proxy(win, zc), dropped, cs)
     for flag, message in review:
         decision.require_review(flag, message)
-    return _finish(decision, sc, ra, dec, z, z_err, rules)
+    decision = _finish(decision, sc, ra, dec, z, z_err, rules)
+    return _name_rival(decision, ra, dec, z, rules) if _last else decision
 
 
 # ------------------------------------------------------------------ nearby transients: catalogued galaxies with sizes and redshifts
@@ -978,10 +1030,10 @@ def decide_nearby(ra, dec, z, votes, candidates=(), specz=None, big=None, *, z_e
     Dwarfs fainter than the catalogue (HyperLEDA reaches B ~ 18) cannot be told from knots this way.
     With rules.near_zmax = 0 (RULES) this is decide().
     """
-    base = decide(ra, dec, z, votes, candidates, specz, z_err=z_err, z_cmb=z_cmb, tried=tried, rules=rules, counts=counts, exclude=exclude)
+    base = decide(ra, dec, z, votes, candidates, specz, z_err=z_err, z_cmb=z_cmb, tried=tried, rules=rules, counts=counts, exclude=exclude, _last=False)
     z = float(z) if z is not None else np.nan
-    if not (rules.near_zmax > 0 and np.isfinite(z) and 0 < z < rules.near_zmax) or big is None or not len(big):
-        return base
+    if not is_nearby(z, rules) or big is None or not len(big):
+        return _name_rival(base, ra, dec, z, rules)
     zc = z if z_cmb is None else float(z_cmb)
     sc = _Scene(ra, dec, z, z_tolerance(z_err, rules), candidates, specz, rules, counts)
     w = base.host
@@ -989,7 +1041,7 @@ def decide_nearby(ra, dec, z, votes, candidates=(), specz=None, big=None, *, z_e
     live = catalogued(ra, dec, z, big, sc, z_err=z_err, z_cmb=zc, rules=rules, w=w, anchors=anchors)
     live = live[(live.zstate != "inconsistent") & (live.x <= rules.near_pair * rules.near_x_max)].reset_index(drop=True)
     if not len(live) or live.x[0] > rules.near_x_max:
-        return base
+        return _name_rival(base, ra, dec, z, rules)
     live = live.iloc[np.lexsort((live.zstate != "consistent", live.x.round(2)))].reset_index(drop=True)
     is_w = np.zeros(len(live), bool)
     xw = np.full(len(live), np.inf)
@@ -1033,11 +1085,12 @@ def decide_nearby(ra, dec, z, votes, candidates=(), specz=None, big=None, *, z_e
             and (h is None and live.x[i] <= rules.near_fold_x or h is not None and (live.x[i] <= rules.near_pair * max(live.x[h], 1e-3) or partner(i)))]
     if act == "keep":
         if h is None and not pair:
-            return base
+            return _name_rival(base, ra, dec, z, rules)
         out = HostDecision(**{k: getattr(base, k) for k in base.__dataclass_fields__})
         out.reasons = list(base.reasons)
         if h is not None:
             out.host.name, out.x_d25 = str(live.name[h]), float(live.x[h])
+            out.host.isophote = out.host.isophote or (float(live.a_arcsec[h]), float(live.q[h]), float(live.pa_deg[h]))
         if pair:
             p = live.iloc[pair[0]]
             if not out.review_flags or out.runner_up is None:
@@ -1052,7 +1105,7 @@ def decide_nearby(ra, dec, z, votes, candidates=(), specz=None, big=None, *, z_e
             else:
                 out.reasons.append((msg, 0.0))
             out.klass = "firm" if out.score >= rules.firm else "fair" if out.score >= rules.fair else "doubtful"
-        return _finish(out, sc, ra, dec, z, z_err, rules)
+        return _name_rival(_finish(out, sc, ra, dec, z, z_err, rules), ra, dec, z, rules)
 
     r = live.iloc[h]
     g = sc.galaxy(r.cp_ra, r.cp_dec)
@@ -1115,8 +1168,9 @@ def decide_nearby(ra, dec, z, votes, candidates=(), specz=None, big=None, *, z_e
         cap(f"a live runner-up holds {share:.0%} of the light at the transient", rules.cap)
     klass = "firm" if score >= rules.firm else "fair" if score >= rules.fair else "doubtful"
     sep = float(sky.separation(ra, dec, g.ra, g.dec))
-    return _finish(HostDecision("ok", klass, score, g, alt, why, g.d_dlr(ra, dec), sep, float(sep * COSMO.kpc_per_arcsec(zc)) if np.isfinite(zc) and zc > 0 else np.nan,
-                                sc.p_chance(g), share, logm_proxy(g, zc), base.n_dropped_far_votes, base.clusters, float(r.x)), sc, ra, dec, z, z_err, rules)
+    out = HostDecision("ok", klass, score, g, alt, why, g.d_dlr(ra, dec), sep, float(sep * COSMO.kpc_per_arcsec(zc)) if np.isfinite(zc) and zc > 0 else np.nan,
+                       sc.p_chance(g), share, logm_proxy(g, zc), base.n_dropped_far_votes, base.clusters, float(r.x))
+    return _name_rival(_finish(out, sc, ra, dec, z, z_err, rules), ra, dec, z, rules)
 
 
 def _light(g, ra, dec):
@@ -1127,9 +1181,10 @@ def _light(g, ra, dec):
     return float(sky.sersic_light(g.flux_r, max(g.a, 0.5), g.q, 1.0, g.d_dlr(ra, dec)))
 
 
-def _z_weight(g, rules):
-    """How well g's redshift evidence fits the transient: 1 for a spectrum that agrees (or no transient z), rules.zw_* otherwise."""
-    if g.zspec_state in ("consistent", "no_transient_z"):
+def _z_weight(g, rules, z):
+    """How well g's redshift evidence fits the transient at z: 1 for a spectrum that agrees, rules.zw_* otherwise.  Without a transient
+    redshift nothing can agree or disagree, and every galaxy gets 1 whether or not it has a spectrum."""
+    if g.zspec_state == "consistent" or not np.isfinite(z):
         return 1.0
     if g.zspec_state == "inconsistent":
         return 0.0
@@ -1158,9 +1213,9 @@ def unseen_prior(z, depth_r=23.5):
     et al. 2012 mass function, SFR on the Speagle et al. 2014 main sequence above 1e9 solar masses and at constant specific SFR below,
     the r mass-to-light ratio of a dwarf (log M/L = -0.2) and K = -2.5 log10(1 + z).  This puts 2.4 % of supernovae in hosts below
     1e8 solar masses.  At depth 23.5: .7 % at z .05, 1.5 % at .1, 5.6 % at .3, 10 % at .5, 18 % at .9.  Without
-    a redshift z = .1 is used; without a depth, 23.5 (Legacy Surveys) is.
+    a redshift z = .1 is used (a blueshift counts as z = .001); without a depth, 23.5 (Legacy Surveys) is.
     """
-    z = 0.1 if z is None or not np.isfinite(z) or z <= 0 else float(z)
+    z = 0.1 if z is None or not np.isfinite(z) or z <= Z_MIN else max(float(z), 1e-3)
     depth_r = 23.5 if depth_r is None or not np.isfinite(depth_r) else float(depth_r)
     m, ms, t = 10 ** _LOGM, 10 ** 10.66, _age_gyr(z)
     phi = np.exp(-m / ms) * (3.96e-3 * (m / ms) ** 0.65 + 0.79e-3 * (m / ms) ** -0.47)
@@ -1174,9 +1229,9 @@ def unseen_prior(z, depth_r=23.5):
 def evidence_of(d: "HostDecision", sc: _Scene, ra, dec, z, z_err=np.nan):
     """The numbers p_host and p_none are computed from: all known to the decision, none from the transient's light."""
     g = d.host
-    d_other, n60, depth = sc.competition(g, ra, dec, z)
+    d_other, n60, depth, rivals, d.rival = sc.competition(g, ra, dec, z, d.x_d25)
     st, src = g.zspec_state, str(g.zspec_src)
-    return dict(n_fam=len(g.families), image=bool(g.families & {"DLR", "PROST"}), d_dlr=g.d_dlr(ra, dec), d_other=d_other, p_chance=d.p_chance,
+    return dict(n_fam=len(g.families), image=bool(g.families & {"DLR", "PROST"}), d_dlr=g.d_dlr(ra, dec), d_other=d_other, rivals=rivals, p_chance=d.p_chance,
                 spec={"consistent": "sn" if "sn_pedigree" in src else "yes", "inconsistent": "no", "no_transient_z": "nz"}.get(st, "none"),
                 phot="ok" if getattr(g, "_zphot_ok", False) else "no" if g.zphot_excludes else "none", share=d.runner_up_light_share, x_d25=d.x_d25,
                 score=d.score, n60=n60, depth_r=depth, z=z, z_err=z_err, catalog=g.catalog, merged=g.merged, promoted=g.promoted,
@@ -1190,7 +1245,7 @@ def _terms(ev):
     zz = ev.get("z", np.nan)
     t = {"1": 1.0, "score": ev.get("score", 0.0) / 10.0, "no_image_match": float(not ok),
          "log_d_dlr": float(np.log10(np.clip(dd, 0.05, 30.0))) if ok else 0.0, "far": float(np.clip(dd - 2.0, 0.0, 10.0)) if ok else 0.0,
-         "log_z": float(np.log10(np.clip(zz, 0.003, 1.5) / 0.1)) if np.isfinite(zz) and zz > 0 else 0.0,
+         "log_z": float(np.log10(np.clip(zz, 0.003, 1.5) / 0.1)) if np.isfinite(zz) and zz > Z_MIN else 0.0,
          "log_ratio": float(np.log10(np.clip(dd / do, 0.03, 30.0))) if ok and do > 0 else (-1.5 if ok else 0.0),
          "log_x_d25": float(np.log10(np.clip(x, 0.05, 10.0))) if np.isfinite(x) else 0.0, "nearby": float(np.isfinite(x)),
          "spec_yes": float(ev.get("spec") == "yes"), "spec_no": float(ev.get("spec") == "no"), "spec_sn": float(ev.get("spec") == "sn"),
@@ -1201,17 +1256,18 @@ def _terms(ev):
     return t
 
 
-# Logistic coefficients fitted on the 'choose' half of SYNTHETIC positions planted in REAL galaxies (tests/validate_hosts_planted.py,
-# 445 of 895 positions; terms in _terms).  host: P(the named galaxy is the host | the host is in a catalogue).
+# Coefficients fitted on the 'choose' half of SYNTHETIC positions planted in REAL galaxies (tests/validate_hosts_planted.py; terms in
+# _terms).  host and rivals: P(the named galaxy is the host | the host is in a catalogue) = 1 / (1 + exp(-sum of the terms) + rivals x R),
+# R the light of the other galaxies at the transient over that of the named one (_Scene.competition); a supernova rate that simply follows
+# the light would give rivals = 1.
 # none: the odds that the host is in no catalogue are unseen_prior odds x exp(sum of the terms); the fit took the test's own share of
 # hidden hosts as offset, so the prior replaces it in use.  no_host: the same when no galaxy was named (p_host is then 0).
 MODEL = {
-    "host": {"1": 2.858, "log_d_dlr": -3.612, "log_ratio": -0.557, "spec_yes": 2.609, "log_p_chance": -0.671, "not_ls": -2.497},
+    "host": {"1": 3.638, "log_d_dlr": -4.162, "spec_yes": 1.471, "log_p_chance": -1.023, "not_ls": -2.671},
+    "rivals": 1.211,
     "none": {"1": 1.872, "log_d_dlr": 2.724, "log_ratio": 0.53, "spec_yes": -4.228, "no_z": -0.523, "log_p_chance": 1.276},
     "no_host": {"1": 3.401, "log_z": -0.098}
 }
-
-
 
 
 def probability(ev, model=None):
@@ -1225,7 +1281,8 @@ def probability(ev, model=None):
     lh = sum(c * t.get(k, 0.0) for k, c in model["host"].items())
     ln = np.log(pi / (1 - pi)) + sum(c * t.get(k, 0.0) for k, c in model["none"].items())
     p_none = float(1 / (1 + np.exp(-np.clip(ln, -30, 30))))
-    return float((1 - p_none) / (1 + np.exp(-np.clip(lh, -30, 30)))), p_none
+    rivals = model.get("rivals", 0.0) * np.nan_to_num(ev.get("rivals", 0.0))
+    return float((1 - p_none) / (1 + np.exp(-np.clip(lh, -30, 30)) + rivals)), p_none
 
 
 def _finish_none(d: "HostDecision", candidates, z):
@@ -1261,6 +1318,20 @@ def _finish(d: "HostDecision", sc: _Scene, ra, dec, z, z_err, rules):
     return d
 
 
+def _name_rival(d: "HostDecision", ra, dec, z, rules):
+    """Where other galaxies hold enough light at the transient to keep the host from being firm, say so, and make the one with most of it
+    the runner-up, unless the runner-up holds more or comes from the nearby review or a check of the centre."""
+    if not rules.calibrated or d.rival is None or d.review_flags or MODEL["rivals"] * d.evidence["rivals"] <= 1 / rules.p_firm - 1:
+        return d
+    g, r = d.rival, d.runner_up
+    d.reasons.append((f"other galaxies hold {d.other_light_share:.0%} of the light at the transient, redshifts considered, most of it the one at "
+                      f"{g.ra:.5f} {g.dec:+.5f}", 0.0))
+    if r is None or not (r.name or sky.separation(r.ra, r.dec, g.ra, g.dec) <= rules.counterpart_arcsec
+                         or _light(r, ra, dec) * _z_weight(r, rules, z) >= _light(g, ra, dec) * _z_weight(g, rules, z)):
+        d.runner_up, d.runner_up_light_share = g, _share(d.host, g, ra, dec)
+    return d
+
+
 # reasons from the nearby review and the catalogue-only cap: situations the planted test hardly holds, so the score's verdict is
 # kept when it is more careful than p_host
 REVIEW_DOUBTS = ("at the same redshift is about as near", "may be a dwarf or a knot", "no other evidence", "only galaxy catalogues name it",
@@ -1269,10 +1340,22 @@ REVIEW_DOUBTS = ("at the same redshift is about as near", "may be a dwarf or a k
 
 # ------------------------------------------------------------------ built-in voters
 def search_radius(z):
-    """30 kpc, held between 10" and 60"; 90" below z = .02, 60" without a redshift."""
+    """30 kpc, held between 10" and 60"; 90" below z = .02, 60" without a redshift.  Farther galaxies must be large: see in_circle."""
     if z is None or not np.isfinite(z):
         return 60.0
     return 90.0 if z < 0.02 else float(np.clip(30.0 / COSMO.kpc_per_arcsec(z), 10.0, 60.0))
+
+
+def in_circle(sep, d, z, rules):
+    """Which sources, sep arcsec and d light radii from the transient, the image vote may name (and competition() counts as rivals).
+
+    All within search_radius.  With rules.wide_dlr also those farther out whose own light reaches the transient (d <= wide_dlr), to the
+    edge of the images asked (60", 120" below z = .02) and to rules.max_kpc.  A fixed 30 kpc loses the outer supernovae of big galaxies
+    only, so the loss follows host mass.  The price: a small galaxy on the outskirts of a big one loses to it more often.  The limit of
+    5 was chosen on SYNTHETIC positions planted in REAL galaxies and then checked on other galaxies (docs/VALIDATION.md)."""
+    known = z is not None and np.isfinite(z)
+    far = min(120.0 if known and z < 0.02 else 60.0, rules.max_kpc / COSMO.kpc_per_arcsec(max(z, 1e-3)) if known else np.inf)
+    return (sep <= search_radius(z)) | ((d <= rules.wide_dlr) & (sep <= far))
 
 
 def dlr_vote(ra, dec, cands, z=np.nan, voter="DLR", rules=RULES, max_blend=None, specz=None, z_err=np.nan):
@@ -1287,7 +1370,8 @@ def dlr_vote(ra, dec, cands, z=np.nan, voter="DLR", rules=RULES, max_blend=None,
         return None, {"status": "no_coverage"}
     dx, dy = sky.offsets(ra, dec, c.ra.to_numpy(), c.dec.to_numpy())
     sep = np.hypot(dx, dy)
-    d = np.where(sep <= search_radius(z), sky.ellipse_radius(dx, dy, c.a.to_numpy(float), c.q.to_numpy(float), c.pa.to_numpy(float)), np.inf)
+    d = sky.ellipse_radius(dx, dy, c.a.to_numpy(float), c.q.to_numpy(float), c.pa.to_numpy(float))
+    d = np.where(in_circle(sep, d, z, rules), d, np.inf)
     if max_blend is not None and "blend" in c:
         f, ok = c.flux_r.to_numpy(float), d <= rules.dlr_max
         top = np.nanmax(np.where(ok, f, np.nan), initial=0.0)
@@ -1313,12 +1397,37 @@ def dlr_vote(ra, dec, cands, z=np.nan, voter="DLR", rules=RULES, max_blend=None,
     return Vote(voter, float(r.ra), float(r.dec)), info
 
 
+def image_gap(ra, dec, deep, other, z=np.nan, rules=NEARBY):
+    """Does the deep image catalogue (Legacy Surveys) miss the sky at the transient, although it has sources near by?
+
+    Its edges and chip gaps are ragged, and a few rows somewhere in the circle do not mean that it looked here.  True when the galaxy
+    that `other` (Pan-STARRS1, NSC: shallower) would name is brighter than r = 21, yet `deep` has no row within 8" of it, star or
+    galaxy, and no galaxy within 8 light radii of it, unless that one is rules.frag_ratio fainter.  The 8" keep out false detections and
+    the glare of bright stars, where `deep` does have rows; the 8 light radii keep out pieces of a big galaxy, around which `deep` fits
+    few sources.  Without a table `other`: True when `deep` names nothing and has no row within 15" of the transient, so that another
+    catalogue is asked."""
+    if deep is None or not len(deep):
+        return False
+    if other is None or not len(other):
+        sep = sky.separation(ra, dec, deep.ra.to_numpy(float), deep.dec.to_numpy(float))
+        return bool(sep.min() > 15 and dlr_vote(ra, dec, deep, z, rules=rules)[0] is None)
+    v, _ = dlr_vote(ra, dec, other, z, rules=rules)
+    if v is None:
+        return False
+    flux = other.flux_r.to_numpy(float)[int(np.argmin(sky.separation(v.ra, v.dec, other.ra.to_numpy(float), other.dec.to_numpy(float))))]
+    dx, dy = sky.offsets(v.ra, v.dec, deep.ra.to_numpy(float), deep.dec.to_numpy(float))
+    held = sky.ellipse_radius(dx, dy, deep.a.to_numpy(float), deep.q.to_numpy(float), deep.pa.to_numpy(float)) <= 8
+    held &= ~deep.is_star.astype(bool).to_numpy() & (deep.flux_r.to_numpy(float) * rules.frag_ratio > flux)
+    return bool(flux > 10 ** (0.4 * (22.5 - 21)) and np.hypot(dx, dy).min() > 8 and not held.any())
+
+
 def _source_light(r, d):
-    """Light per arcsec^2 of a catalogue source at elliptical radius d (half-light units): its Sersic index where fitted, else 1."""
-    typ = str(r["type"])
-    n = 4.0 if typ == "DEV" else r.sersic if typ == "SER" and r.sersic > 0 else 1.0
-    f = r.flux_r if np.isfinite(r.flux_r) and r.flux_r > 0 else np.nan
-    return float(sky.sersic_light(f, max(r.a, 0.6 if typ == "PSF" else 0.3), r.q, n, d))
+    """Light per arcsec^2 of a catalogue source (or of each source of a table) at elliptical radius d (half-light units): its Sersic
+    index where fitted, else 1."""
+    typ, n, f = np.asarray(r["type"]).astype(str), np.asarray(r["sersic"], float), np.asarray(r["flux_r"], float)
+    n = np.where(typ == "DEV", 4.0, np.where((typ == "SER") & (n > 0), n, 1.0))
+    a = np.maximum(np.asarray(r["a"], float), np.where(typ == "PSF", 0.6, 0.3))
+    return sky.sersic_light(np.where(f > 0, f, np.nan), a, np.asarray(r["q"], float), n, d)
 
 
 def _source_z_weight(r, z, z_err, specz, rules):
@@ -1336,7 +1445,7 @@ def _source_z_weight(r, z, z_err, specz, rules):
 
 
 def isophote_vote(ra, dec, big, voter="SGA", reach=1.5):
-    """Vote from a catalogue of large galaxies with ellipses: columns ra, dec, a_arcsec, q, pa_deg (optional z).
+    """Vote from a catalogue of large galaxies with ellipses: columns ra, dec, a_arcsec, q, pa_deg.  Position only.
 
     Essential below z of about .02, where image catalogues shred a galaxy into knots.
     """

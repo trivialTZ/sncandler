@@ -35,6 +35,7 @@ def ratio_upper(est,cov,critical):
 
     Order is numerator, denominator. The capped ratio is one for an empty
     denominator. Supports batches with leading dimensions of est and cov.
+    A row with a non-finite estimate or covariance gives nan.
     """
     x=np.asarray(est,float)
     c=np.asarray(cov,float)
@@ -51,7 +52,8 @@ def ratio_upper(est,cov,critical):
         accept=upper(t)>=0.
         lo=np.where(accept,t,lo)
         hi=np.where(accept,hi,t)
-    return np.where(weak,1.,hi)
+    bad=~(np.isfinite(x).all(-1)&np.isfinite(c).all((-2,-1)))      # comparisons with nan are False: hi would end at 0
+    return np.where(bad,np.nan,np.where(weak,1.,hi))
 
 
 def binary_floor(a,b):

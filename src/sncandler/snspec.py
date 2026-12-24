@@ -18,7 +18,8 @@ Methods (checks in docs/VALIDATION.md)
                    and the O2 B band dropped; the one pEW operator that matched a published table without an offset.
                    Windows: about those of Folatelli+13; Si II 6355 has
                    its own, with a trough-first endpoint search (a fast trough can sit inside the blue window).
-    si_doublet     one-doublet Gaussian ('gauss1', Childress/Burgaz/Harvey convention) and its two-doublet HVF test.
+    si_doublet     one-doublet Gaussian ('gauss1', Childress/Burgaz/Harvey convention) and its two-doublet HVF test, on pixels
+                   clear of Na I D (host and Milky Way): host sodium at 5893 A looks like silicon at 22,600 km/s.
     narrow_line, line_residual, matched_filter_ew, coadd, stack, bootstrap_stack
                    Na I D and 6283 A stacks: windows, observed
                    masks, quadratic sideband continuum, 0.015 noise floor, per-SN coadd, capped weights, SE = 1.10 x
@@ -30,7 +31,7 @@ Methods (checks in docs/VALIDATION.md)
 Lessons
   * Minimum and doublet-centroid velocities differ by a profile-dependent amount (median -49 km/s); published operators
     differ too (Burgaz+25 - Harvey+25 = +80 km/s on the same files).  Compare groups with both.
-  * Quoted errors are noise + method; repeat spectra scatter more.  Same-night ZTF DR2 pairs need floors: Si II 6355
+  * Quoted errors are noise + method; repeat spectra scatter more (v_err_tot at least).  Same-night ZTF DR2 pairs need floors: Si II 6355
     v ~ 300 km/s (v_err_rec uses 240 / 370), pEW 6355 ~ 12 A, pEW 5972 ~ 5 A (pew_err_rec).
   * Trust Si II 6355 velocities.  Si II 5972 / 4130 and O I minima scatter 300-500 km/s against published values; Ca II
     H&K and IR minima jump between high- and photospheric-velocity parts; the S II W has two troughs: pEW only.
@@ -47,10 +48,12 @@ Lessons
 from __future__ import annotations
 
 import re
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.ndimage import median_filter
 
 from .dustlaw import LAWS
 from .frames import air_to_vac, vac_to_air  # noqa: F401  (both are part of this module)
@@ -67,6 +70,10 @@ LINES = {"CaHK": (3945.28, (3500, 3800), (3900, 4000)), "Si4130": (4129.73, (390
          "Si6355": (6355.0, (5800, 6150), (6200, 6600)), "OI7774": (7773.37, (7100, 7450), (7600, 7950)),
          "CaNIR": (8578.75, (7600, 7950), (8200, 8800))}
 FLOOR_V = {"lowres": 240.0, "other": 370.0}       # Si II 6355 v_min, same-date repeat floors (136 ZTF DR2 pairs)
+CALIB_V = 100.0                                    # km/s between well-calibrated spectra of one SN at one phase (v_err_tot)
+PHASES = {"Si6355": (-20.0, 20.0)}                 # rest days from maximum in which the feature is that line (measure_line, phase)
+HVF_PHASE, HVF_DV = 5.0, (4000.0, 8000.0)          # no high-velocity test later than this phase; separation taken for silicon, km/s
+NA_D = (5889.95, 5895.92)                          # rest air A
 FLOOR_PEW = {"Si6355": 12.0, "Si5972": 5.0}       # same-night repeat floors, 162 ZTF DR2 pairs (docs/VALIDATION.md)
 NARROW = {"NaID": dict(lam0=5892.94, cont=((5842.0, 5868.0), (5910.0, 5944.0)), box=11.0, fwhm=6.0, doublet=(5889.95, 5895.92)),
           "DIB6283": dict(lam0=6283.84, cont=((6248.0, 6273.0), (6306.0, 6332.0)), box=7.0, fwhm=4.0),
@@ -81,29 +88,38 @@ PHASE_SLOPES = {("CaHK", "v"): ("ln", -0.0046, 0.0013), ("Si4130", "v"): ("ln", 
 _VAC = re.compile(r"(airorvac\s*[=:]\s*'?\s*vac|wavemed\s*[=:]\s*'?\s*vac|\bvacuum\s*[=:]\s*'?\s*(t|true|yes)\b|\bin\s+vacuum\b|vacuum\s+wavelength)", re.I)
 _AIR = re.compile(r"(airorvac\s*[=:]\s*'?\s*air|wavemed\s*[=:]\s*'?\s*air|ctype1\s*[=:]\s*'?\s*awav|em\.wl;obs\.atmos|\bin\s+air\b|air\s+wavelength)", re.I)
 _ERRN = ("ERR", "ERROR", "SIGMA", "FLUX_ERR", "IVAR", "VAR", "VARIANCE")
+_ERRCOL = re.compile(r"((f\w*?_?)?(ivar|var(iance)?|std(ev|dev)?|sig(ma)?|unc(ert(ainty)?)?|er(r(or)?)?s?)(\W.*|_.*)?|e_?flux)$", re.I)     # a text column's name
+_UNIT = {"nm": 10.0, "um": 1e4, "micron": 1e4, "m": 1e10}
 
 
 # ------------------------------------------------------------------ reading
 def _as_sigma(name, v):
-    n = str(name).upper()
-    return np.where(v > 0, np.abs(v) ** -0.5, np.nan) if n == "IVAR" else (np.sqrt(np.abs(v)) if n.startswith("VAR") else v)
+    """Column `name` as 1 sigma (inverse variance, variance or sigma by its name); nan where it is not positive: no known error."""
+    n, v = str(name).upper(), np.where(np.asarray(v, float) > 0, v, np.nan)
+    return v ** -0.5 if "IVAR" in n else np.sqrt(v) if "VAR" in n else v
 
 
 def _ascii(path):
-    hdr, rows, text = {}, [], []
+    """(rows x all columns, at least 3; header words; text; column names, [] unless the last line before the data has as many
+    words as the data have columns)."""
+    hdr, rows, text, names = {}, [], [], []
     for line in Path(path).read_text(errors="replace").splitlines():
         s = line.strip()
         try:
             if not s or s[0] in "#%!":
                 raise ValueError
-            p = re.split(r"[\s,;]+", s)
-            rows.append([float(x) for x in p[:3]] + [np.nan] * (3 - min(len(p), 3)))
+            p = re.split(r"[\s,;]+", s.strip(",; "))
+            rows.append([float(x) for x in p[:3]] + [np.nan if _num(x) is None else _num(x) for x in p[3:]])
+            if len(rows) == 1:
+                names = [x for x in re.split(r"[\s,;]+", next((t for t in reversed(text) if t), "").lstrip("#%!@")) if x]
+                names = names if len(names) == len(p) else []
         except ValueError:
             text.append(s)
             m = re.match(r"^[#%!@\s]*([A-Za-z][\w\-\[\]\.]*)\s*[:=]?\s+(.*)$", s)
             if m:
                 hdr.setdefault(m.group(1).upper(), m.group(2).strip())
-    return np.array(rows, float).reshape(-1, 3), hdr, "\n".join(text)
+    n = max([3, *map(len, rows)])
+    return np.array([r + [np.nan] * (n - len(r)) for r in rows], float).reshape(-1, n), hdr, "\n".join(text), names
 
 
 def _fits(path):
@@ -122,16 +138,21 @@ def _fits(path):
                 if not (wc and fc):
                     continue
                 w = np.asarray(d[wc], float).ravel()
-                w = 10 ** w if wc.upper() == "LOGLAM" else w * {"nm": 10.0, "um": 1e4}.get(str(hd.get(f"TUNIT{names.index(wc) + 1}", "")).lower(), 1.0)
+                w = 10 ** w if wc.upper() == "LOGLAM" else w * _UNIT.get(str(hd.get(f"TUNIT{names.index(wc) + 1}", "")).lower(), 1.0)
                 ec = next((cols[k] for k in _ERRN if k in cols), None)
                 e = _as_sigma(ec, np.asarray(d[ec], float).ravel()) if ec else np.full(w.size, np.nan)
                 return w, np.asarray(d[fc], float).ravel(), e, dict(hd), text, str(hd.get(f"TUNIT{names.index(fc) + 1}", hl[0].header.get("BUNIT", "")))
             if hd.get("CRVAL1") is None or hd.get("CDELT1", hd.get("CD1_1")) is None:
                 continue
             f = np.asarray(d, float).reshape(-1, np.shape(d)[-1])[0]          # multispec: first row is the spectrum
-            w = float(hd["CRVAL1"]) + float(hd.get("CDELT1", hd.get("CD1_1"))) * (np.arange(f.size) + 1.0 - float(hd.get("CRPIX1", 1.0)))
-            w = 10 ** w if int(hd.get("DC-FLAG", 0) or 0) == 1 or "LOG" in str(hd.get("CTYPE1", "")).upper() else w
-            w = w * {"nm": 10.0, "um": 1e4}.get(str(hd.get("CUNIT1", "")).strip().lower(), 1.0)
+            w0, log = float(hd["CRVAL1"]), "LOG" in str(hd.get("CTYPE1", "")).upper()
+            w = w0 + float(hd.get("CDELT1", hd.get("CD1_1"))) * (np.arange(f.size) + 1.0 - float(hd.get("CRPIX1", 1.0)))
+            if int(hd.get("DC-FLAG", 0) or 0) == 1 or (log and w0 < 5):     # IRAF and SDSS: the axis is log10 lambda
+                with np.errstate(over="ignore"):                           # a linear axis mislabelled as log: refused in read_spectrum
+                    w = 10 ** w
+            elif log:                                                      # the FITS standard's WAVE-LOG / AWAV-LOG (Greisen+06)
+                w = w0 * np.exp((w - w0) / w0)
+            w = w * _UNIT.get(str(hd.get("CUNIT1", "")).strip().lower(), 1.0)
             ex = [x for x in hl if x.name.upper() in _ERRN and x.data is not None and np.size(x.data) == f.size]
             e = _as_sigma(ex[0].name, np.asarray(ex[0].data, float).ravel()) if ex else np.full(f.size, np.nan)
             return w, f, e, dict(hd), text, str(hd.get("BUNIT", ""))
@@ -140,21 +161,27 @@ def _fits(path):
 
 def read_spectrum(path, medium=None, err_column=None):
     """One spectrum -> DataFrame(wave_obs, flux, err) sorted by wavelength, rows without a finite flux dropped; .attrs
-    holds format, medium ('air' | 'vacuum' | 'unknown') and its evidence, flux_unit, frame, z_file, mjd, notes, header.
+    holds format, medium ('air' | 'vacuum' | 'unknown') and its evidence, flux_unit, frame, z_file, mjd, err_source, notes, header.
 
-    FITS: tables (ESO Phase 3 in nm, SDSS loglam + ivar) and 1-D images with a linear or log WCS (an ERR / SIGMA / VARIANCE /
-    IVAR extension is used).  Text with 2-3 columns: ZTF DR2 lite, WISeREP, CfA / BSNIP .flm; CSP DR1 (rest-frame wavelengths,
+    FITS: tables (ESO Phase 3 in nm, SDSS loglam + ivar) and 1-D images with a linear, log10 or WAVE-LOG axis (an ERR / SIGMA /
+    VARIANCE / IVAR extension is used).  Text with 2-3 columns: ZTF DR2 lite, WISeREP, CfA / BSNIP .flm; CSP DR1 (rest-frame wavelengths,
     multiplied back by 1 + header z, kept in attrs['z_file']); SNfactory Twins (rest frame, at maximum, already dereddened by
     RBTL: colour removed); SUGAR (rest frame, absolute AB magnitudes -> F_lambda at 10 pc).
-    medium overrides the header.  A text file's third column is read as an error only where the release documents it
-    (Twins, SUGAR) or when err_column = 'sigma' / 'variance'.
+    medium overrides the header ('unknown' or None: the header decides).  A text column is read as an error where the release
+    documents it (Twins, SUGAR), where the line above the data names the columns and one is an error by name (variance, ivar, err,
+    flux_unc, std, ...; 4 % of 11,400 public files), or where err_column = 'sigma' / 'variance' says what the column so
+    named, else the third, holds.  Errors that are not positive become nan.  Runs of exact zeros (chip gaps, padded ends) are
+    kept and counted in notes; measure_line, narrow_line and synth_mag take them as missing.
     """
-    p, notes, frame, z_file = str(path), [], "observed", np.nan
+    if err_column not in (None, "sigma", "variance"):
+        raise ValueError("err_column must be 'sigma' or 'variance'")
+    p, notes, frame, z_file, src = str(path), [], "observed", np.nan, ""
+    medium = None if medium is None or str(medium).lower() in ("", "unknown") else str(medium).lower()
     if p.lower().endswith((".fits", ".fit", ".fts", ".fits.gz")):
         w, f, e, hdr, text, funit = _fits(p)
-        fmt = "fits"
+        fmt, src = "fits", "file" if np.isfinite(e).any() else ""
     else:
-        a, hdr, text = _ascii(p)
+        a, hdr, text, names = _ascii(p)
         w, f, e, fmt, funit = a[:, 0], a[:, 1], np.full(len(a), np.nan), "ascii", ""
         if "JDATE_OF_MAX" in hdr and "REDSHIFT" in hdr:
             z_file, fmt, frame, medium = float(hdr["REDSHIFT"]), "csp_dr1", "rest in file; x (1 + z_file)", medium or "air"
@@ -162,23 +189,36 @@ def read_spectrum(path, medium=None, err_column=None):
         elif "AB MAG" in hdr.get("UNITS", "").upper():
             fmt, frame, funit = "sugar", "rest (z = 0)", "erg/s/cm2/A at 10 pc"
             f = 10 ** (-0.4 * (a[:, 1] + 48.6)) * 2.99792458e18 / w ** 2
-            e = 0.4 * np.log(10) * f * a[:, 2]
+            e, src = 0.4 * np.log(10) * f * a[:, 2], "release"
         elif re.search(r"wavelength\s+flux\s+uncertainty", text, re.I):
-            fmt, frame, e = "snfactory_twins", "rest (z = 0)", a[:, 2]
+            fmt, frame, e, src = "snfactory_twins", "rest (z = 0)", a[:, 2], "release"
             notes.append("dereddened by RBTL and moved to maximum light: colour and dust are removed")
         elif np.isfinite(a[:, 2]).any():
-            e = {"sigma": a[:, 2], "variance": np.sqrt(np.abs(a[:, 2]))}.get(err_column, e)
-            notes += [] if err_column else ["third column ignored: meaning not documented (pass err_column to use it)"]
+            j = next((i for i, x in enumerate(names) if i > 1 and _ERRCOL.match(x)), None)
+            if err_column or j is not None:
+                e = _as_sigma(err_column or names[j], a[:, 2 if j is None else j])
+                src = "err_column" if err_column else f"header: column {j + 1} '{names[j]}'"
+            else:
+                notes.append("third column ignored: meaning not documented (pass err_column to use it)")
     if not np.isfinite(f).any():
         raise ValueError(f"{p}: no numeric spectrum rows")
     v, a_ = _VAC.search(text), _AIR.search(text)
-    med, ev = (str(medium).lower(), "given") if medium else (("vacuum", "header: " + v.group(0)) if v else (("air", "header: " + a_.group(0)) if a_ else ("unknown", "unstated")))
-    t = pd.DataFrame({"wave_obs": w, "flux": f, "err": e}).astype(float)
+    med, ev = ("vacuum", "header: " + v.group(0)) if v else (("air", "header: " + a_.group(0)) if a_ else ("unknown", "unstated"))
+    if medium:
+        notes += [f"given as {medium}, but the {ev}"] if med not in ("unknown", medium) else []
+        med, ev = medium, "given"
+    if n := int(_filled(f).sum()):
+        notes.append(f"{n} pixels in runs of 3 or more exact zeros: missing data, not flux")
+    t = pd.DataFrame({"wave_obs": w, "flux": f, "err": np.where(np.asarray(e, float) > 0, e, np.nan)}).astype(float)
     n0 = len(t)
     t = t[np.isfinite(t.wave_obs) & np.isfinite(t.flux)].sort_values("wave_obs", kind="stable").drop_duplicates("wave_obs").reset_index(drop=True)
+    if not len(t):
+        raise ValueError(f"{p}: no finite wavelength")
     mjd = next((x for k in ("MJD", "MJD-OBS", "MJD_OBS", "MJD_MEAN") if k in hdr and (x := _num(hdr[k])) is not None), np.nan)
+    if fmt == "csp_dr1" and (jd := _num(hdr.get("JDATE_OF_OBSERVATION", ""))) is not None:
+        mjd = jd - 2400000.5
     t.attrs = dict(path=p, format=fmt, medium=med, medium_evidence=ev[:80], wave_unit="Angstrom", flux_unit=funit or "unknown", frame=frame,
-                   z_file=z_file, mjd=mjd, rows_dropped=n0 - len(t), notes=notes, header={k: str(x)[:200] for k, x in list(hdr.items())[:300]})
+                   z_file=z_file, mjd=mjd, err_source=src, rows_dropped=n0 - len(t), notes=notes, header={k: str(x)[:200] for k, x in list(hdr.items())[:300]})
     return t
 
 
@@ -188,6 +228,20 @@ def _num(x):
         return v if np.isfinite(v) else None
     except (ValueError, IndexError):
         return None
+
+
+def _filled(f, n=3):
+    """True in runs of n or more exact zeros: how archives store chip gaps and padded ends, not a measured flux."""
+    d = np.flatnonzero(np.diff(np.r_[False, np.asarray(f, float) == 0, False].astype(int)))
+    out = np.zeros(np.size(f), bool)
+    for a, b in zip(d[::2], d[1::2]):
+        out[a:b] = b - a >= n
+    return out
+
+
+def _medium(medium, wave):
+    """The medium given; else the one a table column carries (read_spectrum's attrs['medium'], which pandas hands on); else air."""
+    return str(medium if medium is not None else getattr(wave, "attrs", {}).get("medium", "air")).lower()
 
 
 # ------------------------------------------------------------------ frames, dust, resampling, smoothing, masks
@@ -311,30 +365,51 @@ def _prep(wave, flux, err, z, medium, lo, hi, bin_kms, res_kms):
     return x, f, sig, clip
 
 
-def measure_line(wave, flux, err=None, z=0.0, line="Si6355", medium="air", res_kms=None, z_err=0.0, n_mc=200, seed=0, doublet=True):
+def measure_line(wave, flux, err=None, z=0.0, line="Si6355", medium=None, res_kms=None, z_err=0.0, n_mc=200, seed=0, doublet=True, phase=None):
     """Velocity at the absorption minimum and pseudo-equivalent width of one broad feature (a key of LINES).
 
     wave observed A, z heliocentric, res_kms the instrument FWHM (sets the pEW anchor smoothing; default 600, flagged).
-    Returns a dict: v, v_err (Monte Carlo 1.4826 MAD + c z_err / (1 + z)), v_err_rec (Si II 6355: + repeat floor), pew,
-    pew_err (Monte Carlo SD), pew_err_rec (+ repeat floor, Si II only), pew_ul (max(pew, 0) + 3 sigma), depth, lam_min,
-    lam_blue, lam_red (rest), snr (per pixel), flags, reason.  reason says why v is nan ('' when usable): no_coverage,
-    too_few_pixels, endpoint_missing, nonpositive_continuum (pEW nan too), no_feature (depth below 3 sigma: pEW kept with its
-    upper limit), min_at_edge (often an HVF blend or a wrong z).  Si II 6355 adds v_gauss1, v_gauss1_err, hvf, v_hvf, dbic.
+    medium None: the one a read_spectrum column carries, else air.  phase: rest-frame days from maximum, if known.
+    Returns a dict: v, v_err (Monte Carlo 1.4826 MAD + c z_err / (1 + z)), v_err_tot (+ 100 km/s of calibration), v_err_rec
+    (Si II 6355: + repeat floor), pew, pew_err (Monte Carlo SD), pew_err_rec (+ repeat floor, Si II only), pew_ul (max(pew, 0)
+    + 3 sigma), depth, lam_min, lam_blue, lam_red (rest), snr (per pixel), v_raw (the minimum found, whatever reason says: to
+    look at, not to use), flags, reason.  reason says why v is nan ('' when usable): no_coverage, too_few_pixels,
+    endpoint_missing, nonpositive_continuum (pEW nan too), no_feature (depth below 3 sigma: pEW kept with its upper limit),
+    min_at_edge (often an HVF blend or a wrong z), gap_at_minimum, and for Si II 6355 unstable_minimum (mc_unstable, and the
+    doublet fit fails or differs by > 2000 km/s) and phase_outside_range.  Si II 6355 adds v_gauss1, v_gauss1_err, hvf,
+    v_hvf, v_far (flag far_component; see si_doublet), dbic (nan: no high-velocity test was made; with phase given none is made
+    after +5 d, where such silicon is gone: without it 7 % of public slit spectra later than +6 d still get a false hvf).
+    unstable_minimum is not random in phase: in public slit spectra it takes 9 % of the velocities before -8 d, where the feature
+    is often shallow or double, and 2 % from -8 to +10 d.  For a complete early sample look at v_raw and the spectrum.
+
+    v_err is the noise of ONE spectrum (its 68 % coverage was checked on SYNTHETIC noise): never a weight between spectra.
+    Two spectra of one SN differ by more: SN 2011fe from five instruments against a sixth, rms 130 km/s, 3.8 x v_err and
+    1.2 x v_err_tot.  v_err_tot is the least for well-calibrated slit or IFU spectra, v_err_rec is for a mixed archive.
+    Phases: Si II 6355 is a photospheric velocity from about -15 to +20 d.  Later the region is a blend of other lines
+    (public slit spectra: median 9,800 km/s at +15 to +25 d, 11,600 at +30 to +45 d, 44 % of them unstable): with phase
+    given v is nan outside -20 to +20 d, without it nothing warns.
+    Missing data: pixels with nan flux or an error that is not positive, and runs of 3 or more exact zeros.  A step wider than
+    3 pixels and 20 A inside the feature gives the flag gap_in_feature; v is nan where the minimum is in it or within 10 A.
     """
     lam0, bwin, rwin = LINES[line]
     vlo, vhi = (6000.0, 21000.0) if line == "Si6355" else (2000.0, 30000.0)
     out = dict(line=line, v=np.nan, v_err=np.nan, v_err_rec=np.nan, pew=np.nan, pew_err=np.nan, pew_err_rec=np.nan, pew_ul=np.nan,
-               depth=np.nan, lam_min=np.nan, lam_blue=np.nan, lam_red=np.nan, snr=np.nan, flags="", reason="")
-    flags = ([] if str(medium).lower()[:3] in ("air", "vac") else ["medium_assumed_air"]) + ([] if res_kms else ["res_default"])
+               depth=np.nan, lam_min=np.nan, lam_blue=np.nan, lam_red=np.nan, snr=np.nan, v_err_tot=np.nan, v_raw=np.nan, flags="", reason="")
+    medium = _medium(medium, wave)
+    flags = ([] if medium[:3] in ("air", "vac") else ["medium_assumed_air"]) + ([] if res_kms else ["res_default"])
     res0 = float(res_kms or 600.0)
-    lr = rest_wave(np.asarray(wave, float), z, medium)
+    phase = np.nan if phase is None else float(phase)
+    wave, flux, err = np.asarray(wave, float), np.asarray(flux, float), None if err is None or not (np.asarray(err, float) > 0).any() else np.asarray(err, float)
+    seen = np.isfinite(wave) & np.isfinite(flux) & ~_filled(flux) & (True if err is None else err > 0)
+    wave, flux, err = wave[seen], flux[seen], None if err is None else err[seen]
+    lr = rest_wave(wave, z, medium)
     p = _prep(wave, flux, err, z, medium, bwin[0] - 60, rwin[1] + 60, 0.7 * max(1500.0, res0) / 8, res0) if (
-        np.nanmin(lr) <= bwin[0] and np.nanmax(lr) >= rwin[1]) else "no_coverage"
+        lr.size and lr.min() <= bwin[0] and lr.max() >= rwin[1]) else "no_coverage"
     if not isinstance(p, tuple):
         return {**out, "reason": p or "too_few_pixels", "flags": p or "too_few_pixels"}
     x, f, sig, clip = p
     pix = float(np.median(np.diff(x)))
-    wn = np.asarray(wave, float)[(lr >= bwin[0]) & (lr <= rwin[1])]
+    wn = wave[(lr >= bwin[0]) & (lr <= rwin[1])]
     pix_obs = float(np.median(np.diff(wn))) if wn.size > 2 else np.inf          # native observed-frame A
     res = max(res0, 2 * pix)
     s_v, s_a = max(3500.0, 4 * pix), max(1500.0, res, 2.5 * pix)
@@ -389,22 +464,38 @@ def measure_line(wave, flux, err=None, z=0.0, line="Si6355", medium="air", res_k
         out.update(pew_ul=max(out["pew"], 0.0) + 3 * out["pew_err"], pew_err_rec=float(np.hypot(out["pew_err"], FLOOR_PEW.get(line, np.nan))))
         vv = np.array([d["v"] for d in ok])
         out["v_err"] = float(np.hypot(1.4826 * np.median(np.abs(vv - np.median(vv))), C_KMS * z_err / (1 + z))) if lam0 else np.nan
-    flags += ["mc_unstable"] if len(ok) < 0.8 * n_mc or (lam0 and np.mean(np.abs(np.array([d["v"] for d in ok]) - r0["v"]) < 1000) < 0.8) else []
+    unstable = bool(len(ok) < 0.8 * n_mc or (lam0 and np.mean(np.abs(np.array([d["v"] for d in ok]) - r0["v"]) < 1000) < 0.8))
+    flags += ["mc_unstable"] if unstable else []
     flags += ["weak"] if out["pew"] < 3 * out["pew_err"] else []
     shallow = r0["depth"] < max(3 * sig_c / clev, 0.03)
     bad = ("no_feature" if shallow else ("min_at_edge" if r0["edge"] else "")) if lam0 else "blend_no_velocity"
     for k, (a, b) in (("B", TELLURIC["O2_B"]), ("A", TELLURIC["O2_A"])):                # O2 gamma is too weak to matter here
         flags += ["telluric_trough_" + k] if lam0 and _lam(r0["v"] + 1500, lam0) * (1 + z) <= b and _lam(r0["v"] - 1500, lam0) * (1 + z) >= a else []
+    far = np.diff(lr) > max(3 * float(np.median(np.diff(lr[(lr >= bwin[0]) & (lr <= rwin[1])]))), 20.0)       # steps over missing pixels
+    a, b = lr[:-1][far], lr[1:][far]
+    flags += ["gap_in_feature"] if np.any((b > out["lam_blue"]) & (a < out["lam_red"])) else []
+    if lam0 and not bad and np.any((a - 10 < r0["lmin"]) & (b + 10 > r0["lmin"])):
+        bad = "gap_at_minimum"
+    if line == "Si6355" and not shallow and (doublet or unstable):
+        # the host's and the Milky Way's Na I D sit where a fast component would: 5893 A rest is 22,600 km/s
+        lx, na = np.exp(x / C_KMS), 10 + 0.5 * 5893 * res0 / C_KMS
+        sel = keep & (x >= xg[r0["ib"]]) & (x <= xg[r0["ir"]]) & ~np.any([(lx > NA_D[0] / q - na) & (lx < NA_D[1] / q + na) for q in (1.0, 1 + z)], axis=0)
+        cp = np.interp(x[sel], xg, r0["cont"])
+        g1 = si_doublet(lx[sel], f[sel] / cp, cp / sig[sel], res, r0["v"], r0["depth"], two=doublet and pix_obs <= 10 and out["snr"] >= 8 and not phase > HVF_PHASE)
+        if doublet:
+            out.update(g1)
+            flags += ["hvf_detected"] if out["hvf"] else ["far_component"] if np.isfinite(out["v_far"]) else []
+        if unstable and not bad and not abs(r0["v"] - g1["v_gauss1"]) <= 2000:
+            bad = "unstable_minimum"
+    a, b = PHASES.get(line, (-np.inf, np.inf))
+    if not bad and (phase < a or phase > b):                                    # nan (unknown) passes
+        bad = "phase_outside_range"
+    if lam0:
+        out.update(v_raw=r0["v"], v_err_tot=float(np.hypot(out["v_err"], CALIB_V)))
     if lam0 and not bad:
         out["v"] = r0["v"]
         if line == "Si6355":
             out["v_err_rec"] = float(np.hypot(out["v_err"], FLOOR_V["lowres" if res >= 2000 or pix_obs > 15 else "other"]))
-    if line == "Si6355" and doublet and not shallow:
-        sel = keep & (x >= xg[r0["ib"]]) & (x <= xg[r0["ir"]])
-        cp = np.interp(x[sel], xg, r0["cont"])
-        out.update(si_doublet(np.exp(x[sel] / C_KMS), f[sel] / cp, cp / sig[sel], res, r0["v"], r0["depth"],
-                              two=pix_obs <= 10 and out["snr"] >= 8))
-        flags += ["hvf_detected"] if out["hvf"] else []
     return {**out, "flags": ";".join(flags + ([bad] if bad else [])), "reason": bad if lam0 else ""}
 
 
@@ -423,10 +514,14 @@ def si_doublet(lam, yn, w, res_kms, v0, depth, two=True):
 
     v_gauss1: one doublet (shared velocity, width, depth); error from the Jacobian scaled by reduced chi2 if > 1 (add
     ~170-190 km/s for instrument scatter); nan at a parameter bound.  hvf: a second, faster doublet is kept only if dBIC > 10
-    after rescaling the noise to reduced chi2 >= 1, dv >= 4000 km/s, v_pv > 9000 km/s and its depth >= .05 and > 3 sigma
-    (Harvey+25 rules; 59 % of their HVFs found, 2.6 % false).  Only tried for pixels <= 10 A and S/N >= 8 (never SEDm)."""
+    after rescaling the noise to reduced chi2 >= 1, dv 4000 to 8000 km/s, v_pv > 9000 km/s and its depth >= .05 and > 3 sigma
+    (close to the rules of Harvey+25).  On 312 of their spectra, all before maximum, this finds 47 of their 81 fast components
+    and 4 in the other 231: hvf False is no proof that there is none.  v_far: the velocity of a second component that passes
+    everything but lies more than 8000 km/s away; hvf stays False.  Among 262 public slit spectra later than +6 d, where fast
+    silicon is gone, 29 have one, so it is most often another line or a bend of the continuum; two weeks before maximum it can be
+    real detached silicon: look at the spectrum.  Only tried for pixels <= 10 A and S/N >= 8 (never SEDm)."""
     from scipy.optimize import least_squares
-    rs, n, out = res_kms / 2.3548, len(lam), dict(v_gauss1=np.nan, v_gauss1_err=np.nan, hvf=False, v_hvf=np.nan, dbic=np.nan)
+    rs, n, out = res_kms / 2.3548, len(lam), dict(v_gauss1=np.nan, v_gauss1_err=np.nan, hvf=False, v_hvf=np.nan, dbic=np.nan, v_far=np.nan)
     if n < 8:
         return out
     lo, hi = [5000.0, 400.0, 0.0], [25000.0, 9000.0, 1.5]
@@ -451,8 +546,10 @@ def si_doublet(lam, yn, w, res_kms, v0, depth, two=True):
         e_hv = float(np.sqrt(np.linalg.inv(f2.jac.T @ f2.jac)[5, 5] * s2))
     except np.linalg.LinAlgError:
         e_hv = np.nan
-    out["hvf"] = bool(out["dbic"] > 10 and p[3] >= 4000 and p[0] > 9000 and p[5] >= .05 and p[5] > 3 * e_hv)
-    out["v_hvf"] = float(p[0] + p[3]) if out["hvf"] else np.nan
+    second = bool(out["dbic"] > 10 and p[3] >= HVF_DV[0] and p[0] > 9000 and p[5] >= .05 and p[5] > 3 * e_hv)
+    out["hvf"] = second and bool(p[3] <= HVF_DV[1])
+    if second:
+        out["v_hvf" if out["hvf"] else "v_far"] = float(p[0] + p[3])
     return out
 
 
@@ -460,6 +557,8 @@ def phase_correct(value, err, phase, line, quantity="v", max_phase=5.0):
     """Move a velocity ('v') or pEW ('pew') from rest-frame `phase` days to maximum with the population slope in PHASE_SLOPES;
     the slope's error is added -> (value, err, reason).  Beyond +-max_phase it returns nan: the slopes are not calibrated
     there.  One slope for every SN: an individual SN can differ."""
+    if not np.isfinite(phase):
+        return np.nan, np.nan, "no_phase"
     if abs(phase) > max_phase or (line, quantity) not in PHASE_SLOPES:
         return np.nan, np.nan, "outside_calibrated_phase" if abs(phase) > max_phase else "no_slope"
     kind, b, se = PHASE_SLOPES[(line, quantity)]
@@ -476,6 +575,7 @@ def _narrow(wave, flux, err, z, line, medium, res_kms):
     L = NARROW[line]
     lo, hi = L["cont"][0][0] - 4, L["cont"][-1][1] + 4
     w, f = np.asarray(wave, float), np.asarray(flux, float)
+    f = np.where(_filled(f), np.nan, f)
     e, lr = (np.zeros_like(f) if err is None else np.nan_to_num(np.asarray(err, float))), rest_wave(w, z, medium)
     if lr.min() > lo or lr.max() < hi:
         return "no_coverage"
@@ -485,6 +585,9 @@ def _narrow(wave, flux, err, z, line, medium, res_kms):
     inbox = np.abs(lr - L["lam0"]) <= L["box"]
     if (inbox & ~good & np.isfinite(f)).any():
         return "masked_in_window"
+    a, b = lr[np.isfinite(f) & win][:-1], lr[np.isfinite(f) & win][1:]              # steps between the pixels of this window
+    if a.size and np.any((b - a > 3.5 * np.median(b - a)) & (b > L["lam0"] - L["box"]) & (a < L["lam0"] + L["box"])):
+        return "missing_in_window"
     sides = [good & (lr >= a) & (lr <= b) for a, b in L["cont"]]
     mc, x = np.any(sides, axis=0), lr - L["lam0"]
     if sides[0].sum() < 3 or sides[-1].sum() < 3 or (inbox & good).sum() < 2:
@@ -505,17 +608,17 @@ def _narrow(wave, flux, err, z, line, medium, res_kms):
     return dict(lr=lr[good], r=rr[good], f=f[good], C=C[good], sig=np.maximum(e[good] / C[good], max(s_sb, 0.015)), mc=mc[good], x=x[good], snr=snr, R=R)
 
 
-def narrow_line(wave, flux, err=None, z=0.0, line="NaID", medium="air", res_kms=None, n_mc=200, seed=0):
+def narrow_line(wave, flux, err=None, z=0.0, line="NaID", medium=None, res_kms=None, n_mc=200, seed=0):
     """Equivalent width of a narrow line at redshift z (a key of NARROW): boxcar +-box A with exact pixel overlaps.
 
     Returns ew, ew_err (Monte Carlo SD, continuum refitted each draw), ew_lim (3 sigma detection limit), upper (max(ew, 0) +
     3 sigma), detected, snr, R_eff, flags, reason.  Reasons: no_coverage, masked_in_window (sky, Milky Way Na I D at z ~ 0,
-    telluric O2 in the box), bad_continuum, low_snr (sideband S/N < 4), low_res (R_eff < 500).  Kept flags: snr_below_10,
-    res_below_1000, res_from_pixels (no res_kms: the pixel step only bounds R, and resampled files look sharper than they
-    are).  The window sits at z: a line-of-sight velocity at the SN site can move the line out of it.
+    telluric O2 in the box), missing_in_window (3 or more pixels in a row absent, nan or zero-filled in the box), bad_continuum,
+    low_snr (sideband S/N < 4), low_res (R_eff < 500).  Kept flags: snr_below_10, res_below_1000, res_from_pixels (no res_kms:
+    the pixel step only bounds R, and resampled files look sharper than they are).  The window sits at z: a line-of-sight velocity at the SN site can move the line out of it.
     """
     out = dict(line=line, ew=np.nan, ew_err=np.nan, ew_lim=np.nan, upper=np.nan, detected=False, snr=np.nan, R_eff=np.nan, flags="", reason="")
-    d = _narrow(wave, flux, err, z, line, medium, res_kms)
+    d = _narrow(wave, flux, err, z, line, _medium(medium, wave), res_kms)
     if isinstance(d, str):
         return {**out, "reason": d, "flags": d}
     L = NARROW[line]
@@ -532,13 +635,13 @@ def narrow_line(wave, flux, err=None, z=0.0, line="NaID", medium="air", res_kms=
             "R_eff": d["R"], "flags": ";".join(flags)}
 
 
-def line_residual(wave, flux, err=None, z=0.0, line="NaID", medium="air", step=0.5):
+def line_residual(wave, flux, err=None, z=0.0, line="NaID", medium=None, step=0.5):
     """r = 1 - F/C and its inverse variance on a uniform rest grid (step A), for stacking -> (grid, r, ivar, snr).  Grid points
     are filled only between valid pixels <= 6 A apart; ivar is divided by max(native step / step, 1).
     A failed spectrum gives r all nan and snr nan (see narrow_line for the reasons)."""
     L = NARROW[line]
     g = np.arange(L["cont"][0][0] - 4, L["cont"][-1][1] + 4 + 1e-6, step)
-    d = _narrow(wave, flux, err, z, line, medium, None)
+    d = _narrow(wave, flux, err, z, line, _medium(medium, wave), None)
     if isinstance(d, str):
         return g, np.full(g.size, np.nan), np.zeros(g.size), np.nan
     k = np.searchsorted(d["lr"], g)
@@ -550,8 +653,11 @@ def line_residual(wave, flux, err=None, z=0.0, line="NaID", medium="air", step=0
 
 def matched_filter_ew(grid, r, var, line="NaID", fwhm_A=3.0):
     """EW of a stacked residual after removing its sideband baseline: matched filter (Na I D: Gaussians at D2 and D1, 1.4 : 1,
-    sigma = max(FWHM / 2.355, 1.2 A); others: one Gaussian of FWHM sqrt(intrinsic^2 + fwhm_A^2)) and a boxcar; analytic SEs.
-    fwhm_A: the stack's weighted instrumental FWHM (stack returns the weights); too narrow a filter biases the EW."""
+    sigma = max(FWHM / 2.355, 1.2 A); others: one Gaussian of FWHM sqrt(intrinsic^2 + fwhm_A^2)) and a boxcar.
+    fwhm_A: the stack's weighted instrumental FWHM (stack returns the weights); too narrow a filter biases the EW.
+    se_mf, se_box: analytic, from var through the line window, the side-band baseline and the quadratic side-band continuum
+    that _narrow divided by (SYNTHETIC pull SD 1.1-1.2 for pixels of 1 to 4 A).  *_noise: the line window alone, as if the
+    continuum were known, 1.6 (filter) and 1.9 (boxcar) times smaller."""
     L, g = NARROW[line], np.asarray(grid, float)
     ok = np.isfinite(r) & np.isfinite(var) & (var > 0)
     s = max(fwhm_A / 2.35482, 1.2) if "doublet" in L else np.hypot(L["fwhm"], fwhm_A) / 2.35482
@@ -562,8 +668,19 @@ def matched_filter_ew(grid, r, var, line="NaID", fwhm_A=3.0):
     ra = r - (np.average(r[mc], weights=1 / var[mc]) if mc.sum() >= 6 else 0.0)
     m, b = ok & (np.abs(g - L["lam0"]) <= L["box"] + 3), ok & (np.abs(g - L["lam0"]) <= L["box"])
     den = np.sum(prof[m] ** 2 / var[m])
-    return dict(ew_mf=float(np.sum(prof[m] * ra[m] / var[m]) / den) if den > 0 else np.nan, se_mf=den ** -0.5 if den > 0 else np.nan,
-                ew_box=float(np.sum(ra[b]) * step) if b.sum() >= 4 else np.nan, se_box=float(np.sqrt(np.sum(var[b])) * step) if b.sum() >= 4 else np.nan)
+    X = np.vander((g - L["lam0"]) / 50.0, 3)
+
+    def se(c):                                               # error of sum(c r): c, less what the continuum fitted to mc takes along
+        if mc.sum() < 6:
+            return np.nan
+        c = c.copy()
+        c[mc] -= np.sum(c) / np.sum(1 / var[mc]) / var[mc]
+        c[mc] -= np.linalg.pinv(X[mc]).T @ (X.T @ c)
+        return float(np.sqrt(np.sum(c[ok] ** 2 * var[ok])))
+    cm, cb = np.where(m, prof / np.where(ok, var, 1) / (den or 1), 0.0), np.where(b, step, 0.0)
+    out = dict(ew_mf=float(cm[m] @ ra[m]), se_mf=se(cm), se_mf_noise=float(den ** -0.5)) if den > 0 else dict.fromkeys(("ew_mf", "se_mf", "se_mf_noise"), np.nan)
+    return out | (dict(ew_box=float(np.sum(ra[b]) * step), se_box=se(cb), se_box_noise=float(np.sqrt(np.sum(var[b])) * step)) if b.sum() >= 4
+                  else dict.fromkeys(("ew_box", "se_box", "se_box_noise"), np.nan))
 
 
 # ------------------------------------------------------------------ stacks and group differences
@@ -602,22 +719,27 @@ def stack(R, IV, weights=None, cap=0.15, clip=4.0, floor=0.03):
 
 def _host_counts(host_id, n_boot, rng):
     h, inv = np.unique(np.asarray(host_id), return_inverse=True)
+    if h.size < 5:
+        warnings.warn(f"{h.size} distinct host{'s' * (h.size != 1)}: " + ("the scatter between hosts cannot be estimated" if h.size < 2 else
+                      "a bootstrap over so few underestimates the error"), stacklevel=3)
     return rng.multinomial(h.size, np.full(h.size, 1 / h.size), size=n_boot)[:, inv].astype(float)
 
 
 def bootstrap_stack(R, IV, host_id, stat, n_boot=2000, seed=0, **kw):
     """stat(mean, var) -> value or (value, analytic SE), on the stack of SN rows; hosts resampled (two SNe in one host move
-    together).  -> (value, se, draws), se = 1.10 x max(bootstrap SD, analytic SE)."""
+    together).  -> (value, se, draws), se = 1.10 x max(bootstrap SD, analytic SE).  Fewer than 5 hosts give a warning; with one
+    host there is no bootstrap error: se is 1.10 x the analytic one (noise only), nan if stat returns none."""
     s = stat(*stack(R, IV, **kw)[:2])
     v, a = s if isinstance(s, tuple) else (s, np.nan)
     d = np.array([np.ravel(stat(*stack(R, IV, weights=w, **kw)[:2]))[0] for w in _host_counts(host_id, n_boot, np.random.default_rng(seed))])
-    return v, 1.10 * float(np.nanmax([np.nanstd(d, ddof=1), a])), d
+    b = np.nanstd(d, ddof=1) if np.unique(np.asarray(host_id)).size > 1 else np.nan
+    return v, 1.10 * float(np.fmax(b, a)), d
 
 
 def group_difference(R, IV, in_a, host_id, n_boot=1000, seed=0, magnitudes=True, **kw):
     """Stack of group A minus stack of group B (SN rows on one grid, normalised alike, e.g. by the mean flux in 4450-7300 A).
     magnitudes: -2.5 log10(A / B), else A - B.  Hosts are resampled within each group.  -> dict(diff, se, draws, n_a, n_b),
-    se = 1.10 x max(bootstrap SD, analytic) per pixel.  Normalising by a band makes the difference zero there by design."""
+    se = 1.10 x max(bootstrap SD, analytic) per pixel; a group of fewer than 5 hosts gives a warning.  Normalising by a band makes the difference zero there by design."""
     a, host_id = np.asarray(in_a, bool), np.asarray(host_id)
     f = (lambda x, y: -2.5 * np.log10(x / y)) if magnitudes else (lambda x, y: x - y)
     (ma, va, _), (mb, vb, _) = stack(R[a], IV[a], **kw), stack(R[~a], IV[~a], **kw)
@@ -666,19 +788,29 @@ def _band(band):
     return np.asarray(b.wave, float), np.asarray(b.trans, float)
 
 
-def synth_mag(wave, flux, band, err=None):
+def synth_mag(wave, flux, band, err=None, max_gap=0.01):
     """Photon-counting AB magnitude -2.5 log10(int F T lam dlam / int (c / lam^2) T lam dlam) - 48.60 -> (mag, err, reason).
     band: (wave, throughput), a filter file of this package (e.g. 'sdss2010-g') or an sncosmo name.  F_lambda in erg/s/cm2/A
     gives AB magnitudes; other units shift every band equally (colours unaffected).  Integrated on filter + spectrum
-    nodes; the spectrum must cover the band down to 0.1 % of peak throughput.  err: pixels taken as independent."""
+    nodes; the spectrum must cover the band down to 0.1 % of peak throughput.  Steps more than 5 times wider than those around
+    them are missing data: where they hold more than max_gap of the band's photon weight the magnitude is nan ('gap_in_band';
+    raise max_gap to accept a straight line across, e.g. over a removed telluric band).  Runs of 3 or more exact zeros are
+    missing data too (chip gaps, padded ends), also in a model spectrum.
+    err: pixels taken as independent.  Pixels without a positive error take that of their neighbours while they hold no more
+    than max_gap of the weight; with more of them the error is nan, never 0."""
     bw, bt = _band(band)
     w, f = np.asarray(wave, float), np.asarray(flux, float)
-    k = np.isfinite(f)
+    k = np.isfinite(f) & ~_filled(f)
     edge = bw[bt > 1e-3 * bt.max()]
-    if w[k].min() > edge[0] or w[k].max() < edge[-1]:
+    if not k.any() or w[k].min() > edge[0] or w[k].max() < edge[-1]:
         return np.nan, np.nan, "band_not_covered"
     g = np.unique(np.r_[bw, w[k][(w[k] >= bw[0]) & (w[k] <= bw[-1])]])
     T = np.interp(g, bw, bt) * g
+    d = np.diff(w[k])
+    wide = np.flatnonzero(d > 5 * median_filter(d, 21, mode="nearest"))
+    cum = np.r_[0.0, np.cumsum(0.5 * (T[1:] + T[:-1]) * np.diff(g))]
+    if np.sum(np.interp(w[k][wide + 1], g, cum) - np.interp(w[k][wide], g, cum)) > max_gap * cum[-1]:
+        return np.nan, np.nan, "gap_in_band"
     num = np.trapezoid(np.interp(g, w[k], f[k]) * T, g)
     if not num > 0:
         return np.nan, np.nan, "nonpositive_flux"
@@ -686,11 +818,15 @@ def synth_mag(wave, flux, band, err=None):
     if err is None:
         return m, np.nan, ""
     lo, hi = _edges(w[k])
-    wt = np.interp(w[k], bw, bt, left=0, right=0) * w[k] * (hi - lo)
-    return m, float(1.0857362 * np.sqrt(np.nansum((wt * np.asarray(err, float)[k]) ** 2)) / np.sum(wt * f[k])), ""
+    wt, e = np.interp(w[k], bw, bt, left=0, right=0) * w[k] * (hi - lo), np.asarray(err, float)[k]
+    known = np.isfinite(e) & (e > 0)
+    if np.sum(wt[~known]) > max_gap * np.sum(wt):
+        return m, np.nan, ""
+    e = np.interp(w[k], w[k][known], e[known])                 # a stray pixel without an error gets that of its neighbours
+    return m, float(1.0857362 * np.sqrt(np.sum((wt * e) ** 2)) / np.sum(wt * f[k])), ""
 
 
-def synth_color(wave, flux, band1, band2, err=None):
+def synth_color(wave, flux, band1, band2, err=None, max_gap=0.01):
     """band1 - band2 from one spectrum -> (colour, err, reason); errors added as independent (exact for disjoint bands)."""
-    a, b = synth_mag(wave, flux, band1, err), synth_mag(wave, flux, band2, err)
+    a, b = synth_mag(wave, flux, band1, err, max_gap), synth_mag(wave, flux, band2, err, max_gap)
     return a[0] - b[0], float(np.hypot(a[1], b[1])), a[2] or b[2]

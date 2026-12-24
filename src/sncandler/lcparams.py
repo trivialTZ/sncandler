@@ -126,7 +126,8 @@ def _q(x):
 def anchor(mjd, flux, err, snr=5.0):
     """MJD of the brightest point with S/N >= snr (a starting reference, not a maximum); nan if none."""
     f, e = np.asarray(flux, float), np.asarray(err, float)
-    k = f / e >= snr
+    with np.errstate(divide="ignore", invalid="ignore"):
+        k = (e > 0) & (f / e >= snr)
     return float(np.asarray(mjd, float)[k][np.argmax(f[k])]) if k.any() else np.nan
 
 
@@ -199,9 +200,12 @@ def colour(blue, red, z_hel=0.0, t_ref=None, phases=(0.0, 5.0, 15.0, 20.0, 30.0)
     blue, red: (mjd, flux, err, zp).  Returns dict(peak=peak(blue), phases, colour, colour_err, cov, ok, reason).
     colour = (zp_b - zp_r) - 2.5 log10(F_b / F_r): AB only if both zero points are AB.  Each blue draw finds its own
     maximum (+-8 d); a phase with fewer than 84 % of draws positive in both bands is nan ('nonpositive_draws').
+    Any number of phases, before the maximum too: SYNTHETIC, 40 repeats, the error at -12..+15 d is 1.0-1.7 times the scatter.
+    Rows with a flux or error that is not finite, or an error <= 0, are left out.  reason names the band that could not be fitted.
     """
     (mb, fb, eb), (mr, fr, er) = (np.asarray(v, float) for v in blue[:3]), (np.asarray(v, float) for v in red[:3])
     zb, zr = blue[3], red[3]
+    (mb, fb, eb), (mr, fr, er) = ((t[k], f[k], e[k]) for t, f, e in ((mb, fb, eb), (mr, fr, er)) for k in [np.isfinite(t) & np.isfinite(f) & np.isfinite(e) & (e > 0)])
     t_ref = anchor(mb, fb, eb) if t_ref is None else t_ref
     pk = peak(mb, fb, eb, z_hel, t_ref, (15.0,), **kw)
     ph = np.asarray(phases, float)
@@ -212,12 +216,16 @@ def colour(blue, red, z_hel=0.0, t_ref=None, phases=(0.0, 5.0, 15.0, 20.0, 30.0)
     gps = [fit_gp(p[k], f[k], e[k], kw.get("ell_bounds", ELL)) for p, f, e in (((mb - t_ref) / (1 + z_hel), fb, eb), ((mr - t_ref) / (1 + z_hel), fr, er))
            for k in [np.abs(p - tm - 15) <= 35]]
     pr = (mr - t_ref) / (1 + z_hel) - tm
+    if gps[0] is None:
+        return o | dict(reason="blue: gp_fit_failed")
     if gps[1] is None or np.sum((pr >= -10) & (pr <= 25)) < 3:
         return o | dict(reason="red: lt3_points_in_m10_p25 or gp_fit_failed")
     rng = np.random.default_rng(seed)
-    tg = tm + DT * np.arange(round(-8 / DT), round((ph.max() + 8) / DT) + 1)
+    lo = min(ph.min(), 0.0) - 8                                   # the grid must reach the earliest phase of the earliest maximum
+    i0 = int(round((-8 - lo) / DT))                               # where the search for the maximum starts
+    tg = tm + DT * np.arange(round(lo / DT), round((max(ph.max(), 0.0) + 8) / DT) + 1)
     Fb, Fr = gp_draws(gps[0], tg, n_draws, rng), gp_draws(gps[1], tg, n_draws, rng)
-    j = np.argmax(Fb[: int(round(16 / DT)) + 1], axis=0)
+    j = i0 + np.argmax(Fb[i0: i0 + int(round(16 / DT)) + 1], axis=0)
     c = np.arange(n_draws)
     D = np.full((len(ph), n_draws), np.nan)
     for i, p in enumerate(ph):
@@ -229,7 +237,7 @@ def colour(blue, red, z_hel=0.0, t_ref=None, phases=(0.0, 5.0, 15.0, 20.0, 30.0)
     o["colour"][good] = (zb - zr) - 2.5 * np.log10(mb_[good] / mr_[good])
     full = np.isfinite(D).all(axis=0)
     if good.any() and full.sum() > 20:
-        C = np.cov(D[:, full])
+        C = np.atleast_2d(np.cov(D[:, full]))
         C[~good], C[:, ~good] = np.nan, np.nan
         o.update(cov=C, colour_err=np.sqrt(np.diag(C)))
     return o | dict(ok=bool(pk["ok"] and good.all()), reason=";".join(filter(None, [pk["reason"], "" if good.all() else "nonpositive_draws"])))

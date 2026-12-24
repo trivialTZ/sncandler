@@ -6,7 +6,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 import pandas as pd
 from scipy.ndimage import gaussian_filter
-from scipy.signal import fftconvolve
 from scipy.special import gammaincinv
 from sncandler import imphot as I, query as Q
 
@@ -88,6 +87,19 @@ class Apertures(unittest.TestCase):
         self.assertGreaterEqual(A, 24.0)
         self.assertGreater(I.curve_of_growth(img, 150, 150, 6.0, 0.8, 0.0, [A])[0] / 1000.0, 0.985)
         self.assertEqual(I.grow(img[100:200, 100:200], 50.0, 50.0, 6.0, 0.8, 0.0, floor_a=60.0)[1], 2)   # galaxy larger than the cutout
+
+    def test_grow_from_a_small_ellipse(self):
+        """SYNTHETIC, noise-free: started inside the core it either reaches the light or says that it did not."""
+        img = sersic((121, 121), 60.3, 59.8, 1000.0, 4.0, 1.0)
+        for a in (0.5, 1.0, 2.0, 3.0):
+            A, flag = I.grow(img, 60.3, 59.8, a, 1.0, 0.0)
+            f = I.curve_of_growth(img, 60.3, 59.8, a, 1.0, 0.0, [A])[0] / 1000.0
+            self.assertTrue(f > 0.97 if flag == 0 else a < 2 and flag == 1, (a, A, flag, f))
+
+    def test_grow_without_a_radius(self):
+        """A catalogue gives a point source the size 0 (or nothing): no crash, and not 'converged'."""
+        for a in (0.0, np.float64(0), np.nan):
+            self.assertEqual(I.grow(np.ones((41, 41)), 20.0, 20.0, a, 1.0, 0.0)[1], 1)
 
     def test_model_subtraction_removes_the_neighbour(self):
         rng = np.random.default_rng(7)
@@ -201,7 +213,25 @@ class Fetchers(unittest.TestCase):
         self.assertEqual(asked, ["ls-dr10", "ls-dr9-north"])
         self.assertEqual(c["bands"], list("grz"))
         self.assertEqual(c["image"].shape, (3, 64, 64))
+        self.assertEqual(c["no_data"], ["i"])
         np.testing.assert_allclose(c["xy"], (31.5, 31.5), atol=1e-6)
+
+    def test_coadd_psf_stamps_on_one_grid(self):
+        """SYNTHETIC reply of the viewer in the north: g and r in the 0.454" pixels of BASS (31 x 31), z in 0.262" (63 x 63), all of
+        1.4" FWHM.  All must come back 1.4" wide on 0.262" pixels, centred, unit sum, on one shape (fourier_kernel needs that)."""
+        from astropy.io import fits
+        from sncandler.morph import psf_fwhm
+        b = io.BytesIO()
+        fits.HDUList([fits.PrimaryHDU()] + [fits.ImageHDU(7.0 * moffat(h, 1.4 / px), fits.Header({"BAND": x}))
+                                            for x, h, px in (("g", 15, 0.454), ("r", 15, 0.454), ("z", 31, 0.262))]).writeto(b)
+        Q.fetch = lambda *a, **k: b.getvalue()
+        P = I.legacy_psf(190.0, 60.0, bands="grz")
+        for x in "grz":
+            self.assertEqual(P[x].shape, (63, 63))
+            self.assertAlmostEqual(P[x].sum(), 1.0, 9)
+            self.assertEqual(np.unravel_index(P[x].argmax(), P[x].shape), (31, 31))
+            self.assertAlmostEqual(psf_fwhm(P[x]) * 0.262, 1.4, delta=0.02)
+        self.assertLess(np.abs(P["g"] - P["z"]).max() / P["z"].max(), 0.03)
 
     def test_ps1_units_and_masks(self):
         from astropy.io import fits

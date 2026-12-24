@@ -18,7 +18,7 @@ Python 3.10 or newer. The core needs only `numpy` 2, `scipy`, `pandas` and `astr
 | `all` | all of the above | |
 | `dev` | `pytest`, `ruff` and helpers | Changing the package |
 
-For an analysis that must stay reproducible, install a fixed version: put `@v0.8.0` after `.git`.
+For an analysis that must stay reproducible, install a fixed version: put `@v0.9.0` after `.git`.
 
 ## To change the code
 

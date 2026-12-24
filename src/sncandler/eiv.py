@@ -2,6 +2,14 @@
 
 An injected step of .050 came back as .0509 on 200 SYNTHETIC replicates, where the naive fit returned .013.
 
+    D = EIVData(y, Sig, None, mu, vpec, L)      # y = (mB, x1, c) per row, L = 0/1 label, probability or continuous host variable
+    f = fit(D); e = wald(f["theta"], D)         # values and formula errors
+    lr_test(D, "gamma")                         # is there a brightness term, with the host free in the width and colour means?
+
+What the fit does by itself: it moves the bounds on M with the data, so that any magnitude zero point gives the same step; it
+works with a standardised L when L is not a 0/1 label or a probability, so that the unit of L does not matter (both checked in
+tests/test_eiv.py); it holds what the rows cannot tell (all hosts alike, or alike inside every survey: gamma, delta_x, delta_c) and
+returns nan for it, with the reason in 'cannot'.  A parameter that stops at a bound is listed in 'stuck': the numbers of that fit mean nothing.
 """
 from __future__ import annotations
 
@@ -20,12 +28,19 @@ Optional truncation (single state only): the likelihood is conditioned on lo < c
     nll += sum_i log P_i,  P_i = Phi((hi - mc_i)/t_i) - Phi((lo - mc_i)/t_i),  t_i^2 = sigma_c^2 + Sigma_i[c, c].
 Analytic gradient; 3 x 3 inverses in closed form. Free parameters (11, or 12 with rho):
     M, alpha, beta, gamma, log sigma_int, mu_x, delta_x, log sigma_x, mu_c, delta_c, log sigma_c [, atanh rho].
+With survey= every survey has its own zero point, mean width and mean colour: M, mu_x, mu_c are those of the first survey (sorted),
+dM_<survey>, dmu_x_<survey>, dmu_c_<survey> the differences of each other one.  One common mean would not do: with noisy x1 or c the
+difference between the surveys then enters delta_x and delta_c, and from there gamma (tests/test_eiv.py).  The likelihood is then the
+restricted one, integrated over these means:
+    nll += 1/2 sum_s ln det J_s,  J_s = sum of V_i^-1 over survey s (with a colour window only its brightness and width rows and columns),
+because maximising over three means per survey makes the scatters too small and alpha, beta and gamma too large when surveys are small
+(SYNTHETIC, 120 surveys of 5: a step of .050 came back as .068 and alpha .150 as .169, integrated as .049 and .150).
 """
-
 
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import log_ndtr, ndtr
+from scipy.stats import chi2
 
 LOG2PI = np.log(2 * np.pi)
 NAMES = ('M', 'alpha', 'beta', 'gamma', 'log_sigma_int', 'mu_x', 'delta_x', 'log_sigma_x', 'mu_c', 'delta_c',
@@ -35,13 +50,17 @@ BOUNDS = [(-25., -15.), (-1., 1.), (0., 8.), (-1., 1.), (np.log(1e-4), np.log(1.
           (np.log(1e-2), np.log(5.)), (-1., 1.), (-1., 1.), (np.log(1e-3), np.log(1.))]
 BOUND_RHO = (-3., 3.)
 BIG = 1e30
+EIG_TOL = 1e-4          # room for rounding; the 15 impossible rows of Pantheon+ (4 with no correlation above 1) lie below -1e-3
+PAIRS = ((0, 3), (5, 6), (8, 9))          # (value at L = 0, change with L) for brightness, width, colour
 
 
 class EIVData:
     """y (n, 3) observed (mB, x1, c); Sig (n, K, 3, 3) measurement covariance per state; logw (n, K) log state
-    probabilities; mu (n,) mu_th; vpec (n,); L (n,) low-mass indicator; groups (n,) bootstrap groups."""
+    probabilities; mu (n,) mu_th; vpec (n,); L (n,) low-mass indicator; groups (n,) bootstrap groups; trunc (lo, hi) the colour
+    window the rows WERE cut to; survey (n,) label: one zero point, mean x1 and mean c each.  Rows with nan, with an impossible
+    covariance or outside the window are refused by number."""
 
-    def __init__(self, y, Sig, logw, mu, vpec, L, groups=None, trunc=None):
+    def __init__(self, y, Sig, logw, mu, vpec, L, groups=None, trunc=None, survey=None):
         self.y = np.asarray(y, float)
         Sig = np.asarray(Sig, float)
         if Sig.ndim == 3:
@@ -53,16 +72,55 @@ class EIVData:
         self.groups = np.arange(len(self.mu)).astype(str) if groups is None else np.asarray(groups).astype(str)
         self.trunc = trunc
         self.n, self.K = Sig.shape[0], Sig.shape[1]
-        if trunc is not None and self.K != 1:
-            raise ValueError('truncation is implemented for the single-state likelihood only')
+        self.surveys, self.sv = (), np.zeros(self.n, int)
+        if survey is not None:
+            u, self.sv = np.unique(np.asarray(survey).astype(str), return_inverse=True)
+            self.surveys = tuple(map(str, u))
+        if any(len(v) != self.n for v in (self.y, self.mu, self.vpec, self.L, self.sv, self.groups)):
+            raise ValueError(f'the inputs have different lengths; the covariance has {self.n} rows')
+        ok = np.isfinite(self.y).all(1) & np.isfinite(self.mu + self.vpec + self.L) & np.isfinite(Sig).all((1, 2, 3))
+        _refuse(~ok, 'have nan or masked values in mB, x1, c, their covariance, mu, sigma_mu or the host variable')
+        check_covariance(Sig)
+        if trunc is not None:
+            if self.K != 1:
+                raise ValueError('truncation is implemented for the single-state likelihood only')
+            _refuse((self.y[:, 2] < trunc[0]) | (self.y[:, 2] > trunc[1]),
+                    f'have a colour outside the window {tuple(trunc)}: the window describes a cut, it does not make it; drop them first')
 
     def subset(self, idx):
         o = object.__new__(EIVData)
         o.__dict__.update(self.__dict__)
-        for a in ('y', 'Sig', 'logw', 'mu', 'vpec', 'L', 'groups'):
+        for a in ('y', 'Sig', 'logw', 'mu', 'vpec', 'L', 'groups', 'sv'):
             setattr(o, a, getattr(self, a)[idx])
-        o.n = len(idx)
+        o.n = len(o.mu)
         return o
+
+    def with_host(self, L):
+        """The same rows with another host variable."""
+        o = object.__new__(EIVData)
+        o.__dict__.update(self.__dict__)
+        o.L = np.asarray(L, float)
+        return o
+
+
+def _refuse(bad, why):
+    if np.any(bad):
+        k = np.flatnonzero(bad)
+        raise ValueError(f"{len(k)} of {len(bad)} rows {why} (rows {', '.join(map(str, k[:8]))}{', ...' if len(k) > 8 else ''})")
+
+
+def check_covariance(Sig):
+    """Raise ValueError with the row numbers unless every (..., 3, 3) covariance is possible: no negative variance, no correlation
+    above 1, no negative eigenvalue (three correlations below 1 can still contradict each other)."""
+    d2 = np.einsum('...ii->...i', Sig)
+    over = lambda q: q.any(tuple(range(1, q.ndim)))  # noqa: E731
+    _refuse(over(d2 < 0), 'have a negative variance')
+    d = np.sqrt(d2)
+    dd = d[..., :, None] * d[..., None, :]
+    r = np.where(dd > 0, Sig / np.where(dd > 0, dd, 1.), np.where(np.abs(Sig) > 0, np.inf, 0.))
+    _refuse(over(np.abs(r) > 1 + 1e-6), 'have a correlation above 1: released tables do; drop or repair them')
+    _refuse(over(np.linalg.eigvalsh(.5 * (r + np.swapaxes(r, -1, -2))) < -EIG_TOL),
+            'have a covariance that is not positive definite (its correlations contradict each other); drop or repair them')
 
 
 def _inv3(a11, a12, a13, a22, a23, a33):
@@ -99,14 +157,25 @@ def unpack(theta, rho_free):
     return th[:11], rho
 
 
+def param_names(D, rho_free=False):
+    return (NAMES_RHO if rho_free else NAMES) + tuple(f'{q}_{u}' for q in ('dM', 'dmu_x', 'dmu_c') for u in D.surveys[1:])
+
+
+def survey_terms(theta, D):
+    """(zero point, mean x1, mean c) of the survey of every row, relative to M, mu_x, mu_c (zeros without survey=)."""
+    k = max(len(D.surveys) - 1, 0)
+    t = np.asarray(theta, float)[len(theta) - 3 * k:].reshape(3, k)
+    return np.column_stack([np.zeros(3), t])[:, D.sv]
+
+
 def nll_grad(theta, D, rho_free=False, want_grad=True):
     (M, al, be, ga, lsi, mux, dx, lsx, muc, dc, lsc), rho = unpack(theta, rho_free)
     sx2, sc2, si2 = np.exp(2 * lsx), np.exp(2 * lsc), np.exp(2 * lsi)
     sxc = rho * np.sqrt(sx2 * sc2)
-    L = D.L
-    mx = mux + dx * L
-    mc = muc + dc * L
-    m1 = M + D.mu + ga * L - al * mx + be * mc
+    L, (oM, ox, oc) = D.L, survey_terms(theta, D)
+    mx = mux + ox + dx * L
+    mc = muc + oc + dc * L
+    m1 = M + oM + D.mu + ga * L - al * mx + be * mc
     # latent block A S A^T (identical for all objects)
     A = np.array([[-al, be], [1., 0.], [0., 1.]])
     S = np.array([[sx2, sxc], [sxc, sc2]])
@@ -131,6 +200,12 @@ def nll_grad(theta, D, rho_free=False, want_grad=True):
     lmax = ll.max(axis=1, keepdims=True)
     lse = lmax[:, 0] + np.log(np.exp(ll - lmax).sum(axis=1))
     nll = -float(np.sum(lse))
+    if len(D.surveys) > 1:                                                           # integrate over the means of each survey
+        d, sv, w = 3 if D.trunc is None else 2, np.unique(D.sv, return_inverse=True)[1], np.exp(D.logw)
+        Vi = np.array([[c11, c12, c13], [c12, c22, c23], [c13, c23, c33]]) / det     # (3, 3, n, K)
+        J = np.zeros((sv.max() + 1, d, d))
+        np.add.at(J, sv, np.einsum('abik,ik->iab', Vi[:d, :d], w))
+        nll += .5 * float(np.linalg.slogdet(J)[1].sum())
     P = None
     if D.trunc is not None:
         lo, hi = D.trunc
@@ -153,11 +228,13 @@ def nll_grad(theta, D, rho_free=False, want_grad=True):
     W[1, 1] = wsum(c22, u2, u2)
     W[1, 2] = W[2, 1] = wsum(c23, u2, u3)
     W[2, 2] = wsum(c33, u3, u3)
+    if len(D.surveys) > 1:
+        W -= np.einsum('abik,ibc,cdik,ik->ad', Vi[:, :d], np.linalg.inv(J)[sv], Vi[:d], w, optimize=True)
 
     def tr(dV):
         return .5 * float(np.sum(W * dV))
 
-    g = np.zeros(12 if rho_free else 11)
+    g = np.zeros(len(theta))
     g[0] = -np.sum(ub1)
     dAa = np.array([[-1., 0.], [0., 0.], [0., 0.]])
     dAb = np.array([[0., 1.], [0., 0.], [0., 0.]])
@@ -182,24 +259,24 @@ def nll_grad(theta, D, rho_free=False, want_grad=True):
         rb = np.exp(-.5 * b_ * b_ - .5 * np.log(2 * np.pi) - logP)
         dlp_dmc = -(rb - ra) / t
         dlp_dlsc = -(b_ * rb - a_ * ra) * sc2 / (t * t)
-        g[8] += np.sum(dlp_dmc)
-        g[9] += np.sum(L * dlp_dmc)
+        gc = gc + dlp_dmc
+        g[8] = np.sum(gc)
+        g[9] = np.sum(L * gc)
         g[10] += np.sum(dlp_dlsc)
+    if len(D.surveys) > 1:
+        g[len(g) - 3 * len(D.surveys) + 3:] = np.concatenate([np.bincount(D.sv, q, len(D.surveys))[1:] for q in (-ub1, gx, gc)])
     return nll, g
 
 
 def moment_start(D):
     """Data-moment starting values for the latent block (no Hubble residual enters)."""
-    L = D.L.astype(bool)
-    out = {}
+    out, l, vl = {}, D.L - D.L.mean(), float(np.var(D.L))
     for j, nm in ((1, 'x'), (2, 'c')):
         v = D.y[:, j]
-        hi_, lo_ = v[~L], v[L]
-        mu = float(np.mean(hi_)) if hi_.size else float(np.mean(v))
-        de = (float(np.mean(lo_)) - mu) if (lo_.size and hi_.size) else 0.
+        de = float(np.mean(l * v)) / vl if vl > 0 else 0.          # for a 0/1 label the difference of the two means
         ev = float(np.mean(D.Sig[:, 0, j, j]))
         var = max(float(np.var(v)) - ev, (.2 if j == 1 else .02) ** 2)
-        out[nm] = (mu, de, .5 * np.log(var))
+        out[nm] = (float(np.mean(v)) - de * float(D.L.mean()), de, .5 * np.log(var))
     return out
 
 
@@ -208,65 +285,180 @@ def starts_for(D, warm=None, rho_free=False):
     base = []
     for al, be, si in ((.15, 3.1, .1), (.12, 2.5, .15), (.14, 3.5, .07)):
         base.append([-19.3, al, be, .03, np.log(si), ms['x'][0], ms['x'][1], ms['x'][2],
-                     ms['c'][0], ms['c'][1], ms['c'][2]] + ([0.] if rho_free else []))
+                     ms['c'][0], ms['c'][1], ms['c'][2]] + ([0.] if rho_free else []) + [0.] * (3 * max(len(D.surveys) - 1, 0)))
     if warm is not None:
         base = [list(warm)] + base
     return base
 
 
-def fit(D, rho_free=False, warm=None, starts=None, maxiter=3000):
-    bounds = BOUNDS + ([BOUND_RHO] if rho_free else [])
-    lo = np.array([b[0] for b in bounds])
-    hi = np.array([b[1] for b in bounds])
+def cannot_tell(D):
+    """{parameter: reason} for what these rows hold no information on."""
+    out, host = {}, ('gamma', 'delta_x', 'delta_c')
+    if np.ptp(D.L) == 0:
+        out = dict.fromkeys(host, 'every host has the same value of the host variable')
+    elif len(D.surveys) > 1 and all(np.ptp(D.L[D.sv == k]) == 0 for k in np.unique(D.sv)):
+        out = dict.fromkeys(host, 'the host variable does not vary inside any survey, and each survey has its own zero point and means')
+    for k, u in enumerate(D.surveys):
+        if not (D.sv == k).any():
+            out.update(dict.fromkeys([q + u for q in ('dM_', 'dmu_x_', 'dmu_c_')] if k else ['M', 'mu_x', 'mu_c'], 'no row of survey ' + u))
+    return out
+
+
+def _frame(D, fixed, k):
+    """The fit works with (L - a) / s: L in km/s, m/s or years then converges to the same answer.  Returns those rows and the matrix T
+    with theta = T theta_frame.  A 0/1 label or a probability is left as it is."""
+    span, T = np.ptp(D.L), np.eye(k)
+    if span == 0 or (span > .5 and D.L.min() >= 0 and D.L.max() <= 1):
+        return D, T
+    a, s = 0. if {'M', 'mu_x', 'mu_c'} & set(fixed) else float(D.L.mean()), float(D.L.std())
+    for i, j in PAIRS:
+        T[j, j], T[i, j] = 1 / s, -a / s
+    return D.with_host((D.L - a) / s), T
+
+
+def _bounds(D, rho_free):
+    """Bounds in the working frame.  Those of the zero points follow the data: a constant in mB must not change the step."""
+    z = D.y[:, 0] - D.mu
+    m = [float(np.median(z[D.sv == k])) if (D.sv == k).any() else float(np.median(z)) for k in range(max(len(D.surveys), 1))]
+    b = [(m[0] - 5.7, m[0] + 4.3)] + BOUNDS[1:] + ([BOUND_RHO] if rho_free else []) + [(q - m[0] - 5., q - m[0] + 5.) for q in m[1:]]
+    b += [(-10., 10.)] * len(m[1:]) + [(-2., 2.)] * len(m[1:])
+    return np.array(b, float).T
+
+
+def _at_bound(th, lo, hi, names):
+    """(all names at a bound, those that spoil the fit).  A scatter of zero is a fair answer."""
+    low, high = th - lo < 1e-4, hi - th < 1e-4
+    zero = np.array([n.startswith('log_sigma') for n in names])
+    return [n for n, q in zip(names, low | high) if q], [n for n, q in zip(names, high | (low & ~zero)) if q]
+
+
+def fit(D, rho_free=False, warm=None, starts=None, maxiter=3000, fixed=None):
+    """Maximum likelihood.  fixed = {name: value} holds parameters (names as in param_names), e.g. {'gamma': 0.}.
+
+    Returns a dict: failed (then only reason), nll, theta (all numbers, as nll_grad takes them), params ({name: value}, nan for what
+    cannot be told), cannot ({name: reason}), stuck (parameters at a bound that make the fit worthless), at_bound (also a scatter of
+    zero), converged, nit, sigma_int, sigma_x, sigma_c[, rho]."""
+    names, fixed = param_names(D, rho_free), dict(fixed or {})
+    if set(fixed) - set(names):
+        raise ValueError(f'fixed: unknown {sorted(set(fixed) - set(names))}; the parameters are {names}')
+    cannot = {n: w for n, w in cannot_tell(D).items() if n not in fixed}
+    F, T = _frame(D, fixed, len(names))
+    lo, hi = _bounds(F, rho_free)
+    # What the rows cannot tell is held: zero for the host terms, the start for the zero point of an absent survey.
+    held = dict({n: 0. for n in cannot if n in ('gamma', 'delta_x', 'delta_c')}, **fixed)
+    first, more = F.sv == 0 if (F.sv == 0).any() else np.ones(F.n, bool), len(names) - 3 * max(len(F.surveys) - 1, 0)
+    keep = np.array([n not in held and n not in cannot for n in names])
+    free = np.flatnonzero(keep)
+    sel = [D.sv == k for k in range(1, len(D.surveys))]
     # M start: median of mB - mu_th - beta c + alpha x1 at the start (a location, not a residual tuning)
     best = None
-    cand = [(np.array(s, float), False) for s in starts] if starts is not None else \
-        [(np.array(s, float), warm is not None and j == 0) for j, s in enumerate(starts_for(D, warm, rho_free))]
+    cand = [(np.linalg.solve(T, np.array(s, float)), False) for s in starts] if starts is not None else \
+        [(np.linalg.solve(T, np.array(s, float)) if warm is not None and j == 0 else np.array(s, float), warm is not None and j == 0)
+         for j, s in enumerate(starts_for(F, warm, rho_free))]
     for s, keep_M in cand:
         if not keep_M:
-            s[0] = float(np.median(D.y[:, 0] - D.mu + s[1] * D.y[:, 1] - s[2] * D.y[:, 2])) - s[3] * float(np.mean(D.L))
+            z = F.y[:, 0] - F.mu + s[1] * F.y[:, 1] - s[2] * F.y[:, 2] - s[3] * F.L.mean()
+            s[0] = float(np.median(z[first]))
+            for i, k in enumerate(sel):
+                if k.any():
+                    s[more + i::len(sel)] = np.median(z[k]) - s[0], *(F.y[k, 1:].mean(0) - F.y[first, 1:].mean(0))
         s = np.clip(s, lo + 1e-6, hi - 1e-6)
-        r = minimize(nll_grad, s, args=(D, rho_free), jac=True, method='L-BFGS-B', bounds=bounds,
+        for n, v in held.items():
+            i = names.index(n)
+            s[i] = v / T[i, i]
+
+        def obj(q, s=s):
+            t = s.copy()
+            t[free] = q
+            f, g = nll_grad(t, F, rho_free)
+            return f, g[free]
+        r = minimize(obj, s[free], jac=True, method='L-BFGS-B', bounds=list(zip(lo[free], hi[free])),
                      options={'maxiter': maxiter, 'ftol': 1e-13, 'gtol': 1e-7, 'maxcor': 30})
-        if np.isfinite(r.fun) and r.fun < BIG / 10 and r.nit > 1 and (best is None or r.fun < best.fun - 1e-9):
-            best = r        # a start the optimizer never left (nit <= 1) is not a fit
+        moved = r.nit > 1 or np.max(np.abs(r.jac), initial=0.) < .01        # a start the optimizer never left is not a fit
+        if np.isfinite(r.fun) and r.fun < BIG / 10 and moved and (best is None or r.fun < best[0].fun - 1e-9):
+            t = s.copy()
+            t[free] = r.x
+            best = r, t
     if best is None:
         return {'failed': True, 'reason': 'no start moved or all starts non-finite'}
-    th = best.x
-    names = NAMES_RHO if rho_free else NAMES
-    at_bound = [n for n, v, (l, h) in zip(names, th, bounds) if (v - l) < 1e-4 or (h - v) < 1e-4]
-    p = dict(zip(names, map(float, th)))
-    out = {'failed': False, 'nll': float(best.fun), 'theta': th.tolist(), 'params': p, 'converged': bool(best.success),
-           'nit': int(best.nit),
-           'at_bound': at_bound, 'sigma_int': float(np.exp(p['log_sigma_int'])),
+    r, t = best
+    at, stuck = _at_bound(t[free], lo[free], hi[free], [names[i] for i in free])
+    inside = (t[free] - lo[free] > 1e-4) & (hi[free] - t[free] > 1e-4)
+    th = T @ t
+    p = {n: (np.nan if n in cannot else float(v)) for n, v in zip(names, th)}
+    out = {'failed': False, 'nll': float(r.fun), 'theta': th.tolist(), 'params': p, 'cannot': cannot, 'fixed': fixed,
+           'converged': bool(r.success or np.max(np.abs(r.jac[inside]), initial=0.) < .01),     # the line search may stop at the minimum
+           'nit': int(r.nit),
+           'at_bound': at, 'stuck': stuck, 'sigma_int': float(np.exp(p['log_sigma_int'])),
            'sigma_x': float(np.exp(p['log_sigma_x'])), 'sigma_c': float(np.exp(p['log_sigma_c']))}
     if rho_free:
         out['rho'] = float(np.tanh(p['atanh_rho']))
     return out
 
 
+def lr_test(D, names='gamma', value=0., rho_free=False, fixed=None):
+    """Likelihood ratio of names free against names held at value (one name or several).
+
+    The default asks for a brightness step with the host free in the mean width and colour of BOTH models, so a host variable that only
+    changes the light-curve width does not pass for a step.  Rows count as independent and the model as true: beside it, resample hosts.
+    SYNTHETIC, no step but x1 differs by 0.8: p < 0.05 in 4.5 % of 400 samples of 500, and in 6.0 % of 2,500 samples of 600 that include
+    unsure labels and skewed colours.
+    Returns dict(lr, df, p, free, held, reason); lr and p are nan, with the reason, when the rows cannot tell or a fit went wrong.
+    """
+    names = [names] if isinstance(names, str) else list(names)
+    f0 = fit(D, rho_free, fixed=dict(fixed or {}, **dict.fromkeys(names, float(value))))
+    f1 = f0 if f0['failed'] else fit(D, rho_free, warm=f0['theta'], fixed=fixed)
+    why = [f['reason'] if f['failed'] else f"{', '.join(f['stuck'])} at a bound" for f in (f0, f1) if f['failed'] or f['stuck']]
+    why += [f"{n}: {f1['cannot'][n]}" for n in names if n in f1.get('cannot', {})]
+    lr = np.nan if why else max(2 * (f0['nll'] - f1['nll']), 0.)
+    return dict(lr=lr, df=len(names), p=float(chi2.sf(lr, len(names))), free=f1, held=f0, reason='; '.join(why))
+
+
 def hessian(theta, D, rho_free=False, h=1e-5):
-    th = np.asarray(theta, float)
-    k = len(th)
+    """Second derivatives of the negative log likelihood, by central differences of the gradient in the working frame."""
+    k = len(theta)
+    F, T = _frame(D, (), k)
+    back = np.linalg.inv(T)
+    th = back @ np.asarray(theta, float)
     H = np.zeros((k, k))
     for i in range(k):
         e = np.zeros(k)
         e[i] = h * max(1., abs(th[i]))
-        gp = nll_grad(th + e, D, rho_free)[1]
-        gm = nll_grad(th - e, D, rho_free)[1]
+        gp = nll_grad(th + e, F, rho_free)[1]
+        gm = nll_grad(th - e, F, rho_free)[1]
         H[i] = (gp - gm) / (2 * e[i])
-    return .5 * (H + H.T)
+    return back.T @ (.5 * (H + H.T)) @ back
 
 
-def wald(theta, D, rho_free=False):
-    names = NAMES_RHO if rho_free else NAMES
-    H = hessian(theta, D, rho_free)
+def covariance(theta, D, rho_free=False, fixed=()):
+    """(names, matrix) of the errors of all parameters: the inverse of the Hessian over the free ones.
+
+    nan for a parameter that is fixed, that the rows cannot tell or that sits at a bound; the others are then conditional on it.
+    All nan when the Hessian is not positive definite: the point is no minimum."""
+    names, k = param_names(D, rho_free), len(theta)
+    F, T = _frame(D, fixed, k)
+    t = np.linalg.solve(T, np.asarray(theta, float))
+    H = T.T @ hessian(theta, D, rho_free) @ T
+    lo, hi = _bounds(F, rho_free)
+    out = set(fixed) | set(cannot_tell(D)) | set(_at_bound(t, lo, hi, names)[0])
+    out |= {n for i, n in enumerate(names) if n.startswith('log_sigma') and H[i, i] < .01}      # flat: this scatter is zero
+    f = np.array([i for i, n in enumerate(names) if n not in out], int)
+    C = np.zeros((k, k))
     try:
-        cov = np.linalg.inv(H)
-        se = np.sqrt(np.where(np.diag(cov) > 0, np.diag(cov), np.nan))
+        np.linalg.cholesky(H[np.ix_(f, f)])
+        C[np.ix_(f, f)] = np.linalg.inv(H[np.ix_(f, f)])
     except np.linalg.LinAlgError:
-        se = np.full(len(names), np.nan)
-    return dict(zip(names, map(float, se)))
+        C[:] = np.nan
+    C = T @ C @ T.T
+    gone = [i for i in range(k) if i not in f]
+    C[gone], C[:, gone] = np.nan, np.nan
+    return names, C
+
+
+def wald(theta, D, rho_free=False, fixed=()):
+    """{name: formula error} from covariance(); nan where that is nan."""
+    names, C = covariance(theta, D, rho_free, fixed)
+    return dict(zip(names, map(float, np.sqrt(np.diag(C)))))
 
 
 def numgrad(theta, D, rho_free=False, h=1e-6):
