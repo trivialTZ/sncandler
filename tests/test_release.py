@@ -79,3 +79,12 @@ def test_every_example_is_listed_and_explained():
         source = p.read_text(encoding="utf-8")
         compile(source, p.name, "exec")
         assert f"({p.name})" in listed and f"python examples/{p.name}" in source, p.name
+
+
+def test_version_option(capsys):
+    import pytest
+    import sncandler
+    from sncandler import cli
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--version"])
+    assert e.value.code == 0 and capsys.readouterr().out.strip() == f"sncandler {sncandler.__version__}"

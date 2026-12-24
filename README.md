@@ -8,7 +8,7 @@
 **Give it a supernova's name. Get its host galaxy, spectra and ZTF light curve, with errors and sources.**
 
 [![CI](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml/badge.svg)](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.9.0-D97706)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.9.1-D97706)](CHANGELOG.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-2563EB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0D9488)](LICENSE)
 

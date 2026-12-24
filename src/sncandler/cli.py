@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import textwrap
 
+from . import __version__
+
 
 def _archives(root):
     from pathlib import Path
@@ -201,6 +203,7 @@ def _host(a):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="sncandler", description="Type Ia supernova and host-galaxy analysis, held up to the light.")
+    p.add_argument("--version", action="version", version=f"sncandler {__version__}")
     s = p.add_subparsers(dest="cmd", required=True)
     h = s.add_parser("host", help="the host of a supernova: which galaxy and how sure, mass, star formation, age, size, public spectra",
                      description="sncandler host 'SN 2011fe'  |  sncandler host RA DEC --z Z  (a supernova position)  |  sncandler host RA DEC --z Z --at-host  (the galaxy itself)")

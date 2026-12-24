@@ -4,6 +4,11 @@ All notable changes to **`sncandler`** (formerly `sniakit`) are documented in th
 
 ## Unreleased
 
+## [0.9.1] - 2026-12-23
+
+### Added
+- `sncandler --version` prints the installed version. No result changes against 0.9.0.
+
 ## [0.9.0] - 2026-12-23
 
 Many results can change. The first list says which, by how much, and how to see whether yours are affected. Saved host lists and cards are computed again on the next run, from the saved replies of the archives. The samples behind the numbers are in the [validation record](docs/VALIDATION.md).
