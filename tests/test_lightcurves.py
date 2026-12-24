@@ -31,6 +31,86 @@ class FitSalt(unittest.TestCase):
     def fit(self, t, **kw):
         return L.fit_salt(t, Z, EBV, model="salt2", **kw)
 
+    @staticmethod
+    def salt3_surface(folder, jump=20):
+        """SYNTHETIC SALT3 surface: a smooth pulse, and a table of variances (all positive) that falls from (6 %)^2 to almost nothing at day `jump`."""
+        import sncosmo
+        p, w = np.arange(-20.0, 51.0), np.arange(2000.0, 9250.0, 50.0)
+        P, W = np.meshgrid(p, w, indexing="ij")
+        m0 = 1e-3 * np.exp(-0.5 * (P / (8 + 0.004 * (W - 3000) * (P > 0) + 4 * (P > 0))) ** 2) * np.exp(-0.5 * ((W - 4300) / 1500) ** 2) + 1e-7
+        m1 = 0.004 * np.abs(P) * m0
+        v = np.where(P < jump, (0.06 * 1e-3) ** 2, 1e-16)
+        for name, a in (("template_0", m0), ("template_1", m1), ("lc_variance_0", v), ("lc_variance_1", v * 1e-4), ("lc_covariance_01", v * 0)):
+            np.savetxt(Path(folder) / f"salt3_{name}.dat", np.column_stack([P.ravel(), W.ravel(), a.ravel()]), fmt="%.8g")
+        np.savetxt(Path(folder) / "salt3_color_dispersion.dat", np.column_stack([w, np.full(w.size, 0.02)]))
+        (Path(folder) / "salt3_color_correction.dat").write_text("4\n-0.5\n0.8\n-0.3\n0.05\nSalt2ExtinctionLaw.version 1\n"
+                                                                 "Salt2ExtinctionLaw.min_lambda 2800\nSalt2ExtinctionLaw.max_lambda 7000\n")
+        return sncosmo.SALT3Source(modeldir=str(folder), name="synthetic-salt3", version="1")
+
+    def test_salt3_variance_that_interpolates_below_zero(self):
+        """Beside a jump the interpolated variance is negative. sncosmo gave such a point an error of 1e12 times its flux; the fit then had chi2 = 0,
+        chi2_prob = 1 and quality 'ok' at any parameters (public salt3-nir surface: most SNe with a band bluer than 3200 A at rest)."""
+        import sncosmo
+        with tempfile.TemporaryDirectory() as folder:
+            source = self.salt3_surface(folder)
+        fixed, band = L._salt_source(source), sncosmo.get_bandpass("ztfg")
+        self.assertIs(type(source), sncosmo.SALT3Source)                       # the caller's source is not touched
+        day = np.arange(-15.0, 45.0, 0.1)
+        before, after = (x._bandflux_rvar_single(band, day) for x in (source, fixed))
+        bad = before > 1e6
+        self.assertGreater(bad.sum(), 3)
+        np.testing.assert_array_equal(after[~bad], before[~bad])
+        near = np.interp(day[bad], day[~bad], before[~bad])
+        self.assertTrue(np.all((after[bad] >= 1e-4) & (after[bad] < 4 * near + 1e-4)), (after[bad], near))
+        m = sncosmo.Model(source, effects=[sncosmo.F99Dust(r_v=3.1)], effect_names=["mw"], effect_frames=["obs"])
+        m.set(z=Z, mwebv=EBV, t0=T0, x0=1e-3, x1=0.5, c=0.05)
+        rng, out = np.random.default_rng(1), []
+        for b in ("ztfg", "ztfr"):
+            t = np.sort(np.r_[T0 + np.arange(-14, 42, 4) + 0.3, T0 + (1 + Z) * day[bad][:3]])
+            f = m.bandflux(b, t, 25.0, "ab")
+            e = 0.02 * f.max()
+            out.append(pd.DataFrame(dict(mjd=t, band=b, flux=f + rng.normal(0, e, t.size), flux_err=e, zp=25.0)))
+        r = L.fit_salt(pd.concat(out, ignore_index=True), Z, EBV, model=source)
+        self.assertTrue(r["converged"], r["reason"])
+        self.assertGreater(r["chi2"], 0.3 * r["ndof"])
+        self.assertLess(np.sqrt(r["cov"][0, 0]), 0.1)
+        self.assertLess(abs(r["x1"] - 0.5), 4 * np.sqrt(r["cov"][1, 1]))
+        self.assertLess(np.sqrt(r["cov"][1, 1]), 2.0)
+
+    def test_photometric_redshift_enters_the_covariance(self):
+        """SYNTHETIC curves fitted at a redshift that is off by one error of 0.03 (1 + z): fixed, the colour is wrong by many of its errors."""
+        import sncosmo
+        m = sncosmo.Model("salt2", effects=[sncosmo.F99Dust(r_v=3.1)], effect_names=["mw"], effect_frames=["obs"])
+        z, rng = 0.3, np.random.default_rng(4)
+        m.set(z=z, mwebv=EBV, t0=T0, x0=1e-4, x1=0.3, c=0.05)
+        out = []
+        for b in ("desg", "desr", "desi", "desz"):
+            t = T0 + np.arange(-18, 55, 5.0) + rng.uniform(0, 5)
+            f = m.bandflux(b, t, 31.4, "ab")
+            e = 0.01 * f.max()
+            out.append(pd.DataFrame(dict(mjd=t, band=b, flux=f + rng.normal(0, e, t.size), flux_err=e, zp=31.4)))
+        t, sz = pd.concat(out, ignore_index=True), 0.03 * (1 + z)
+        for sign in (-1, 1):
+            zp = z + sign * sz
+            fixed = L.fit_salt(t, zp, EBV, model="salt2")
+            free = L.fit_salt_photoz(t, zp, sz, EBV, model="salt2")
+            self.assertGreater(abs(fixed["c"] - 0.05), 2.5 * np.sqrt(fixed["cov"][2, 2]))
+            self.assertEqual(free["quality"], "ok", free["reason"])
+            self.assertLess(free["z_err"], 0.6 * sz)
+            for k, true in (("z", z), ("x1", 0.3), ("c", 0.05), ("mB", 10.635 - 2.5 * np.log10(1e-4) - 0.27)):
+                e = np.sqrt(free["cov_z"][free["cov_z_order"].index(k)][free["cov_z_order"].index(k)])
+                self.assertLess(abs(free[k] - true), 3.5 * e, k)
+            np.testing.assert_allclose(free["cov"], free["cov_z"][1:, 1:])
+            self.assertLess(free["cov_z"][0, 3], 0)                            # a higher redshift is fitted with a bluer colour
+            self.assertTrue(np.all(np.linalg.eigvalsh(free["cov_z"] / np.outer(*[np.sqrt(np.diag(free["cov_z"]))] * 2)) > 0))
+        tight = L.fit_salt_photoz(t, z, 1e-5, EBV, model="salt2")              # a spectroscopic redshift gives the ordinary fit
+        plain = L.fit_salt(t, z, EBV, model="salt2")
+        np.testing.assert_allclose(np.sqrt(np.diag(tight["cov"])), np.sqrt(np.diag(plain["cov"])), rtol=0.03)
+        self.assertLess(abs(tight["c"] - plain["c"]), 0.1 * np.sqrt(plain["cov"][2, 2]))
+        for bad in ((None, 0.1), (0.3, 0.0), (np.nan, 0.1), (-0.1, 0.1)):
+            with self.assertRaisesRegex(ValueError, "z_phot"):
+                L.fit_salt_photoz(t, *bad, EBV, model="salt2")
+
     def test_one_band_measures_no_colour(self):
         for b in ("ztfg", "ztfr"):
             r = self.fit(self.curve((b,)))
@@ -60,6 +140,15 @@ class FitSalt(unittest.TestCase):
                 expected = r["mB"]
             else:
                 self.assertAlmostEqual(r["mB"], expected, places=6)  # no extinction in either case
+
+    def test_rest_wavelength_range_drops_and_names_bands(self):
+        t = self.curve(("ztfg", "ztfr", "ztfi"))
+        self.assertEqual(self.fit(t)["bands"], ["ztfg", "ztfi", "ztfr"])
+        r = self.fit(t, rest_wave=(2800.0, 7000.0))                             # i sits at 7500 A at rest
+        self.assertEqual((r["bands"], r["bands_dropped"], r["rest_wave"]), (["ztfg", "ztfr"], ["ztfi"], (2800.0, 7000.0)))
+        for bad in ((7000.0, 2800.0), (0.0, 7000.0), (2800.0,)):
+            with self.assertRaisesRegex(ValueError, "rest_wave"):
+                self.fit(t, rest_wave=bad)
 
     def test_missing_model_inputs_are_not_an_empty_sky(self):
         for z, ebv, reason in ((np.nan, EBV, "z_hel"), (-1., EBV, "z_hel"), (Z, np.nan, "ebv_sf11")):
@@ -253,6 +342,17 @@ class FitSalt(unittest.TestCase):
         r = self.fit(t)
         self.assertTrue(r["converged"], r["reason"])
         self.assertLess(abs(r["t0"] - T0), 1)
+
+    def test_bad_images_in_ten_years_of_forced_photometry(self):
+        """Two bad images in two bands within a fortnight, years from the supernova and brighter than it: the fit started there and never came back."""
+        t = self.curve(("ztfg", "ztfr"), step=3)
+        rng, m = np.random.default_rng(2), t.flux.max()
+        days = np.sort(np.r_[T0 - rng.uniform(150, 1500, 80), T0 + rng.uniform(150, 1500, 80)])
+        quiet = pd.DataFrame(dict(mjd=days, band=np.where(rng.random(160) < 0.5, "ztfg", "ztfr"), flux=rng.normal(0, 0.02 * m, 160), flux_err=0.02 * m, zp=25.0))
+        bad = pd.DataFrame(dict(mjd=[T0 - 800.0, T0 - 791.0], band=["ztfg", "ztfr"], flux=[1.6 * m, 1.3 * m], flux_err=0.02 * m, zp=25.0))
+        r = self.fit(pd.concat([bad, t, quiet], ignore_index=True))
+        self.assertEqual(r["quality"], "ok", r["reason"])
+        self.assertLess(abs(r["t0"] - T0), 1.0)
 
     def test_a_flux_spoilt_by_one_pixel_is_dropped(self):
         t = self.curve().assign(quality="")

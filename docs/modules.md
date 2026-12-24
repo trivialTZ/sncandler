@@ -13,13 +13,21 @@ Find what you want to do; the second column is what to call. Every module's docs
 | Everything about one host | `hostcard.host`, `sncandler host` | Which galaxy, mass, star formation, age, size, spectra, with grades |
 | Which galaxy is the host | `query.find_host`, `query.find_hosts`, `sncandler hosts` | Asks public catalogues; gives P(host), a class and the runner-up |
 | The same from tables on disk | `hosts.decide` | No network; you pass the catalogues and the votes |
+| Hosts of many supernovae from one deep catalogue | `hosts.candidates_from_lsst`, `candidates_from_euclid`, `candidates_from_profiles`, `decide_many` | Rubin Object rows, Euclid DR1 or your own table; no network |
+| Every galaxy that may be the host, for a population fit | `hosts.candidate_table`, `hostcard.candidate_masses`, `hosts.alternatives` | Gives the `alt=` of `popfit.fit`; you state what stands for a host nobody saw |
+| Hosts of many transients from one deep catalogue | `hosts.candidates_from_profiles`, `hosts.decide_many` | Rubin, Roman or your own table of fitted profiles; about 5 ms each |
 | To settle two catalogues that disagree | `hosts.adjudicate` | Can answer `undecided` |
 | To check hosts by eye, blind | `look.montage` | Candidates are lettered at random; the key is a separate file |
 | Photometry of a large nearby galaxy | `bigphot.assemble`, `fit`, `distance` | One ellipse from ultraviolet to infrared, on images; called by itself when needed |
 | Mass, star formation, age and dust | `hostsed.assemble`, `hostsed.fit` | GALEX to WISE, Bayesian, systematic errors included |
+| A mass with a photometric redshift | `hostsed.fit_pz`, `pz_from_quantiles` | Takes the p(z) of the Rubin and Euclid catalogues as it is |
+| Do the masses of a sample mean the same at every redshift? | `hostsed.same_footing` | False shift of log M with redshift, and how much of a mass step is left |
+| Rubin, Euclid and other photometry for the fit | `hostsed.lsst_measurements`, `euclid_measurements`, `add_band` | LSST, Euclid and Roman bands are built in |
+| The same with a photometric redshift; Rubin and Roman bands | `hostsed.fit_pz`, `lsst_measurements`, `add_band` | P(log M > 10) over p(z); an optical band set alone is not enough above z 0.5 |
 | A quick mass from one catalogue row | `measure.mass_from_tractor`, `prob_above`, `convert_mass` | Colour mass after Taylor et al. 2011; wrong for large galaxies |
 | Size and shape from images | `morph.from_legacy`, `fit_sersic`, `star_psf` | Measures the seeing from stars in the image; small galaxies become upper limits |
 | Where the supernova sits | `hostparams.sn_position` | Distance in kpc and in galaxy radii, enclosed light, angle to the major axis, escape speed of the stars |
+| How local is a local measurement? | `measure.local_dilution` | Share of a true contrast left after the blur, for a given galaxy, redshift and image |
 | Star-forming or passive; rates; density; tilt | `hostparams.p_passive`, `sfr_*`, `density`, `inclination`; `measure.escape_speed` | `uncertain` is a possible answer |
 | Your own photometry on survey images | `imphot`, `measure.local_flux` | Cut-outs, matched seeing, masks, and noise measured on empty sky |
 | Every public spectrum of a host | `hostspectra.search`, `fetch`, `measure`, `combine` | SDSS, DESI, LAMOST, GAMA, 6dFGS, 2dFGRS, OzDES; lists MaNGA, CALIFA and MUSE cubes |
@@ -35,11 +43,17 @@ Find what you want to do; the second column is what to call. Every module's docs
 | Everything public on one supernova | `dossier.build`, `run_list`, `sncandler sn` | Says for every archive whether it answered |
 | To read a light curve | `lightcurves.read_*`, `good_rows` | SNANA (text and FITS), ZTF DR2, ZTF and ATLAS forced photometry; one table format in flux; bad rows are counted |
 | To clean forced photometry and fit SALT | `lightcurves.clean_ztf_forced`, `flux_covariance`, `fit_salt` | Shared baseline errors and the covariance of mB, x1 and c. Inspect `quality`, `chi2_prob` and phase coverage |
+| To read Rubin photometry | `lightcurves.read_lsst`, `dp2_ab` | Alert packets, ALeRCE, Fink, DP1 and DP2 tables; always the difference flux; every dropped row is counted |
+| To use the official LSST and Roman passbands | `lightcurves.lsst_bands`, `roman_bands`, `passband_versions` | Downloaded once and cached; Roman per detector |
+| To carry a photometric redshift through a SALT fit | `lightcurves.fit_salt_photoz`, `salt_z_response` | The second gives d(mB, x1, c)/dz and what the light curve says about the redshift |
+| The light curve's own probability of every redshift, for a population fit | `lightcurves.salt_redshift_scan` | One fit per redshift, 0.7 s per supernova; the `scan=` of `popfit` |
+| To check the reference image for supernova light | `lightcurves.template_light` | From the dates of the image; gives the bias in mB, x1 and c |
 | Peak, Δm15, second maximum, tail | `lcparams` | No light-curve model |
 | Photometry on public ZTF images | `ztfimg.light_curve`, `centroid`, `recover`, `bias_table` | Plants fake supernovae to measure its own bias; select rows with `usable` |
 | Line velocities and widths, stacks | `snspec` | Si II with calibrated errors, and nan where it cannot be trusted; Na I D; synthetic magnitudes |
 | Extinction laws and colour distributions | `dustlaw.band_extinction`, `one_law`, `fit_core_tail`, `fit_joint_core_tail` | Always names the law and the scale of an R_V |
 | One label from many classifications | `labels.family`, `merge`, `compare` | Shows where sources disagree, and which labels it could not read |
+| A classifier's P(Ia) beside the types | `labels.p_ia`, `merge(prob=)` | Never becomes a type |
 | To find the same supernova in several surveys | `samples.merge_supernovae`, `validation_groups`, `host_folds` | Review conflicts first. Link physical SNe and hosts before splitting |
 
 ## Statistics
@@ -51,8 +65,15 @@ Internal helpers `_arrays` and `_covariance` handle masked measurements, short a
 | A brightness step or slope with host property | `standardize.fit_tripp`, `bootstrap_tripp` | Errors in all variables; `groups=` for several surveys; resamples hosts |
 | The step survey by survey | `standardize.tripp_by_group`, `tripp_leave_one_out` | Look here before the pooled number |
 | How much of a step is grey, dust, width or colour | `popfit.fit`, `decompose`, `bootstrap` | One likelihood with the survey's magnitude limit inside. Two kinds of host, or a continuous variable, or several. Read `notes`; fit again with `dust_shape=2` and quote the change |
+| To fit supernovae with photometric redshifts and host masses computed with them | `popfit.photoz_alternatives`, `fit(alt=)` | The mass at every redshift. State `prior=` |
+| The same where the host does not hang on the redshift, or several possible hosts | `popfit.redshift_alternatives`, `merge_alternatives`, `fit(alt=)` | State `prior=`. Returns the probability of every redshift and host |
+| Other supernova types in the sample | `popfit.fit(p_ia=)` or `other=True` | A second population through the same selection; gives the share and a probability for each supernova |
+| Light-curve errors that may be too small | `popfit.fit(fit_errors="all")` | One factor per survey; read `notes` |
+| A host result that does not depend on the distance scale or the calibration | `popfit.distance_templates`, `popfit.fit(templates=, template_prior=)` | Shared shifts with a prior; the error of the step then contains them |
+| Whether the dependence on the host is a line, a step or a bend, and whether it changes with redshift | `popfit.compare_shapes`, `fit(host_basis=)` | Host errors are inside the likelihood. Quote the spread when shapes fit equally well |
+| A survey limit stated in observed bands | `popfit.selection_from_depth` | One limit in mB and one colour term per supernova, from the SALT model |
 | To know whether one survey's result predicts another | `popfit.transfer` | All parameters frozen; says which quantity fails |
-| A SYNTHETIC survey with a known answer | `popfit.world`, `popfit.simulate` | Known dust, step and magnitude limit |
+| A SYNTHETIC survey with a known answer | `popfit.world`, `popfit.simulate` | Known dust, step, magnitude limit, share of other types and wrong errors |
 | To know whether your method is biased | `standardize.recovery` | Puts a known step, or none, into SYNTHETIC samples |
 | To know whether a host variable changes the brightness | `compare.cv_eiv`, `eiv.lr_test` | Read `gain_brightness`. The host may shape width and colour in both models |
 | To know whether a new variable predicts better | `compare.cv_gain`, `leave_one_group_out` | Held-out hosts, everything refitted in each draw; also rewards a variable that only tells the width |
@@ -63,7 +84,11 @@ Internal helpers `_arrays` and `_covariance` handle masked measurements, short a
 
 | You want | Use | Good to know |
 |---|---|---|
-| The effect of a distance error on w0 and wa | `cosmoshift.shift` | Shifts only, not tensions |
+| The effect of a distance error on w0 and wa | `cosmoshift.shift`, `read_snana_hd` | Shifts only, not tensions. `SNSample(err=, modes=)` takes shared calibration errors without a square matrix |
+| The distance error that hosts and dust leave at each redshift | `hostbias.distance_bias` | From a `popfit` fit or its parameters, through the survey's own magnitude limit. Hand `dmu`, `edges` and `cov` to `cosmoshift.shift` |
+| How well an effect must be known | `cosmoshift.requirement` | Read the row `w0,wa`: one parameter alone can miss a shift |
+| A Rubin or Roman sample that does not exist yet | `cosmoshift.forecast_sample` | Published forecasts, SYNTHETIC. Floor and zero-point errors are assumptions: set your own |
+| What a photometric redshift error does to distances | `cosmoshift.photoz_dmu` | Bias and scatter per redshift; `response=` if the light curves were refitted |
 | SNANA on a cluster | `snana` | Edits namelists, splits and joins jobs, compares fits, writes GENPDF files |
 
 ## Archives and tables
@@ -72,7 +97,7 @@ Internal helpers `_arrays` and `_covariance` handle masked measurements, short a
 |---|---|---|
 | Any public catalogue, politely and cached | `query` | Legacy Surveys, Pan-STARRS, SDSS, DESI, Gaia, NED, any VizieR table |
 | Forced photometry, TNS and WISeREP | `services.AtlasForced`, `ZtfForced`, `tns_*`, `wiserep_*` | Runs under your account; `dry_run=True` first. Never sends an unclear request twice by itself |
-| Redshift frames, Milky Way dust, air and vacuum | `frames` | Planck 2018 dipole; SFD98 maps read directly |
+| Redshift frames, Milky Way dust, air and vacuum | `frames` | Planck 2018 dipole; SFD98 maps read directly; `sigma_mu` adds lensing to peculiar velocities |
 | Which public datasets exist, and their traps | `sources`, `sncandler data` | Your private table can be merged in |
 | Known mistakes on a topic | `sources.traps`, `sncandler traps` | Each with a remedy |
 

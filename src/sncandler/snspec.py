@@ -87,12 +87,22 @@ PHASE_SLOPES = {("CaHK", "v"): ("ln", -0.0046, 0.0013), ("Si4130", "v"): ("ln", 
                 ("Si6355", "pew"): ("lin", 1.28, 0.19), ("OI7774", "pew"): ("lin", 6.28, 1.06), ("CaNIR", "pew"): ("lin", 6.42, 1.12)}
 _VAC = re.compile(r"(airorvac\s*[=:]\s*'?\s*vac|wavemed\s*[=:]\s*'?\s*vac|\bvacuum\s*[=:]\s*'?\s*(t|true|yes)\b|\bin\s+vacuum\b|vacuum\s+wavelength)", re.I)
 _AIR = re.compile(r"(airorvac\s*[=:]\s*'?\s*air|wavemed\s*[=:]\s*'?\s*air|ctype1\s*[=:]\s*'?\s*awav|em\.wl;obs\.atmos|\bin\s+air\b|air\s+wavelength)", re.I)
-_ERRN = ("ERR", "ERROR", "SIGMA", "FLUX_ERR", "IVAR", "VAR", "VARIANCE")
+_ERRN = ("ERR", "ERROR", "SIGMA", "FLUX_ERR", "FLUX_ERROR", "FLUXERR", "FLUX_SIGMA", "IVAR", "FLUX_IVAR", "VAR", "VARIANCE", "FLUX_VAR")
 _ERRCOL = re.compile(r"((f\w*?_?)?(ivar|var(iance)?|std(ev|dev)?|sig(ma)?|unc(ert(ainty)?)?|er(r(or)?)?s?)(\W.*|_.*)?|e_?flux)$", re.I)     # a text column's name
 _UNIT = {"a": 1., "aa": 1., "angstrom": 1., "angstroms": 1., "nm": 10., "um": 1e4, "micron": 1e4, "microns": 1e4, "m": 1e10}
 
 
 # ------------------------------------------------------------------ reading
+def _flam_per_unit(unit, wave):
+    """Factors from a flux density per hertz (Jy, nJy, erg/s/cm2/Hz) to erg/s/cm2/A at `wave` (A), or None for any other unit."""
+    import astropy.units as u
+    try:
+        cgs = u.Unit(str(unit).strip()).to(u.erg / u.s / u.cm ** 2 / u.Hz)
+    except (ValueError, TypeError, u.UnitConversionError):
+        return None
+    return cgs * 2.99792458e18 / np.asarray(wave, float) ** 2
+
+
 def _as_sigma(name, v):
     """Column `name` as 1 sigma (inverse variance, variance or sigma by its name); nan where it is not positive: no known error."""
     n, v = str(name).upper(), np.where(np.asarray(v, float) > 0, v, np.nan)
@@ -177,7 +187,8 @@ def read_spectrum(path, medium=None, err_column=None):
     wave_unit_evidence = 'FITS' when a recognised unit or log10-A convention already set the scale, else None.
 
     FITS: tables (ESO Phase 3 in nm, SDSS loglam + ivar) and 1-D images with a linear, log10 or WAVE-LOG axis (an ERR / SIGMA /
-    VARIANCE / IVAR extension is used).  Text with 2-3 columns: ZTF DR2 lite, WISeREP, CfA / BSNIP .flm; CSP DR1 (rest-frame wavelengths,
+    VARIANCE / IVAR extension is used).  A flux with a unit per hertz (Jy, nJy, erg/s/cm2/Hz: JWST and other space data) is
+    turned into erg/s/cm2/A.  Text with 2-3 columns: ZTF DR2 lite, WISeREP, CfA / BSNIP .flm; CSP DR1 (rest-frame wavelengths,
     multiplied back by 1 + header z, kept in attrs['z_file']); SNfactory Twins (rest frame, at maximum, already dereddened by
     RBTL: colour removed); SUGAR (rest frame, absolute AB magnitudes -> F_lambda at 10 pc).
     medium overrides the header ('unknown' or None: the header decides).  A text column is read as an error where the release
@@ -194,6 +205,10 @@ def read_spectrum(path, medium=None, err_column=None):
     if p.lower().endswith((".fits", ".fit", ".fts", ".fits.gz")):
         w, f, e, hdr, text, funit, unit_known = _fits(p)
         fmt, src = "fits", "file" if np.isfinite(e).any() else ""
+        if (k := _flam_per_unit(funit, w)) is not None:
+            f, e = f * k, e * k
+            notes.append(f"flux in {funit} (per hertz) turned into erg/s/cm2/A")
+            funit = "erg/s/cm2/A"
     else:
         a, hdr, text, names = _ascii(p)
         w, f, e, fmt, funit = a[:, 0], a[:, 1], np.full(len(a), np.nan), "ascii", ""
@@ -222,6 +237,8 @@ def read_spectrum(path, medium=None, err_column=None):
     med, ev = ("vacuum", "header: " + v.group(0)) if v else (("air", "header: " + a_.group(0)) if a_ else ("unknown", "unstated"))
     if med == "unknown" and fmt == "fits" and str(hdr.get("CTYPE1", "")).strip().upper() in ("WAVE", "WAVE-LOG"):
         med, ev = "vacuum", f"header: CTYPE1={hdr['CTYPE1']}"
+    if med == "unknown" and fmt == "fits" and re.search(r"TELESCOP\s*=\s*'JWST", text):
+        med, ev = "vacuum", "header: TELESCOP=JWST (its pipeline gives vacuum wavelengths)"
     if medium:
         notes += [f"given as {medium}, but the {ev}"] if med not in ("unknown", medium) else []
         med, ev = medium, "given"

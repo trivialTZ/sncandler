@@ -8,7 +8,7 @@
 **Give it a supernova's name. Get its host galaxy, spectra and ZTF light curve, with errors and sources.**
 
 [![CI](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml/badge.svg)](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.10.0-D97706)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.11.0-D97706)](CHANGELOG.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-2563EB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0D9488)](LICENSE)
 
@@ -66,6 +66,11 @@ Each picture is made by a script in [`examples/`](examples/README.md), from publ
 <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/gallery/grey-or-dust-dark.png"><img alt="Two SYNTHETIC surveys in which supernovae in small galaxies look 0.05 mag too faint. Left, dust does it: the gap grows with colour and popfit finds no grey part. Right, the gap is the same at every colour and popfit finds 0.052 mag" src="assets/gallery/grey-or-dust-light.png" width="410"></picture><br><a href="examples/grey_or_dust.py"><b>Dust, or not?</b></a> In both SYNTHETIC surveys supernovae in small galaxies look about 0.05 mag too faint. On the left only dust does it. The usual fit gives a step for both; <code>popfit</code> finds the part that is not dust.<br><sub>Truth: grey part 0 on the left, 0.06 on the right. It needs a large sample and an assumption about the dust: see <a href="docs/limits.md#steps-between-hosts">limits</a></sub></td>
 <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/gallery/shift-cosmology-dark.png"><img alt="Two ellipses in the w0-wa plane: making nearby supernovae 0.01 mag fainter moves w0 by 0.04" src="assets/gallery/shift-cosmology-light.png" width="410"></picture><br><a href="examples/shift_cosmology.py"><b>See what a calibration error does.</b></a> Nearby supernovae made 0.01 mag fainter move w0 by 0.7 of its error. This tests sensitivity and does not measure dark energy.<br><sub>Data: DES-SN5YR, Planck 2018, DESI DR2</sub></td>
 </tr>
+<tr></tr>
+<tr>
+<td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/gallery/how-well-must-we-know-the-host-dark.png"><img alt="SYNTHETIC forecast for Rubin and Roman: how large a host effect may stay uncorrected before it moves w0 and wa by more than their error" src="assets/gallery/how-well-must-we-know-the-host-light.png" width="410"></picture><br><a href="examples/how_well_must_we_know_the_host.py"><b>Ask what Rubin and Roman need.</b></a> SYNTHETIC forecast: how well a host effect must be known before it moves dark energy by more than its error.<br><sub>More on <a href="docs/rubin-roman.md">Rubin and Roman</a></sub></td>
+<td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/gallery/check-your-estimator-dark.png"><img alt="SYNTHETIC samples with a known brightness step, and what the fit finds" src="assets/gallery/check-your-estimator-light.png" width="410"></picture><br><a href="examples/check_your_estimator.py"><b>Check your method.</b></a> Hide a known step in SYNTHETIC supernovae. With typical noise a simple fit returns 0.043 mag for a true 0.060, and −0.013 where there is none; <code>sncandler</code> returns 0.060 and 0.000.</td>
+</tr>
 </table>
 
 ## How it works
@@ -77,16 +82,16 @@ Each picture is made by a script in [`examples/`](examples/README.md), from publ
 
 - **Mass, star formation and age are graded** `ok`, `weak` or `bad`. A `bad` value is left out of its column, and the reason is kept beside it.
 - **Large nearby galaxies are measured on images**, because catalogues cut them into pieces.
-- **Check the data before fitting.** Search 210 documented pitfalls with `sncandler traps` and 66 curated dataset records with `sncandler data`. Some records have access restrictions. Read the policy for the data release you use.
+- **Check the data before fitting.** Search 225 documented pitfalls with `sncandler traps` and 71 curated dataset records with `sncandler data`. Some records have access restrictions. Read the policy for the data release you use.
 
 ## Tested against published data
 
-Hosts, masses, light-curve fits and line velocities were run again with version 0.10.0. The other two rows are from 0.9.0; the [validation record](docs/VALIDATION.md) says what was repeated.
+Hosts, masses, light-curve fits and line velocities were run again with version 0.11.0. The other two rows are from 0.9.0; the [validation record](docs/VALIDATION.md) says what was repeated.
 
 | Question | Test | Result |
 |---|---|---|
 | Is it the published galaxy? | 779 supernovae from five samples | 752 agree; of 653 graded `firm`, 646 |
-| Is the stellar mass right? | 446 SDSS galaxies against GSWLC-X2 | −0.06 dex, scatter 0.09 |
+| Is the stellar mass right? | 446 SDSS galaxies against GSWLC-X2 | −0.07 dex, scatter 0.09 |
 | Also for large nearby galaxies? | 60 galaxies against z0MGS | −0.05 dex, scatter 0.10 (catalogue photometry: −0.34, 0.50) |
 | Are light-curve fits right? | 60 SALT2 fits against ZTF DR2 | x1 +0.004, scatter 0.05; c 0.000, scatter 0.010 |
 | Is photometry on ZTF images right? | 105 epochs of 6 supernovae against ZTF DR2 | flux ratio 1.000; with its own baseline 0.995–1.005 per supernova |
@@ -116,6 +121,7 @@ More [recipes](docs/python.md) and the full [list of modules](docs/modules.md): 
 | [Install](docs/install.md) | Optional parts, templates, clusters without network |
 | [One supernova](docs/supernova.md) · [The host galaxy](docs/host-galaxy.md) | What the two main commands return, all options, how to read the grades |
 | [Python recipes](docs/python.md) · [Modules](docs/modules.md) | Building your own analysis |
+| [Rubin and Roman](docs/rubin-roman.md) | Photometric redshifts and types, uncertain hosts, and what they do to dark energy |
 | [Limits](docs/limits.md) · [Validation record](docs/VALIDATION.md) | What to trust, and how far |
 | [AI agent skill](skill/SKILL.md) | Lets a coding agent use the package correctly |
 

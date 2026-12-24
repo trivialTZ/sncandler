@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import re
+import sys
 import textwrap
 
 from . import __version__
@@ -18,7 +19,6 @@ def _archives(root):
 def _archive_root(action):
     """Project folder when --root is not given: here for pack and clear; for restore the nearest folder above that has an
     archive; for reading, failing that, the project this package lives in."""
-    import sys
     from pathlib import Path
     if action in ("pack", "clear"):
         return "."
@@ -33,7 +33,6 @@ def _archive_root(action):
 
 
 def _archive(a):
-    import sys
     from pathlib import Path
 
     from . import closeout as C
@@ -144,8 +143,38 @@ def _numbers(**values):
             D._cell(value, name, option)
 
 
+def _angle(column):
+    """argparse type for a coordinate: degrees, or 14:03:05.71 and -54:16:25.2, as in a table."""
+    def read(text):
+        from . import dossier as D
+        try:
+            v = D._cell(text, column, "--" + column)
+        except ValueError as e:
+            raise argparse.ArgumentTypeError(str(e)) from None
+        if v is None:
+            raise argparse.ArgumentTypeError("a number is needed")
+        return v
+    return read
+
+
+def _position(words):
+    """(ra, dec) in degrees when the words are two coordinates ('210.77 54.27', '14:03:05.71 +54:16:25.2', '210.77,54.27'), else None: a name."""
+    w = [x for x in re.split(r"[,\s]+", " ".join(words).strip()) if x]
+    if len(w) == 6 and all(re.fullmatch(r"[-+\u2212]?\d+(\.\d*)?", x) for x in w):          # 14 03 05.71 -54 16 25.2
+        w = [":".join(w[:3]), ":".join(w[3:])]
+    if len(w) != 2 or not all(re.fullmatch(r"[-+\u2212]?(\d+\.?\d*|\.\d+)([:hd\u00b0]\d+([:m']\d+(\.\d*)?[s\"]?)?)?(e[-+]?\d+)?", x, re.I) for x in w):
+        return None
+    from . import dossier as D
+    return D._cell(w[0], "ra", "RA DEC"), D._cell(w[1], "dec", "RA DEC")
+
+
+def _workers(a):
+    if a.workers < 1:
+        raise SystemExit("--workers must be positive")
+    return a.workers
+
+
 def _sn(a):
-    import sys
     from pathlib import Path
 
     from . import dossier as D
@@ -157,13 +186,13 @@ def _sn(a):
         raise SystemExit(f"--lc: no such light-curve file: {a.lc}")
     _numbers(ra=a.ra, dec=a.dec, z=a.z, z_err=a.z_err)
     kw = dict(lc=a.lc, spectra=a.spectra, templates=a.templates, salt=_salt(a.salt), host=not a.no_host, refresh=a.refresh,
-              band_map=_band_map(a.band_map))
+              band_map=_band_map(a.band_map), photo_z=a.photo_z)
     if a.list:
         if not a.out:
             raise SystemExit("--list needs --out FOLDER (one JSON per supernova; rerun to resume)")
         if any(r.get("ra") is not None for r in _rows(a.list)):
             print(D.POSITION_NOTICE, file=sys.stderr)
-        done, total = D.run_list(a.list, a.out, picture_too=a.png, theme=a.theme, z=a.z, z_err=a.z_err, **kw)
+        done, total = D.run_list(a.list, a.out, picture_too=a.png, theme=a.theme, workers=_workers(a), z=a.z, z_err=a.z_err, **kw)
         print(f"{done} new, {total} in {a.out}; table: {a.out}/summary.csv")
         return
     ra, dec, z = a.ra, a.dec, a.z
@@ -196,36 +225,33 @@ def _sn(a):
 
 
 def _host(a):
-    import sys
-
     from . import dossier as D
     if a.list and (a.target or a.find or a.json):
         raise SystemExit("--list takes its targets from one file and writes JSON files in --out. Use 'hosts' for identification only")
     if a.find and (a.at_host or a.full or a.quick or a.out):
         raise SystemExit("--find only identifies a host at a supernova position. Use --json for machine-readable output")
+    if a.euclid and not a.find:
+        raise SystemExit("--euclid goes with --find (or with the command 'hosts')")
     if a.quick and a.full:
         raise SystemExit("choose either --quick or --full")
     _numbers(z=a.z, z_err=a.z_err)
     mode = "quick" if a.quick else "full" if a.full else "standard"
-    kw = dict(templates=a.templates, refresh=a.refresh, parts=("name", "dust", "host", "hostspec"), host_mode=mode, at_host=a.at_host)
+    kw = dict(templates=a.templates, refresh=a.refresh, parts=("name", "dust", "host", "hostspec"), host_mode=mode, at_host=a.at_host, photo_z=a.photo_z)
     if a.list:
         if not a.out:
             raise SystemExit("--list needs --out FOLDER (one JSON per row; rerun to resume)")
         _rows(a.list)
         print(D.POSITION_NOTICE, file=sys.stderr)
-        done, total = D.run_list(a.list, a.out, z=a.z, z_err=a.z_err, **kw)
+        done, total = D.run_list(a.list, a.out, workers=_workers(a), z=a.z, z_err=a.z_err, **kw)
         print(f"{done} new, {total} in {a.out}; table: {a.out}/summary.csv")
         return
     name = ra = dec = None
-    if len(a.target) == 2:
-        try:
-            ra, dec = float(a.target[0]), float(a.target[1])
-        except ValueError:
-            name = " ".join(a.target)
-    elif a.target:
-        name = " ".join(a.target)
-    else:
+    if not a.target:
         raise SystemExit("give a supernova name, or RA DEC in degrees")
+    if (at := _position(a.target)) is not None:
+        ra, dec = at
+    else:
+        name = " ".join(a.target)
     if a.at_host and ra is None:
         raise SystemExit("--at-host needs RA DEC (the galaxy's centre)")
     if ra is not None:
@@ -241,7 +267,7 @@ def _host(a):
                 raise SystemExit(f"no position found for {name!r}: give RA DEC")
             if a.z is None and q.get("z", None) is not None:
                 a.z, a.z_err = q.get("z"), q.err("z", None)
-        r, bad, _ = query.find_host(ra, dec, a.z if a.z is not None else nan, a.z_err if a.z_err is not None else nan, refresh=a.refresh)
+        r, bad, _ = query.find_host(ra, dec, a.z if a.z is not None else nan, a.z_err if a.z_err is not None else nan, refresh=a.refresh, euclid=a.euclid)
         if a.json:
             print(json.dumps(D._clean({**r.row(), "down": bad}), indent=1, ensure_ascii=False, allow_nan=False))
             return
@@ -265,7 +291,7 @@ def main(argv=None):
     s = p.add_subparsers(dest="cmd", required=True)
     h = s.add_parser("host", help="the host of a supernova: which galaxy and how sure, mass, star formation, age, size, public spectra",
                      description="sncandler host 'SN 2011fe'  |  sncandler host RA DEC --z Z  (a supernova position)  |  sncandler host RA DEC --z Z --at-host  (the galaxy itself)")
-    h.add_argument("target", nargs="*", help="a supernova name, or RA DEC in degrees")
+    h.add_argument("target", nargs="*", help="a supernova name, or RA DEC in degrees or as 14:03:05.71 +54:16:25.2")
     h.add_argument("--z", type=float, help="heliocentric redshift")
     h.add_argument("--z-err", type=float)
     h.add_argument("--at-host", action="store_true", help="RA DEC are the galaxy's centre, not a supernova's: no host search")
@@ -275,6 +301,9 @@ def main(argv=None):
     h.add_argument("--mass", action="store_true", help=argparse.SUPPRESS)        # legacy flag (now the default)
     h.add_argument("--templates", help="pPXF stellar templates (npz) for --full; default $SNCANDLER_TEMPLATES, else E-MILES")
     h.add_argument("--list", help="many: a csv with name (ra, dec, z, z_err); needs --out; resumable")
+    h.add_argument("--workers", type=int, default=1, help="with --list: processes at once; they share the pace towards each archive")
+    h.add_argument("--photo-z", action="store_true", help="no redshift? use the photometric one of a firm host: z_phot, host_logm_pz (never copied to z or host_logm)")
+    h.add_argument("--euclid", action="store_true", help="with --find: also ask Euclid DR1 (slow; about 1,900 square degrees)")
     h.add_argument("--out", help="folder for <name>.json, .csv and .png (with --list: summary.csv too)")
     h.add_argument("--theme", default="light", choices=["light", "dark"], help="background of the picture (default light)")
     h.add_argument("--lang", default="en", choices=["en", "zh"])
@@ -284,6 +313,7 @@ def main(argv=None):
     hb.add_argument("table")
     hb.add_argument("--out", required=True)
     hb.add_argument("--workers", type=int, default=1)
+    hb.add_argument("--euclid", action="store_true", help="also ask Euclid DR1 (about 1,900 square degrees; a minute more per transient)")
     hb.add_argument("--z-cmb-column", metavar="COLUMN", help="use this column for distances only, keeping z heliocentric")
     hb.add_argument("--refresh", action="store_true", help="repeat all rows and ask the archives again")
     d = s.add_parser("data", help="search the dataset registry")
@@ -309,17 +339,19 @@ def main(argv=None):
     c.add_argument("--root", help="project folder (default: the nearest one above that has an archive; pack and clear: here)")
     c.add_argument("--within", help="grep: only folders whose name matches")
     n = s.add_parser("sn", help="one supernova by name: what public archives know, what can be measured, what was not found")
-    n.add_argument("name", nargs="?", help="SN 2011fe, 2011fe, AT2019abc, ZTF18abcdefg, ASASSN-14lp, ...")
-    n.add_argument("--ra", type=float, help="degrees; with --dec instead of, or beside, a name")
-    n.add_argument("--dec", type=float)
+    n.add_argument("name", nargs="?", help="SN 2011fe, 2011fe, AT2019abc, ZTF18abcdefg, ASASSN-14lp, LSST-AP-DO-<18 digits>, ...")
+    n.add_argument("--ra", type=_angle("ra"), help="degrees, or 14:03:05.71; with --dec instead of, or beside, a name")
+    n.add_argument("--dec", type=_angle("dec"), help="degrees, or -54:16:25.2")
     n.add_argument("--z", type=float, help="heliocentric redshift (used as given)")
     n.add_argument("--z-err", type=float)
     n.add_argument("--table", help="your table (csv with name, ra, dec, optional z, z_err): use this name's row for what is not typed")
     n.add_argument("--list", help="many supernovae: one name per line, or a csv with name (ra, dec, z, z_err); needs --out; resumable")
     n.add_argument("--out", help="folder for <name>.json, .csv and .png (with --list: summary.csv too)")
+    n.add_argument("--workers", type=int, default=1, help="with --list: processes at once; they share the pace towards each archive")
+    n.add_argument("--photo-z", action="store_true", help="no redshift? use the photometric one of a firm host: z_phot, salt_pz_*, host_logm_pz (never copied to z, salt_* or host_logm)")
     n.add_argument("--png", action="store_true", help="with --list: also draw a picture per supernova")
     n.add_argument("--theme", default="light", choices=["light", "dark"], help="background of the picture (default light)")
-    n.add_argument("--lc", help="light-curve file instead of ZTF alerts (SNANA, ZTF DR2, IPAC or ATLAS forced, or csv mjd,band,flux,flux_err,zp)")
+    n.add_argument("--lc", help="light-curve file instead of ZTF and Rubin alerts (SNANA, ZTF DR2, IPAC or ATLAS forced, csv of Rubin forced sources, or csv mjd,band,flux,flux_err,zp)")
     n.add_argument("--band-map", help="rename bands to sncosmo names, e.g. g=ztfg,r=ztfr")
     n.add_argument("--spectra", action="store_true", help="download public TNS and WISeREP spectra and measure Si II 6355")
     n.add_argument("--templates", help="pPXF stellar templates (npz) for the host spectrum; default $SNCANDLER_TEMPLATES")
@@ -328,7 +360,8 @@ def main(argv=None):
     n.add_argument("--json", action="store_true", help="print the JSON instead of the card")
     n.add_argument("--no-host", action="store_true", help="skip the host step")
     n.add_argument("--refresh", action="store_true", help="ask the archives again instead of using the cache")
-    a = p.parse_args(argv)
+    # argparse takes '-54:16:25.2' for an option. A space in front makes it a value.
+    a = p.parse_args([" " + x if re.match(r"-\d+[:d\u00b0]", x) else x for x in (sys.argv[1:] if argv is None else argv)])
     try:
         return _dispatch(a)
     except (ValueError, OSError, re.error) as e:
@@ -340,9 +373,7 @@ def _dispatch(a):
         return _host(a)
     elif a.cmd == "hosts":
         from . import query
-        if a.workers < 1:
-            raise SystemExit("--workers must be positive")
-        R = query.find_hosts(a.table, a.out, workers=a.workers, refresh=a.refresh, z_cmb_column=a.z_cmb_column)
+        R = query.find_hosts(a.table, a.out, workers=_workers(a), refresh=a.refresh, z_cmb_column=a.z_cmb_column, **({"euclid": True} if a.euclid else {}))
         if len(R):
             print(R.get("host_class", R.status).fillna(R.status).value_counts().to_string())
     elif a.cmd == "data":

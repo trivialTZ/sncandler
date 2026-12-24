@@ -24,16 +24,21 @@ Marginal over the latent pair (closed form, no sampling):
     m_i  = (M + mu_th,i + gamma L_i - alpha mx_i + beta mc_i,  mx_i,  mc_i),  mx_i = mu_x + delta_x L_i, mc_i = mu_c + delta_c L_i
     V_ik = A S A^T + diag(sigma_int^2 + v_pec,i, 0, 0) + Sigma_ik,  A = [[-alpha, beta], [1, 0], [0, 1]],
            S = [[sigma_x^2, rho sigma_x sigma_c], [rho sigma_x sigma_c, sigma_c^2]].
-Optional truncation (single state only): the likelihood is conditioned on lo < c_obs < hi,
-    nll += sum_i log P_i,  P_i = Phi((hi - mc_i)/t_i) - Phi((lo - mc_i)/t_i),  t_i^2 = sigma_c^2 + Sigma_i[c, c].
+Optional truncation (single state only): the likelihood is conditioned on lo < c_obs < hi, on lo < x1_obs < hi, or on both,
+    nll += sum_i log P_i,  P_i = Phi((hi - mc_i)/t_i) - Phi((lo - mc_i)/t_i),  t_i^2 = sigma_c^2 + Sigma_i[c, c],  the same for x1.
+With both, the fraction inside is the product of the two: the correlation of the errors of x1 and c is left out of it.
 Analytic gradient; 3 x 3 inverses in closed form. Free parameters (11, or 12 with rho):
     M, alpha, beta, gamma, log sigma_int, mu_x, delta_x, log sigma_x, mu_c, delta_c, log sigma_c [, atanh rho].
 With survey= every survey has its own zero point, mean width and mean colour: M, mu_x, mu_c are those of the first survey (sorted),
 dM_<survey>, dmu_x_<survey>, dmu_c_<survey> the differences of each other one.  One common mean would not do: with noisy x1 or c the
 difference between the surveys then enters delta_x and delta_c, and from there gamma (tests/test_eiv.py).  The likelihood is then the
 restricted one, integrated over these means:
-    nll += 1/2 sum_s ln det J_s,  J_s = sum of V_i^-1 over survey s (with a colour window only its brightness and width rows and columns),
-because maximising over three means per survey makes the scatters too small and alpha, beta and gamma too large when surveys are small
+    nll += 1/2 sum_s ln det J_s,  J_s = sum of V_i^-1 over survey s;
+Under a cut, the inverse covariance B of the measured (x1, c), which is one part of V_i^-1, enters J_s as D B D with
+D^2 = variance inside the window / variance, and nll -= sum_s ln Q_s with Q_s = mean of D^2 over survey s, for x1 and for c.
+Q_s = d(mean inside the window) / d(mean before the cut): the prior is flat in the mean of the values that were kept.
+A prior flat in the mean before the cut has no finite integral.  Without a cut Q_s = 1 and the integral is exact, else Laplace's.
+This is done because maximising over three means per survey makes the scatters too small and alpha, beta and gamma too large when surveys are small
 (SYNTHETIC, 120 surveys of 5: a step of .050 came back as .068 and alpha .150 as .169, integrated as .049 and .150).
 """
 
@@ -60,11 +65,11 @@ class EIVData:
     """y (n, 3) observed (mB, x1, c); Sig (n, K, 3, 3) measurement covariance per state; logw (n, K) log state
     weights (normalised per row, equal if None); mu (n,) mu_th; vpec (n,) distance variance in mag²; L (n,) low-mass
     indicator; groups (n,) bootstrap groups; trunc (lo, hi) the colour
-    window the rows WERE cut to; survey (n,) label: one zero point, mean x1 and mean c each.  Rows with nan, with an impossible
+    window the rows WERE cut to, trunc_x the same for x1; survey (n,) label: one zero point, mean x1 and mean c each.  Rows with nan, with an impossible
     covariance or outside the window are refused by number. For multiple surveys and K > 1, the correction for nuisance
     means uses the state-averaged precision, an approximation to the integral over a mixture."""
 
-    def __init__(self, y, Sig, logw, mu, vpec, L, groups=None, trunc=None, survey=None):
+    def __init__(self, y, Sig, logw, mu, vpec, L, groups=None, trunc=None, survey=None, trunc_x=None):
         self.y = floats(y)
         Sig = floats(Sig)
         if Sig.ndim == 3:
@@ -95,18 +100,22 @@ class EIVData:
         _refuse(~ok, 'have nan or masked values in mB, x1, c, mu, sigma_mu or the host variable')
         _refuse(self.vpec < 0, 'have negative distance variance')
         check_covariance(Sig)
-        self.trunc = None
-        if trunc is not None:
-            window = floats(trunc)
-            if window.shape != (2,) or not window[0] < window[1]:
-                raise ValueError('the colour window must have two limits with lo < hi')
-            if tuple(window) == (-np.inf, np.inf):
-                return
-            self.trunc = tuple(window)
-            if self.K != 1:
-                raise ValueError('truncation is implemented for the single-state likelihood only')
-            _refuse((self.y[:, 2] < window[0]) | (self.y[:, 2] > window[1]),
-                    f'have a colour outside the window {self.trunc}: the window describes a cut, it does not make it; drop them first')
+        self.trunc = self._window(trunc, 2, 'colour')
+        self.trunc_x = self._window(trunc_x, 1, 'x1')
+
+    def _window(self, limits, j, name):
+        if limits is None:
+            return None
+        window = floats(limits)
+        if window.shape != (2,) or not window[0] < window[1]:
+            raise ValueError(f'the {name} window must have two limits with lo < hi')
+        if tuple(window) == (-np.inf, np.inf):
+            return None
+        if self.K != 1:
+            raise ValueError('truncation is implemented for the single-state likelihood only')
+        _refuse((self.y[:, j] < window[0]) | (self.y[:, j] > window[1]),
+                f'have {"a colour" if j == 2 else "an x1"} outside the window {tuple(window)}: the window describes a cut, it does not make it; drop them first')
+        return tuple(window)
 
     def subset(self, idx):
         o = object.__new__(EIVData)
@@ -183,6 +192,31 @@ def _log_window(a, b):
     return out
 
 
+class _Cut:
+    """ln of the fraction of a normal law (mean m, variance v) inside a window, for observed x1 (j = 1) or c (j = 2), and what the
+    gradient needs.  1 + K = variance inside the window / v; s2 is the latent part of v."""
+
+    def __init__(self, j, window, m, v, s2):
+        self.j, self.v, self.t, self.dlt = j, v, np.sqrt(v), s2 / v                       # dlt = d ln t / d ln(latent sigma)
+        a, b = (window[0] - m) / self.t, (window[1] - m) / self.t
+        self.logP = _log_window(a, b)
+        # phi(x) / P evaluated in log space (no underflow far from the window)
+        self.ra, self.rb = (np.exp(-.5 * x * x - .5 * LOG2PI - self.logP) for x in (a, b))
+        self.a, self.b = np.where(np.isfinite(a), a, 0.), np.where(np.isfinite(b), b, 0.)      # open end of a one-sided cut: lim x phi(x) = 0
+        self.dm, self.dls = (self.ra - self.rb) / self.t, (self.a * self.ra - self.b * self.rb) * self.dlt
+        self.K = np.maximum(self.a * self.ra - self.b * self.rb - (self.ra - self.rb) ** 2, 1e-12 - 1)          # v d^2 ln P / d m^2
+
+    def _dK(self, da, db, dlp):
+        a, b, ra, rb = self.a, self.b, self.ra, self.rb
+        dra, drb = -ra * (a * da + dlp), -rb * (b * db + dlp)
+        return da * ra + a * dra - db * rb - b * drb - 2 * (ra - rb) * (dra - drb)
+
+    def slopes(self, weight):
+        """Derivatives with respect to m and ln(latent sigma), with those of the integral over the survey means: weight times dK."""
+        return (self.dm + weight * self._dK(-1 / self.t, -1 / self.t, self.dm),
+                self.dls + weight * self._dK(-self.a * self.dlt, -self.b * self.dlt, self.dls))
+
+
 def unpack(theta, rho_free):
     th = np.asarray(theta, float)
     rho = float(np.tanh(th[11])) if rho_free else 0.
@@ -232,20 +266,27 @@ def nll_grad(theta, D, rho_free=False, want_grad=True):
     lmax = ll.max(axis=1, keepdims=True)
     lse = lmax[:, 0] + np.log(np.exp(ll - lmax).sum(axis=1))
     nll = -float(np.sum(lse))
+    cuts = [_Cut(j, window, m, v[:, 0], s2) for j, window, m, v, s2 in ((1, D.trunc_x, mx, a22, sx2), (2, D.trunc, mc, a33, sc2)) if window is not None]
+    if len(cuts) == 2 and rho_free:
+        raise ValueError('a free correlation of x1 and c is not implemented together with cuts in both')
+    nll += sum(float(q.logP.sum()) for q in cuts)
     if len(D.surveys) > 1:                                                           # integrate over the means of each survey
-        d, sv, w = 3 if D.trunc is None else 2, np.unique(D.sv, return_inverse=True)[1], np.exp(D.logw)
+        sv, w = np.unique(D.sv, return_inverse=True)[1], np.exp(D.logw)
         Vi = np.array([[c11, c12, c13], [c12, c22, c23], [c13, c23, c33]]) / det     # (3, 3, n, K)
-        J = np.zeros((sv.max() + 1, d, d))
-        np.add.at(J, sv, np.einsum('abik,ik->iab', Vi[:d, :d], w))
-        nll += .5 * float(np.linalg.slogdet(J)[1].sum())
-    P = None
-    if D.trunc is not None:
-        lo, hi = D.trunc
-        t = np.sqrt(a33[:, 0])
-        a_, b_ = (lo - mc) / t, (hi - mc) / t
-        logP = _log_window(a_, b_)
-        P = True
-        nll += float(np.sum(logP))
+        Ji = np.einsum('abik,ik->iab', Vi, w)
+        if cuts:
+            Si = np.array([[a33, -a23], [-a23, a22]])[..., 0] / (a22 * a33 - a23 ** 2)[:, 0]          # inverse covariance of (x1, c)
+            root = np.ones((2, D.n))
+            for q in cuts:
+                root[q.j - 1] = np.sqrt(1 + q.K)
+                q.each = 1 / np.bincount(sv, 1 + q.K)
+                nll += float(np.sum(np.log(q.each * np.bincount(sv))))
+            root = root[:, None] * root
+            Ji[:, 1:, 1:] += np.moveaxis(Si * (root - 1), 2, 0)                      # stays positive definite whatever the cuts are
+        J = np.zeros((sv.max() + 1, 3, 3))
+        np.add.at(J, sv, Ji)
+        logdet = np.linalg.slogdet(J)[1]
+        nll += .5 * float(logdet.sum())
     if not want_grad:
         return nll
     R = np.exp(ll - lse[:, None])                                                    # responsibilities (n, K)
@@ -261,7 +302,12 @@ def nll_grad(theta, D, rho_free=False, want_grad=True):
     W[1, 2] = W[2, 1] = wsum(c23, u2, u3)
     W[2, 2] = wsum(c33, u3, u3)
     if len(D.surveys) > 1:
-        W -= np.einsum('abik,ibc,cdik,ik->ad', Vi[:, :d], np.linalg.inv(J)[sv], Vi[:d], w, optimize=True)
+        Jinv = np.linalg.inv(J)[sv]
+        W -= np.einsum('abik,ibc,cdik,ik->ad', Vi, Jinv, Vi, w, optimize=True)
+        if cuts:
+            part = np.moveaxis(Jinv[:, 1:, 1:], 0, 2)
+            W[1:, 1:] -= np.einsum('abi,bci,cdi->ad', Si, part * (root - 1), Si)
+            half = .5 * (part * Si * root).sum(1)
 
     def tr(dV):
         return .5 * float(np.sum(W * dV))
@@ -285,17 +331,14 @@ def nll_grad(theta, D, rho_free=False, want_grad=True):
     if rho_free:
         s = np.sqrt(sx2 * sc2) * (1 - rho * rho)
         g[11] = tr(A @ np.array([[0., s], [s, 0.]]) @ A.T)
-    if P is not None:
-        # phi(x) / P evaluated in log space (no underflow far from the window)
-        ra = np.exp(-.5 * a_ * a_ - .5 * np.log(2 * np.pi) - logP)
-        rb = np.exp(-.5 * b_ * b_ - .5 * np.log(2 * np.pi) - logP)
-        dlp_dmc = -(rb - ra) / t
-        # At an open end of a one-sided cut, lim x phi(x) = 0.
-        dlp_dlsc = (np.where(np.isfinite(a_), a_, 0.) * ra - np.where(np.isfinite(b_), b_, 0.) * rb) * sc2 / (t * t)
-        gc = gc + dlp_dmc
-        g[8] = np.sum(gc)
-        g[9] = np.sum(L * gc)
-        g[10] += np.sum(dlp_dlsc)
+    for q in cuts:
+        dm, dls = q.slopes(half[q.j - 1] / (1 + q.K) - q.each[sv]) if len(D.surveys) > 1 else (q.dm, q.dls)
+        if q.j == 1:
+            gx = gx + dm
+            g[5], g[6], g[7] = np.sum(gx), np.sum(L * gx), g[7] + np.sum(dls)
+        else:
+            gc = gc + dm
+            g[8], g[9], g[10] = np.sum(gc), np.sum(L * gc), g[10] + np.sum(dls)
     if len(D.surveys) > 1:
         g[len(g) - 3 * len(D.surveys) + 3:] = np.concatenate([np.bincount(D.sv, q, len(D.surveys))[1:] for q in (-ub1, gx, gc)])
     return nll, g

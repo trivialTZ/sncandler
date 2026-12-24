@@ -338,6 +338,30 @@ class Basics(unittest.TestCase):
                 self.assertEqual(t.attrs["wave_unit_evidence"], "FITS" if unit else None)
                 self.assertEqual(t.wave_obs.iloc[0], 4000. if unit else 400.)
 
+    def test_flux_per_hertz_becomes_flux_per_angstrom(self):
+        """SYNTHETIC file in the layout of a JWST 1-D spectrum: micron, Jy, FLUX_ERROR.  Read as F_lambda its colours were wrong by 5 log10 of the
+        ratio of the wavelengths (0.43 mag between F129 and F158), and the errors were dropped."""
+        from astropy.io import fits
+        w = np.linspace(6000.0, 53000.0, 900)
+        flam = 1e-17 * (w / 20000.0) ** -2
+        jy = flam * w ** 2 / 2.99792458e18 / 1e-23
+        with tempfile.TemporaryDirectory() as d:
+            for unit, scale, name in (("Jy", 1.0, "FLUX_ERROR"), ("nJy", 1e9, "ERR"), ("erg/s/cm2/Hz", 1e-23, "FLUX_ERR")):
+                h = fits.BinTableHDU.from_columns([fits.Column("WAVELENGTH", "D", unit="um", array=w / 1e4), fits.Column("FLUX", "D", unit=unit, array=jy * scale),
+                                                   fits.Column(name, "D", unit=unit, array=jy * scale * 0.05)], name="EXTRACT1D")
+                p = fits.PrimaryHDU()
+                p.header["TELESCOP"] = "JWST"
+                fits.HDUList([p, h]).writeto(Path(d) / "x1d.fits", overwrite=True)
+                t = S.read_spectrum(Path(d) / "x1d.fits")
+                np.testing.assert_allclose(t.flux, flam, rtol=1e-9)
+                np.testing.assert_allclose(t.err, 0.05 * flam, rtol=1e-9)
+                self.assertEqual((t.attrs["flux_unit"], t.attrs["medium"]), ("erg/s/cm2/A", "vacuum"))
+            h = fits.BinTableHDU.from_columns([fits.Column("WAVE", "D", unit="Angstrom", array=w), fits.Column("FLUX", "D", unit="1e-17 erg/s/cm2/Angstrom", array=flam * 1e17)])
+            fits.HDUList([fits.PrimaryHDU(), h]).writeto(Path(d) / "flam.fits")
+            t = S.read_spectrum(Path(d) / "flam.fits")
+            np.testing.assert_allclose(t.flux, flam * 1e17, rtol=1e-12)
+            self.assertEqual(t.attrs["medium"], "unknown")
+
     def test_resample_conserves_flux_and_scales_errors(self):
         w = np.arange(4000.0, 5000.0, 1.0)
         f = np.random.default_rng(0).normal(1, 0.1, w.size)

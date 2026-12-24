@@ -1,0 +1,183 @@
+[Home](../README.md) · [All pages](README.md)
+
+# Rubin and Roman
+
+These surveys find so many supernovae that chance no longer limits what we learn about their hosts. What is left out of the analysis does. This page goes from the light curve to dark energy, and says at each step what fakes a difference between host galaxies.
+
+[What fakes a host effect](#what-fakes-a-host-effect) · [Light curves](#1-light-curves) · [Host galaxies](#2-host-galaxies) · [Host properties](#3-host-properties) · [The population fit](#4-the-population-fit) · [Dark energy](#5-what-it-does-to-dark-energy) · [What is public](#what-is-public) · [Not tested](#not-tested)
+
+## What fakes a host effect
+
+The true step is 0.040 mag in every row. All supernovae are SYNTHETIC; the [validation record](VALIDATION.md) has the samples.
+
+| Left out | The step comes out as | What puts it right | Then |
+|---|---|---|---|
+| Host masses move with a photometric redshift | **0.055 to 0.057**, and 0.014 to 0.019 where the true step is 0 | `popfit.photoz_alternatives` | 0.037 to 0.039 ± 0.002, and −0.003 to +0.002 |
+| A photometric redshift also moves x1 and colour; it was given as a distance error only | **0.083** | `popfit.photoz_alternatives`, `redshift_alternatives` | 0.039 ± 0.002 |
+| Other types among the supernovae: 2 % and 6 % in the two kinds of host | **0.001** | `popfit.fit(p_ia=)`, or `other=True` | 0.039 ± 0.001 |
+| A classifier only used as a cut at P(Ia) = 0.5 | 0.028 | `p_ia=` for all | 0.039 ± 0.001 |
+| Dust that costs 3.9 and 2.8 mag per mag of colour, and no grey step at all | **0.062 instead of 0** in a Tripp fit | `popfit.fit` | 0.000 ± 0.002 |
+| Host masses from u to y alone, z 0.8 to 1.5 | 0.026 to 0.032, as if it faded | One near-infrared band to z 1.1, two beyond; `hostsed.same_footing` says when | masses right to 0.04 dex |
+| Light-curve errors stated 1.2 times too small | 0.031 | `fit_errors="all"` | 0.038 ± 0.001 |
+| The most likely galaxy taken as the host | 0.032 to 0.035 | `hosts.alternatives` | 0.038 to 0.041 |
+| A distance scale that drifts by 0.015 mag per 0.2 in redshift | 0.047 | `popfit.distance_templates` | 0.040 ± 0.001 |
+
+Not on the list, because they matter less than expected: a magnitude limit that moves with redshift (0.002 mag for one common limit), and errors of the host mass of 0.4 dex (0.001 mag).
+
+## 1. Light curves
+
+`read_lsst` reads alert packets, replies of the brokers ALeRCE and Fink, and tables in the layout of DP1 and DP2. The same column name means different things there: in alerts `psfFlux` is the flux on the difference image, in the forced tables it is the flux on the image itself, host included. `read_lsst` always returns the difference flux, in nJy (zero point 31.4, AB), and a report of what it dropped.
+
+```python
+from sncandler import lightcurves
+
+flux, report = lightcurves.read_lsst("alerts.json")                       # or a DataFrame, a packet, a csv or a parquet file
+flux, report = lightcurves.read_lsst(forced_table, visits=visit_table)    # these tables carry no time: give the Visit table too
+flux = lightcurves.dp2_ab(flux)                                           # DP2 only: the published offsets to AB
+
+fit = lightcurves.fit_salt(flux, z_hel, ebv, band_map=lightcurves.lsst_bands())
+fit["passbands"], fit["n_nights"], fit["visit_scatter"]
+```
+
+- **Passbands.** Before sncosmo 2.13.2 the names `lsstu` to `lssty` mean the curves of 2016. That moves distances by up to 0.04 mag. `lsst_bands()` fetches the official curves v1.9.2.
+- **Many visits in one night** share one error of the SALT model. If `visit_scatter` is well above 1, the errors of the visits are too small: fit `lightcurves.nightly(flux)`.
+- **Supernova light in the reference image** makes x1 too small. `lightcurves.template_light(flux, fit)` finds it from the dates of the image and gives the bias.
+
+For Roman use the model `salt3-nir`, and one passband per detector: the 18 detectors differ by up to 110 Å.
+
+```python
+names = lightcurves.roman_bands()
+flux["band"] = [names[b, s] for b, s in zip(flux.band, flux.detector)]    # band 'f158', detector 1 to 18
+fit = lightcurves.fit_salt(flux, z_hel, ebv, model="salt3-nir")
+```
+
+**With a photometric redshift** never fit at a fixed redshift: its error turns into colour, and the quoted errors do not show it.
+
+```python
+fit = lightcurves.fit_salt_photoz(flux, z_phot, z_phot_err, ebv)          # redshift free, held by a Gaussian prior
+fit["cov_z"]                                                              # covariance of (z, mB, x1, c)
+
+scan = lightcurves.salt_redshift_scan(flux, z_phot, z_phot_err, ebv)      # for a population fit: one fit per redshift, 0.7 s
+scan["z"], scan["lnl"], scan["y"]                                         # how likely the curve is at each redshift, and (mB, x1, c) there
+scan["fit"]                                                               # the fit at z_phot: cut the sample on this one
+```
+
+The light curve narrows the redshift by a factor of 2 to 4. It does not do so as a normal law: with an error of 0.04 (1 + z) it often fits at a second redshift too. The scan keeps both.
+
+## 2. Host galaxies
+
+```python
+from sncandler import hosts, query
+
+cand = hosts.candidates_from_lsst(objects, "dp2")          # your own rows of the Object table, out to 60 arcsec from every supernova
+cand = hosts.mark_gaia_stars(cand, gaia)                   # optional
+D = hosts.decide_many(sne, cand)                           # ra, dec, z, z_err; nothing is sent to an archive; about 5 ms each
+
+decision, down, tables = query.find_host(ra, dec, z, z_err, euclid=True)       # Euclid DR1 through the public archive, slow
+```
+
+Do not cut on `firm`: it depends on the mass of the galaxy. Keep every galaxy that may be the host, with its probability, and let the population fit average over them:
+
+```python
+import numpy as np
+from sncandler import hostcard
+
+c = hosts.candidate_table(D)                                      # one row per galaxy that may be the host
+c = hostcard.candidate_masses(c, "masses", workers=2)             # the same route for the named galaxy and the others
+alt = hosts.alternatives(c, "logm", "logm_err", unseen="mass", zero=10)
+keep = np.nansum(alt["weight"], 1) > 0
+```
+
+`unseen="mass"` stands for the hosts that no catalogue holds: the mean and scatter of log mass of galaxies below the depth at that redshift.
+
+## 3. Host properties
+
+```python
+from sncandler import hostsed, measure
+
+table, ledger = hostsed.combine(hostsed.lsst_measurements(row), ebv_sfd)                    # a row of the Rubin Object table
+table, ledger = hostsed.combine(hostsed.euclid_measurements(row, ground="decam"), ebv_sfd)  # a row of the public Euclid catalogue
+fit = hostsed.fit_pz(table, z_grid, pz, same_fluxes=True)                                   # p(z) as the catalogues give it
+fit["logm_p50"], fit["p_logm_above"], fit["flags"]
+
+check = hostsed.same_footing(fits)                                # do the masses of the sample mean the same at every redshift?
+check["ok"], check["notes"], check["table"]
+```
+
+- **Masses drift with redshift when no band sees the old stars.** With u to y alone log M comes out 0.24 dex too high at z 0.95 (2,613 real COSMOS2020 galaxies). Then 41 % of the hosts at z 0.8–1.1 seem to lie above 10^10 suns instead of 30 %, and only 0.7 of a mass step is left. That looks like a step that fades with time. One band at 1.25 µm repairs it up to z 1.1, two (1.25 and 1.65 µm) up to z 2.
+- **Local stops being local.** `measure.local_dilution` gives the share of a true local contrast that the blurred image still shows. For a 1.5 kpc aperture on a typical disc it falls below one half at z 0.07 in the Legacy Surveys, 0.12 with Rubin and 0.20 in Euclid's near-infrared bands. Roman and Euclid VIS keep more than half at every redshift.
+
+## 4. The population fit
+
+```python
+from sncandler import popfit
+
+k = np.array([s["ok"] for s in scans])                                    # scans: one salt_redshift_scan per supernova
+y = np.array([[s["fit"][q] for q in ("mB", "x1", "c")] for s in scans if s["ok"]])
+cov = np.array([s["fit"]["cov"] for s in scans if s["ok"]])
+
+alt = popfit.photoz_alternatives(z_phot[k], z_phot_err[k], logm[k], logm_err[k], prior="volume", scan=[s for s in scans if s["ok"]])
+cut = popfit.selection_from_depth(z_phot[k], {"lsstr": 23.9, "lssti": 23.5}, c_window=(-0.3, 0.3), x1_window=(-3, 3))
+T, names = popfit.distance_templates(alt["z"], 5)                         # a distance scale that is free in redshift
+
+fit = popfit.fit(*y.T, cov, alt=alt, selection=cut["selection"], p_ia=p_ia[k], fit_errors="all", templates=T, template_names=names, n_jobs=8)
+print(fit["notes"])
+print(fit["params"]["gamma"], fit["err"]["gamma"])                        # the grey step
+print(popfit.decompose(fit)["table"][["part", "value", "err"]])
+```
+
+Apply the cuts to the fits at `z_phot`, and give the same cuts to `selection`. Every part can be left out alone; the table at the top says what that costs.
+
+- **`photoz_alternatives` takes the host mass at every redshift.** The mass was computed from fluxes at the photometric redshift, so it moves with it. The function also needs the mass function of the hosts. It takes that from the sample, or from you (`mass_function=`).
+- **`prior="volume"`** is for a photometric redshift that scatters around the true one. If your code already returns the probability of the redshift, use `prior=None`, with the whole table as `pdf=(grid, p)`.
+- **`p_ia`** is the probability to be type Ia among the supernovae your survey kept. 1 means typed by a spectrum, `nan` not classified. Without a classifier use `other=True`. If its odds may be off, add `other=dict(calibrate=True)`.
+- **Calibration errors** go in as `templates`, the change of (mB, x1, c) per unit of each zero point, with their covariance as `template_prior`. The errors of all parameters then contain them.
+- **Uncertain hosts:** the `alt` of `hosts.alternatives` above goes into the same argument. If every candidate has a redshift of its own: `popfit.merge_alternatives(dict(weight=w), [popfit.photoz_alternatives(z[:, i], z_err[:, i], logm[:, i], prior="volume") for i in range(w.shape[1])])`.
+- **Step, line or bend?** `popfit.compare_shapes(data)` fits all three. `host_basis=("with_z", 0.4)` asks whether the change with the host itself changes with redshift.
+- **Size.** 100,000 supernovae with exact redshifts take 80 s on 8 cores. With photometric redshifts, host masses, types and an error scale, 10,000 take 20 to 45 minutes on one core and 100,000 take 25 minutes on 46. In a script put the call under `if __name__ == "__main__":`.
+
+**What the numbers allow.** 10,000 supernovae with spectra: the grey step to 0.005 mag. 10,000 with photometric redshifts and types: to 0.008 to 0.010 mag, so a step of 0.04 is seen, but not its change with redshift. With 100,000 the statistical error is 0.003 mag. The fit itself is then off by 0.003 to 0.007 mag in the hardest SYNTHETIC samples, so more supernovae do not help until the errors of the redshifts and of the light curves are better known.
+
+**A change with redshift** is harder. A step that shrinks by 0.04 mag per unit redshift came out as 0.057 ± 0.010 with 100,000 supernovae. Do not trust a dust cost that seems to change with redshift: +0.25 per unit redshift came out where there was none.
+
+## 5. What it does to dark energy
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/gallery/how-well-must-we-know-the-host-dark.png">
+  <img alt="Synthetic forecast for Rubin and Roman: a brightness step tied to small galaxies must be known to 0.004 mag, the difference in R_V to 0.05, and a step tied to young stars to 0.002 mag" src="../assets/gallery/how-well-must-we-know-the-host-light.png" width="640">
+</picture>
+
+*SYNTHETIC forecast, drawn by [`how_well_must_we_know_the_host.py`](../examples/how_well_must_we_know_the_host.py).*
+
+A step that is the same at every redshift goes into the absolute magnitude. What moves w0 and wa is its change with redshift: another mix of hosts, or another part of the population above the magnitude limit.
+
+```python
+from sncandler import cosmoshift, hostbias
+
+edges = np.array([0.01, 0.1, 0.2, 0.3, 0.5, 0.8])             # must hold all your redshifts
+b = hostbias.distance_bias(fit, z=t.zCMB, edges=edges, alpha=0.15, beta=3.0, counterfactual={"r": 0, "lt": 0})
+print(b["table"])                                              # what is left if the correction ignores that dust differs between hosts
+
+cmb, bao = cosmoshift.planck18_distance_prior(), cosmoshift.desi_bao("dr2")
+cosmoshift.shift(b["dmu"], sn, cmb, bao, edges=edges, cov_dmu=b["cov"], asimov=True)
+
+future = cosmoshift.forecast_sample()                          # Rubin and Roman, from published numbers
+share = 0.35 + 0.2 * np.minimum(future.zhd, 1)                 # your guess for the share of small galaxies
+cosmoshift.requirement(share, future, cmb, bao, combos="SN+BAO+CMB")
+```
+
+For 10^5 supernovae pass `cosmoshift.SNSample(z, z_hel, err=..., modes=...)`: independent errors plus one column per shared systematic, without a square matrix.
+
+## What is public
+
+- **Rubin alerts** are public without delay. The brokers serve them; `sncandler sn LSST-AP-DO-<18 digits>` reads them by name.
+- **Rubin data previews and releases** are for people with Rubin data rights. The readers here work on your own copy. Keep the rows, and tables made from them, out of public places.
+- **Roman** and **Euclid** releases are public. Euclid asks for an acknowledgement.
+- **Simulations to practise on:** `sncandler data roman`, `sncandler data elasticc`. They are marked SYNTHETIC.
+
+## Not tested
+
+- No real Roman light curve existed in December 2026. The Roman numbers come from public simulations.
+- Crowded Rubin images: shredded and blended galaxies are not in the host tests.
+- The whole chain, from images to w0 and wa, on one simulated survey. From light curves with photometric redshifts to the step it has been run, on SYNTHETIC LSST curves (`tests/validate_chain.py`).
+- The scores of a real classifier, and photometric redshifts of real supernova hosts.

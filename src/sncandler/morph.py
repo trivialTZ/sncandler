@@ -99,6 +99,8 @@ from scipy import fft as sfft
 from scipy.optimize import least_squares, nnls
 from scipy.special import gammaincinv
 
+from ._arrays import floats
+
 FWHM_TO_SIGMA = 1 / 2.354820045
 E_PRIOR = 0.25                     # Gaussian prior width on each softened ellipticity component (Legacy Surveys' Tractor)
 N_RANGE = (0.5, 6.0)               # Tractor's index limits
@@ -106,6 +108,8 @@ G_WALL = -np.log(1 - 0.85)         # softened ellipticity of the wall (|e| = 0.8
 SYS_FLOOR = ((0.5, 0.10), (2.0, 0.05), (np.inf, 0.15))    # (R_e / FWHM below, dex): scatter of from_legacy against HST beyond
                                                           # the quoted errors (COSMOS, 141 galaxies; HST's own scatter included)
 MAX_SHARE = 0.2                    # no size is returned when R_e exceeds this share of the image width (sky and wings undetermined)
+MIN_FWHM_PIX = 1.8                 # below this (detector pixel included) a PSF stamp on the image's own pixels cannot be shifted to a
+                                   # sub-pixel centre: fit_sersic flags it
 MIN_DCHI2 = 25.0                   # extent significance below which no size is returned (chosen on the SYNTHETIC grid bank)
 
 
@@ -382,6 +386,7 @@ def _bands(images, ivars, psfs, masks, k, has_pixel, sampling, bands=None):
     for im, iv, p, m in zip(*(_per_band(x, names, w) for x, w in ((images, "images"), (ivars, "ivars"), (psfs, "psfs"), (masks, "masks")))):
         if np.shape(iv) != np.shape(im) or (m is not None and np.shape(m) != np.shape(im)):
             raise ValueError("image, inverse variance and mask must have the same shape in each band")
+        im, iv = floats(im), floats(iv)                         # entries hidden by a masked array are missing pixels
         iv = np.where(np.isfinite(im) & np.isfinite(iv) & (iv > 0), iv, 0.0)
         if m is not None:
             iv = np.where(m, 0.0, iv)
@@ -615,7 +620,7 @@ def noise_kernel(resid, ivar, use, half=4, clip=4.0):
 def _bootstrap(bands, s, fw, kw, psf_fwhm_err, n_sim, seed, max_nfev, n_starts, kernels=None):
     """Parametric bootstrap: draw the fitted galaxy (with the corrected axis ratio) n_sim times with fresh noise (white from
     ivar, or shaped by `kernels`) and a PSF width drawn from N(1, psf_fwhm_err), refit each with the nominal PSF.  Returns
-    the plain ML draws of (ln R_circ, n, e1, e2) and the values they were drawn at."""
+    the plain ML draws of (ln R_circ, n, e1, e2, flux per band) and the values of the first four they were drawn at."""
     from scipy.signal import fftconvolve
     rng = np.random.default_rng(seed)
     q_in, n_in, th = s["q"], s["n"], s["theta"]
@@ -640,7 +645,7 @@ def _bootstrap(bands, s, fw, kw, psf_fwhm_err, n_sim, seed, max_nfev, n_starts, 
             r = _measure(sims, s["x0"], s["y0"], fw, kw, max_nfev, n_starts)
             if not r["success"] or r["dof"] <= 0:
                 continue
-            draws.append([np.log(r["re_circ"]), r["n"], *qtheta_to_e(r["q_ml"], r["theta"])])
+            draws.append([np.log(r["re_circ"]), r["n"], *qtheta_to_e(r["q_ml"], r["theta"]), *r["flux"]])
         except (ValueError, np.linalg.LinAlgError):
             continue
     return np.array(draws), truth
@@ -678,6 +683,13 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
     e_prior              'wall' (default: no pull toward round, a soft wall at q = 0.08), a number (Gaussian width on each
                          softened component, Tractor uses 0.25: it pulls small elongated galaxies round) or None
     fit_sky              constant sky per band; False holds it at `sky` (default 0)
+    psf_oversample       k: the PSF stamps are on a grid k times finer than the image (odd stamps, centred).  Needed where the
+                         stamp is narrower than about 1.8 pixels, as in space images (flagged).  SYNTHETIC, S/N 200, stamps on the image's own
+                         pixels, FWHM 1.7 and 1.5 pixels (1.35 and 1.0 before the detector pixel): fluxes 1 and 2 % low, size pulls 1.5 and
+                         2.7 wide; with k = 5 no bias and pulls of 1.0
+    psf_has_pixel        True: the stamps already hold the response of the detector pixel; False: the model is integrated over the
+                         pixel.  Coupling between pixels belongs in the stamp too: leaving out 2 % per side made galaxies of
+                         R_e = 1 pixel 0.016 dex too large
     psf_fwhm_err         fractional 1-sigma error of the PSF width; enters the size error, the resolved test and the limit
     calibrate            parametric bootstrap with n_sim draws: corrects the remaining noise bias of the whole estimator and
                          gives its errors (about n_sim + 3 fits)
@@ -699,7 +711,9 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
       x0, y0, flux, flux_err, sky (dicts by band), chi2, dof, dchi2_resolved, fwhm_arcsec (dict by band)
       flux_err           1-sigma noise error of the total flux with centre, size, index and ellipse free (SYNTHETIC, 5 x 100 draws:
                          pulls 0.95-1.09 wide; with the shape held fixed, as up to version 0.8.0, 1.9-7.2).  Not in it: correlated
-                         noise, and the PSF width error (2 % in width moves the flux by 0.1 % for n = 1, 1-2 % for n = 4)
+                         noise, and the PSF width error (2 % in width moves the flux by 0.1 % for n = 1, 1-2 % for n = 4).
+                         With calibrate=True and noise='measured' it is the spread of the draws and holds both (SYNTHETIC, 240
+                         galaxies of S/N 200: pulls 0.8-0.9 wide; without it 2.2-2.9 where the lag-1 correlation is 0.6)
       flux_err_fixed_shape   the same at the fitted shape (dict by band): the error of a colour between bands of one fit (pulls
                          0.90-1.10), because the shape part is common to them
       re_ml_arcsec       plain maximum-likelihood major axis (no correction)
@@ -725,6 +739,8 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
               re0=re0 / pixscale if re0 else None)
     out = dict(re_arcsec=np.nan, re_circ_arcsec=np.nan, re_err_dex=np.nan, re_circ_err_dex=np.nan, re_upper_arcsec=np.nan,
                resolved=False, status="failed", flags=[], fwhm_arcsec=dict(zip(names, np.array(fws) * pixscale)), cal_dex=0.0)
+    if psf_oversample == 1 and fw < MIN_FWHM_PIX:
+        out["flags"].append(f"undersampled PSF: FWHM {fw:.2f} pixels.  Give the PSF on a finer grid (psf_oversample): errors are up to 3 times too small")
     try:
         s = _measure(B, x0, y0, fw, kw, max_nfev, n_starts)
     except (ValueError, np.linalg.LinAlgError) as ex:
@@ -744,6 +760,10 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
             flux_err.append(np.nan)
     fixed = np.array(flux_err)                       # the detection test below is about light at this place, not about its total
     flux_err = np.sqrt(fixed ** 2 * max(s["chi2"] / max(s["dof"], 1), 1.0) + _flux_var_shape(s))
+    empty = np.array([not (b.ivar > 0).any() for b in B])
+    if empty.any():                                  # the solver gives such a band a flux of exactly 0
+        s["flux"], s["sky"] = (np.where(empty, np.nan, s[k]) for k in ("flux", "sky"))
+        out["flags"].append(f"no data in {', '.join(n for n, e in zip(names, empty) if e)}")
     th = s["theta"] % np.pi
     out.update(n=s["n"], n_err=s["se_n"], q=s["q"], q_ml=s["q_ml"], theta_rad=th, x0=s["x0"], y0=s["y0"], chi2=s["chi2"], dof=s["dof"],
                flux=dict(zip(names, s["flux"])), flux_err=dict(zip(names, flux_err)), flux_err_fixed_shape=dict(zip(names, fixed)), sky=dict(zip(names, s["sky"])),
@@ -836,6 +856,8 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
                        re_err_dex=float(_rsd(lmaj) * k / np.log(10)), re_circ_err_dex=float(_rsd(d[:, 0]) * k / np.log(10)),
                        cal_dex=float(np.log10(re_major / s["re_major"])), cal_circ_dex=float(-bias[0] / np.log(10)), n_sim_used=len(d),
                        status="calibrated")
+            if kern is not None:                           # the draws know the correlated noise, the formula above does not
+                out["flux_err"] = dict(zip(names, (float(v) for v in np.where(empty, np.nan, _rsd(d[:, 4:])))))
         else:
             out["flags"].append(f"calibration failed ({len(d)} of {n_sim} draws)")
     out.update(re_arcsec=re_major * pixscale, re_circ_arcsec=re_circ * pixscale, seconds=time.time() - t0)
@@ -953,10 +975,19 @@ def degrade(image, var, psf_in, fwhm_out, pixscale_in, pixscale_out, x0, y0, bet
 
 
 # ------------------------------------------------------------------ real images
-def segment_mask(images, ivars, x0, y0, nsig=2.0, smooth=1.5, grow=3, core=5):
+def segment_mask(images, ivars, x0, y0, nsig=2.0, smooth=1.5, grow=3, core=5, peak=4.0):
     """Mask of other sources by segmentation of the inverse-variance-weighted stack: smoothed S/N above
     nsig, connected regions; the region holding the brightest smoothed pixel within `core` pixels of (x0, y0) is the target,
-    all others are masked and grown by `grow` pixels.  Returns (other_mask, target_mask)."""
+    all others that reach `peak` are masked and grown by `grow` pixels.  Returns (other_mask, target_mask).
+
+    Both limits are in units of the noise of the smoothed image: measured (clipped median and MAD), at least that of white
+    noise, because the pixels of a resampled image are correlated.  Up to version 0.10.0.dev1 there was no `peak` and the noise
+    was taken as white: the mask then removed the highest noise peaks from the sky, the fitted sky sat low and the galaxy came
+    out too bright and too large.  SYNTHETIC (200-270 galaxies each), median change of flux and of R_e by the mask, S/N = matched
+    filter with the pixel ivar: white noise, 13 % of the sky masked, S/N 50 +4 % and +0.013 dex, S/N 200 +1 % and +0.004;
+    pixels with a lag-1 correlation of 0.6, half of the sky masked, S/N 50 +80 % and +0.34 dex, S/N 200 +17 % and +0.09.  Now
+    below 0.6 % and 0.001 dex without neighbours.  REAL, from_legacy on 40 COSMOS galaxies of I = 18-22.5, where the catalogue mask does
+    most of the work: flux -0.5 % (68 %: -1.5 to -0.1), R_e -0.002 dex against before; agreement with HST unchanged."""
     from scipy import ndimage
     names = _names(images, None)
     ims = _per_band(images, names, "images")
@@ -965,6 +996,7 @@ def segment_mask(images, ivars, x0, y0, nsig=2.0, smooth=1.5, grow=3, core=5):
     for im, iv in zip(ims, _per_band(ivars, names, "ivars")):
         if np.shape(im) != num.shape or np.shape(iv) != num.shape:
             raise ValueError("segmentation requires images and inverse variances on the same grid")
+        im, iv = floats(im), floats(iv)
         use = np.isfinite(im) & np.isfinite(iv) & (iv > 0)
         num[use] += im[use] * iv[use]
         den[use] += iv[use]
@@ -974,12 +1006,22 @@ def segment_mask(images, ivars, x0, y0, nsig=2.0, smooth=1.5, grow=3, core=5):
     sn = np.where(good, num / np.sqrt(np.where(good, den, 1)), 0.0)
     sn -= np.median(sn[good])
     sm = ndimage.gaussian_filter(sn, smooth)
-    lab, _ = ndimage.label(sm > nsig / (2 * np.sqrt(np.pi) * smooth))
+    v = sm[good]
+    for _ in range(10):                                   # level and noise of the smoothed sky
+        level, noise = np.median(v), 1.4826 * np.median(np.abs(v - np.median(v)))
+        keep = np.abs(v - level) <= 3 * noise
+        if not noise > 0 or keep.all():
+            break
+        v = v[keep]
+    sm -= level
+    noise = max(noise, 1 / (2 * np.sqrt(np.pi) * smooth))
+    lab, n = ndimage.label(sm > nsig * noise)
     iy, ix = int(round(y0)), int(round(x0))
     box = lab[max(0, iy - core):iy + core + 1, max(0, ix - core):ix + core + 1]
     smb = sm[max(0, iy - core):iy + core + 1, max(0, ix - core):ix + core + 1]
     tl = box.ravel()[np.argmax(np.where(box > 0, smb, -np.inf).ravel())] if (box > 0).any() else 0
-    other = (lab > 0) & (lab != tl)
+    top = np.r_[0.0, ndimage.maximum(sm, lab, np.arange(1, n + 1))] if n else np.zeros(1)
+    other = (lab > 0) & (lab != tl) & (top[lab] > peak * noise)
     target = (lab == tl) if tl > 0 else np.zeros(lab.shape, bool)
     if grow > 0 and other.any():
         other = ndimage.binary_dilation(other, iterations=grow) & ~target
@@ -1023,6 +1065,7 @@ def psf_scale_from_stars(image, ivar, psf, xys, half=10, scales=np.linspace(0.8,
     the 1-sigma error of each s from the chi2 curvature.  A median above 1 means the PSF model is too narrow here.
     Checked on SYNTHETIC stars (tests)."""
     out, err = [], []
+    image, ivar = floats(image), floats(ivar)
     P = [scale_psf(psf, s) for s in scales]
     for x, y in xys:
         ix, iy = int(round(x)), int(round(y))
@@ -1066,6 +1109,7 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
     Returns None below min_stars, else dict(psf (unit sum), fwhm_pix, beta, shear, scales (width of each star relative to
     the common one), width_sd (their SD: how much the PSF varies between these stars), n_stars, n_dropped)."""
     yy, xx = np.mgrid[:2 * half + 1, :2 * half + 1]
+    image, ivar = floats(image), floats(ivar)
     st = []
     for x, y in xys:
         ix, iy = int(round(x)), int(round(y))

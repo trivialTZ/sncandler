@@ -125,3 +125,37 @@ def test_refractive_index_in_either_frame():
     for lam, lim in ((2100.0, 4.5e-8), (3300.0, 1e-8), (6563.0, 3e-9)):
         assert abs(F.refractive_index(lam) - F.refractive_index(lam * F.refractive_index(lam))) < lim
     np.testing.assert_allclose(F.vac_to_air(F.air_to_vac([2100.0, 6562.8])), [2100.0, 6562.8], atol=1e-6)
+
+
+def test_lsst_and_roman_extinction():
+    """LSST bands beside DECam's; Roman bands fall with wavelength and agree with 2MASS where they overlap."""
+    k = F.A_PER_EBV_SFD
+    for b in "griz":
+        assert k[f"lsst_{b}"] == pytest.approx(k[f"decam_{b}"], rel=0.10)
+    lsst = [k[f"lsst_{b}"] for b in "ugrizy"]
+    roman = [k[f"roman_f{n}"] for n in ("062", "087", "106", "129", "158", "184", "213")]
+    assert lsst == sorted(lsst, reverse=True) and roman == sorted(roman, reverse=True)
+    for a, b in (("f129", "2mass_j"), ("f158", "2mass_h"), ("f213", "2mass_k")):
+        assert k[f"roman_{a}"] == pytest.approx(k[b], rel=0.10)
+    for a, b in (("y", "f106"), ("j", "f129"), ("h", "f184")):                                     # Euclid beside its Roman neighbours
+        assert k[f"euclid_{a}"] == pytest.approx(k[f"roman_{b}"], rel=0.10)
+    assert k["lsst_i"] < k["euclid_vis"] < k["lsst_r"]                                              # VIS spans r, i and z
+    assert k["roman_f158"] < k["roman_f146"] < k["roman_f106"]          # the wide filter
+    np.testing.assert_allclose(F.mw_extinction("lsst_r", [0.1, 0.2]), [0.2273, 0.4546])
+
+
+def test_the_host_fit_and_the_table_use_one_coefficient():
+    from sncandler import hostsed
+    for b in ("lsst_u", "roman_f146", "roman_f158", "euclid_vis", "euclid_h", "decam_r"):
+        assert hostsed.mw_coefficient(b) == F.A_PER_EBV_SFD[b] == float(F.mw_extinction(b, 1.0))
+
+
+def test_distance_error_holds_velocity_and_lensing():
+    z = np.array([0.02, 0.2, 1.0])
+    np.testing.assert_allclose(F.sigma_mu(z, lensing=0.0), F.sigma_mu_from_velocity(z))
+    np.testing.assert_allclose(F.sigma_mu(z), np.hypot(F.sigma_mu_from_velocity(z), 0.055 * z))
+    assert F.sigma_mu(0.02) == pytest.approx(F.sigma_mu_from_velocity(0.02), rel=1e-3) and F.sigma_mu(1.0) == pytest.approx(0.055, rel=1e-3)
+    np.testing.assert_allclose(F.sigma_mu([0.05, 0.2, 1.0]), [0.036, 0.014, 0.055], atol=5e-4)
+    assert np.isnan(F.sigma_mu([-0.1, np.nan])).all()
+    with pytest.raises(ValueError):
+        F.sigma_mu(0.1, lensing=-0.05)

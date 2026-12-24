@@ -7,13 +7,13 @@ from scipy.optimize import minimize
 from sncandler import eiv, standardize as st
 
 
-def data(n=400, seed=0, L=None, dmag=0.0, survey=None, trunc=None, keep=None, **kw):
+def data(n=400, seed=0, L=None, dmag=0.0, survey=None, trunc=None, keep=None, trunc_x=None, **kw):
     """SYNTHETIC sample of standardize.synthetic_sample as EIVData."""
     s = st.synthetic_sample(n=n, seed=seed, **kw)
     k = np.ones(n, bool) if keep is None else keep(s)
     L = s["low"] if L is None else L
     return eiv.EIVData(np.column_stack([s["mB"] + dmag, s["x1"], s["c"]])[k], s["cov"][k], None, s["mu"][k], np.zeros(k.sum()), L[k],
-                       trunc=trunc, survey=None if survey is None else survey[k])
+                       trunc=trunc, survey=None if survey is None else survey[k], trunc_x=trunc_x)
 
 
 class Likelihood(unittest.TestCase):
@@ -43,6 +43,66 @@ class Likelihood(unittest.TestCase):
             g = eiv.nll_grad(th, D, rho)[1]
             self.assertEqual(len(g), len(eiv.param_names(D, rho)))
             np.testing.assert_allclose(g, eiv.numgrad(th, D, rho), rtol=1e-5, atol=1e-4)
+
+    def test_a_window_that_cuts_nothing_changes_nothing_with_surveys(self):
+        sv = np.random.default_rng(3).integers(0, 12, 60).astype(str)
+        a, b = data(60, 3, survey=sv), data(60, 3, survey=sv, trunc=(-5., 5.))
+        th = np.r_[-19.2, .12, 2.8, .05, -2.3, -.1, .3, -.1, .02, .01, -2.8, np.zeros(33)]
+        self.assertAlmostEqual(eiv.nll_grad(th, a)[0], eiv.nll_grad(th, b)[0], places=8)
+
+    def test_small_surveys_with_a_colour_cut_keep_the_colour_slope(self):
+        """SYNTHETIC, 60 surveys of 5 cut at |c| < 0.15 with colours of width 0.08: beta 3, step 0.05."""
+        out = []
+        for seed in range(8):
+            r = np.random.default_rng(seed)
+            g, n = np.repeat(np.arange(60), 20), 1200
+            low, off, ox, oc = (r.random(n) < .5) * 1., r.normal(0, .05, 60), r.normal(0, .3, 60), r.normal(0, .03, 60)
+            x, c = ox[g] + .6 * low + r.normal(0, .9, n), oc[g] - .02 * low + r.normal(0, .08, n)
+            y = np.c_[-19.3 + off[g] - .15 * x + 3 * c + .05 * low + r.normal(0, .1, n), x, c] + r.normal(size=(n, 3)) * [.05, .4, .04]
+            k = np.flatnonzero(np.abs(y[:, 2]) < .15)
+            k = np.concatenate([k[g[k] == j][:5] for j in range(60)])
+            D = eiv.EIVData(y[k], np.tile(np.diag([.0025, .16, .0016]), (len(k), 1, 1)), None, np.zeros(len(k)), np.zeros(len(k)), low[k],
+                            trunc=(-.15, .15), survey=g[k].astype(str))
+            f = eiv.fit(D)
+            self.assertEqual(f["stuck"], [])
+            out.append([f["params"][a] for a in ("beta", "alpha", "gamma")])
+        m = np.mean(out, 0)
+        self.assertLess(abs(m[0] - 3.), .15)
+        self.assertLess(abs(m[1] - .15), .02)
+        self.assertLess(abs(m[2] - .05), .03)
+
+    def test_cuts_in_colour_and_width(self):
+        """The density of a cut sample is the density divided by the fraction inside, and the gradient follows, with and without surveys."""
+        from scipy.stats import norm
+        sv = np.array(["A", "B", "C"])[np.random.default_rng(1).integers(0, 3, 90)]
+        for c, x in ((None, (-1.5, 1.)), ((-.1, .15), (-1.5, 1.)), ((-np.inf, .15), (-1.5, np.inf))):
+            a, b = c or (-9., 9.)
+            keep = lambda s: (s["c"] > a) & (s["c"] < b) & (s["x1"] > x[0]) & (s["x1"] < x[1])  # noqa: B023
+            free, D, S = data(90, 3, keep=keep), data(90, 3, keep=keep, trunc=c, trunc_x=x), data(90, 3, keep=keep, trunc=c, trunc_x=x, survey=sv)
+            th = np.r_[-19.2, .12, 2.8, .05, -2.3, -.1, .3, -.1, .02, .01, -2.8]
+            inside = 0.
+            for j, (lo, hi), m, s in ((1, x, -.1 + .3 * D.L, np.exp(-.1)), (2, c or (-np.inf, np.inf), .02 + .01 * D.L, np.exp(-2.8))):
+                law = norm(m, np.sqrt(s ** 2 + D.Sig[:, 0, j, j]))
+                inside += np.log(law.cdf(hi) - law.cdf(lo)).sum()
+            self.assertAlmostEqual(eiv.nll_grad(th, D)[0], eiv.nll_grad(th, free)[0] + inside, places=8)
+            for q, t in ((D, th), (S, np.r_[th, .05, -.04, .3, -.2, .02, -.01])):
+                np.testing.assert_allclose(eiv.nll_grad(t, q)[1], eiv.numgrad(t, q), rtol=1e-5, atol=1e-4)
+        with self.assertRaisesRegex(ValueError, "x1 outside the window"):
+            data(90, 3, trunc_x=(-1., 1.))
+
+    def test_a_first_step_far_outside_the_windows_stays_finite(self):
+        """The optimizer looks there; the matrix of the survey means must stay positive definite."""
+        s = st.synthetic_sample(n=400, seed=5)
+        k = (np.abs(s["c"]) < .1) & (np.abs(s["x1"]) < 1.)
+        C = s["cov"][k] * 4
+        C[:, 1, 2] = C[:, 2, 1] = .6 * np.sqrt(C[:, 1, 1] * C[:, 2, 2])
+        D = eiv.EIVData(np.column_stack([s["mB"], s["x1"], s["c"]])[k], C, None, s["mu"][k], np.zeros(k.sum()), s["low"][k], trunc=(-.1, .1),
+                        trunc_x=(-1., 1.), survey=np.arange(k.sum()) % 40)
+        for mu_x, mu_c in ((4., .5), (-4., -.4), (3., -.3)):
+            th = np.r_[-19.2, .12, 2.8, .05, -2.3, mu_x, .3, -.1, mu_c, .01, -2.8, np.zeros(117)]
+            f, g = eiv.nll_grad(th, D)
+            self.assertLess(f, 1e6)
+            np.testing.assert_allclose(g, eiv.numgrad(th, D, h=1e-5), rtol=1e-4, atol=1e-2)
 
     def test_formula_error_is_the_half_unit_contour(self):
         D = data(500, 4, step=.05)

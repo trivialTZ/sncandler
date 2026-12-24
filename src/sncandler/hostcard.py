@@ -101,7 +101,18 @@ def _row_at(d, ra, dec):
         return None
     near = t[(t.sep <= 2.0) & (t.type.astype(str).str.strip() != "DUP")] if len(t) else t
     d.ask("host", "Legacy Surveys", FOUND if len(near) else NONE, "nearest source within 2\"" if len(near) else "no source within 2\" of the position")
-    return hostsed._fold(near.iloc[0], t)[0] if len(near) else None
+    if not len(near):
+        return None
+    row, folded = hostsed._fold(near.iloc[0], t)
+    if folded:
+        _folded(d)
+    return row
+
+
+def _folded(d):
+    """Say in the card of a galaxy at a given position that another galaxy was measured."""
+    d.put("host_folded", True, source="hostsed", note="the source at this position lies in the light of a galaxy at least ten times brighter and was taken as a piece of it: "
+          "photometry, mass and star formation are those of that galaxy")
 
 
 def _grade_put(d, key, value, err, unit, source, note, grade, why):
@@ -186,6 +197,16 @@ def _flow_sigma(d):
     return math.hypot(300.0 / sky.C_KMS, max(0., _f(d.err("z")) or 0.))
 
 
+def _flow_errors(d, z_cmb):
+    """What the redshift error does to a galaxy at its flow distance, as errors of ln: (size in kpc, luminosity, luminosity / size).
+    All three are sigma_z / z, 2 sigma_z / z and sigma_z / z nearby only.  At z 1 the angular scale hardly changes with redshift: a photometric
+    redshift good to 0.06 moves a size in kpc by 1.5 %, not 6 %."""
+    e = _flow_sigma(d)
+    z = np.array([max(z_cmb - e, z_cmb / 3), z_cmb, z_cmb + e])         # an error as large as z itself: ln D has no lower end
+    size, lum = np.log(sky.COSMO.kpc_per_arcsec(z)), 2 * np.log(sky.COSMO.luminosity_mpc(z))
+    return tuple(float(np.ptp(x)) / 2 for x in (size, lum, lum - size))
+
+
 def _flow_distance(d, h, z_hel, z_cmb):
     from . import bigphot
     dist = bigphot.distance(h.ra, h.dec, z_cmb, sources=(), z_hel=z_hel, sigma_v=sky.C_KMS * _flow_sigma(d))
@@ -204,6 +225,8 @@ def _sed(d, h, z_hel, z_cmb):
         d.ask("host", "host photometry", FAILED, e)
         return None, None
     big = p.checks.get("method") == "bigphot"
+    if h.catalog == "given" and "folded_from_sep_arcsec" in p.checks:
+        _folded(d)
     T = p.table
     used = T[(T.status == "ok") & T.fit.astype(bool)].band.tolist()
     lost = sorted({str(s) for s in T[T.status == "source_down"].source})
@@ -311,6 +334,44 @@ def _sed(d, h, z_hel, z_cmb):
     return p, o
 
 
+def mass_photoz(d, z, lo, hi):
+    """Mass and star formation of the host averaged over its photometric redshift (hostsed.fit_pz), from the photometry that body() left in d.
+    z, lo, hi: the most probable redshift and the 95 % limits; the probability is two half normal laws that meet at z.  Keys host_logm_pz,
+    host_p_logm_above_10_pz and host_log_sfr_pz: a table never mixes them with masses at a measured redshift."""
+    from . import hostsed
+    p, svc = d.extra.get("host_phot"), "SED fit with a photometric redshift"
+    if p is None or p.checks.get("bad") or not d.get("host_bands", None):
+        d.ask("host", svc, NOT_ASKED, "no usable photometry")
+        return
+    if p.checks.get("method") == "bigphot":
+        d.ask("host", svc, NOT_ASKED, "a large nearby galaxy: a photometric redshift says nothing about its distance")
+        return
+    left, right = max((z - lo) / 1.96, 2e-3), max((hi - z) / 1.96, 2e-3)
+    q = np.unique(np.r_[z + left * np.linspace(-2.5, 0, 9), z + right * np.linspace(0, 2.5, 9)])
+    q = q[q > 0.005]
+    try:
+        o = hostsed.fit_pz(p, q, np.exp(-0.5 * np.where(q < z, (q - z) / left, (q - z) / right) ** 2), same_fluxes=True)
+    except (SourceDown, sedgrids.Missing) as e:
+        d.ask("host", svc, FAILED, e)
+        return
+    except ValueError as e:
+        d.ask("host", svc, NONE, str(e))
+        return
+    if _f(o.get("logm_p50")) is None:
+        d.ask("host", svc, NONE, _why(o.get("flags", [])) or "no usable fit")
+        return
+    d.extra["host_fit_pz"] = o
+    d.ask("host", svc, FOUND, f"{o.get('n_bands')} bands, {o['n_z']} redshifts, chi2 {o.get('chi2_min', np.nan):.1f}")
+    note = "averaged over the photometric redshift, which was made with the same fluxes; Kroupa-like IMF (BC03); error = fit, redshift and systematic"
+    for k, unit in (("logm", "log10 Msun"), ("log_sfr", "log10 Msun/yr")):
+        a, b = o.get(f"{k}_p16_tot", o.get(f"{k}_p16")), o.get(f"{k}_p84_tot", o.get(f"{k}_p84"))
+        g = o.get(f"grade_{k}", "ok")
+        why = _why(o.get("flags", []), levels=("bad",) if g == "bad" else ("bad", "check")) or ("the 68 % interval is wide" if g == "weak" else "")
+        _grade_put(d, f"host_{k}_pz", o.get(f"{k}_p50"), 0.5 * (b - a) if _f(a) is not None and _f(b) is not None else None, unit, "hostsed.fit_pz", note, g, why)
+    if "host_logm_pz" in d.values:
+        d.put("host_p_logm_above_10_pz", o["p_logm_above"][10.0], None, "", "hostsed.fit_pz", "share of the probability above log M = 10, redshift included")
+
+
 # ------------------------------------------------------------------ size and where the supernova sits
 def _ellipse(hd, row, p):
     """(type, r_half arcsec, e1, e2, sersic, ra, dec, source) of the host's half-light ellipse: images for a large galaxy, else Tractor."""
@@ -337,7 +398,7 @@ def _site(d, hd, row, p, sn_ra, sn_dec, z_hel, z_cmb, pos_err, mode):
         from . import bigphot
         zk = bigphot.z_cmb_for_distance(dist["mpc"], _f(z_hel) or 0.0)
     kpa = float(sky.COSMO.kpc_per_arcsec(zk))
-    e_dist = dist["err_mpc"] / dist["mpc"] if dist else (_flow_sigma(d) / zk if np.isfinite(kpa) else np.nan)
+    e_dist = dist["err_mpc"] / dist["mpc"] if dist else (_flow_errors(d, zk)[0] if np.isfinite(kpa) else np.nan)
     # A spectrum found after the match can change z. A measured distance can supersede z even without an ellipse.
     sep = _f(d.get("host_sep_arcsec"))
     if has_sn and sep is not None and np.isfinite(kpa):
@@ -392,11 +453,13 @@ def _site(d, hd, row, p, sn_ra, sn_dec, z_hel, z_cmb, pos_err, mode):
     if bool(pp.measured):
         d.put("sn_angle_major_deg", pp.angle_major, pp.get("angle_major_err"), "deg", "hostparams.sn_position", "0 = along the major axis")
     if logm is not None and "v_sn" in pp and _f(pp.v_sn) is not None:
-        # The mass error already includes D^2. The same distance sets R, so M/R scales with D, not D^2.
+        # The mass error already includes D^2. The same distance sets R, so M/R scales with D, not D^2 (with a redshift: D_L^2 / D_A).
         sigma_m = _f(d.err("host_logm")) or 0.1
         fit = d.extra.get("host_fit", {})
         distance_m = _f(fit.get("dist_dex_in_mass") if fit else d.extra.get("host_colour_fit", {}).get("sig_dist")) or 0.
-        sm = .5 * np.log(10) * math.hypot(math.sqrt(max(0., sigma_m**2 - distance_m**2)), .5 * distance_m)
+        _, lum, ratio = (0., 2., 1.) if dist or not np.isfinite(kpa) else _flow_errors(d, zk)
+        shared = np.log(10) * distance_m * ratio / lum
+        sm = .5 * math.hypot(np.log(10) * math.sqrt(max(0., sigma_m**2 - distance_m**2)), shared)
         d.put("v_esc_sn", pp.v_sn, math.hypot(_f(pp.get("v_sn_err")) or 0, pp.v_sn * sm), "km/s", "hostparams.sn_position / measure.escape_speed",
               "stars only (no dark matter or gas); error includes the shared distance of mass and size")
         d.put("v_esc_re", pp.v_re, pp.v_re * math.hypot(sm, .5 * e_radius), "km/s", "measure.escape_speed",
@@ -479,7 +542,7 @@ def _sfr_error(d, sigma, z_cmb):
         if _f(d.err("host_distance_mpc")) is not None:
             distance = 2 * d.err("host_distance_mpc") / d.get("host_distance_mpc") / np.log(10)
     elif distance is None and (_f(z_cmb) or 0) > 0:
-        distance = 2 * _flow_sigma(d) / z_cmb / np.log(10)
+        distance = _flow_errors(d, z_cmb)[1] / np.log(10)
     if distance is None or _f(sigma) is None:
         return sigma, "; distance error unavailable"
     return math.hypot(sigma, distance), "; includes the shared distance error"
@@ -590,7 +653,8 @@ def spectra(d, hd, sn_ra, sn_dec, z_hel, z_cmb, ebv_sf11, templates=None, mode="
     # a spectrum at another redshift than the adopted one is another object (or the host is not this galaxy): kept in the list, not combined
     from .hosts import z_tolerance
     if _f(z_hel) is not None and "z" in m:
-        tol = max(0.002, float(z_tolerance(z_err if _f(z_err) is not None else np.nan)))
+        dz = _f(z_err) or 0.0                 # beyond 3 z_err it is another object; a photometric redshift allows more than z_tolerance
+        tol = max(0.002, float(z_tolerance(dz or np.nan)), 3 * dz)
         off = use[(use.z.astype(float) - z_hel).abs() > tol]
         for r in off.itertuples():
             d.notes.append(f"the {r.survey} spectrum at the host position has z {float(r.z):.5f}, the adopted z is {z_hel:.5f}: not combined "
@@ -600,6 +664,16 @@ def spectra(d, hd, sn_ra, sn_dec, z_hel, z_cmb, ebv_sf11, templates=None, mode="
                 bad = HSP.flag("log_sfr_ha_ap", "different_redshift", f"{r.survey} {r.id}: the host distance does not apply", "bad")
                 m.at[r.Index, "flags"] = (r.flags if isinstance(r.flags, list) else []) + [bad]
         use = use.drop(index=off.index)
+        # allowed by the error of a photometric redshift only: line ratios and indices stand, a luminosity at the adopted distance does not
+        far = use[(use.z.astype(float) - z_hel).abs() > max(0.002, float(z_tolerance(dz or np.nan)))]
+        for r in far.itertuples():
+            d.notes.append(f"the {r.survey} spectrum of the host gives z {float(r.z):.5f}, the adopted z is {z_hel:.5f} +- {dz:.3g}: run again with the spectrum's redshift")
+            if "log_sfr_ha_ap" in use:
+                use = use.copy()
+                use.loc[r.Index, "log_sfr_ha_ap"] = np.nan
+        if dz > 0.02 and len(use) and use.z.max() - use.z.min() > 0.002:
+            d.notes.append("host spectrum redshifts disagree and the adopted one is too uncertain to choose: spectra not combined")
+            use = use.iloc[:0]
     elif "z" in use and use.z.max() - use.z.min() > 0.002:
         d.notes.append("host spectrum redshifts disagree and there is no adopted redshift: spectra not combined")
         use = use.iloc[:0]
@@ -731,8 +805,47 @@ def _fibre(d, h, row, z_hel, z_cmb):
 
 
 # ------------------------------------------------------------------ one call
-def host(name=None, ra=None, dec=None, z=None, z_err=None, at_host=False, mode="standard", templates=None, refresh=False):
+def host(name=None, ra=None, dec=None, z=None, z_err=None, at_host=False, mode="standard", templates=None, refresh=False, photo_z=False):
     """Dossier of the host alone (steps name, dust, host, hostspec; no light curve, no supernova spectra).
-    name: a supernova's name; or ra, dec of the supernova; or, with at_host=True, of the galaxy itself.  z heliocentric."""
+    name: a supernova's name; or ra, dec of the supernova; or, with at_host=True, of the galaxy itself.  z heliocentric.
+    photo_z: where nothing gives a redshift, use the photometric one of a firm host, under keys of its own (see dossier.build)."""
     from . import dossier as D
-    return D.build(name, ra, dec, z, z_err, templates=templates, refresh=refresh, parts=("name", "dust", "host", "hostspec"), host_mode=mode, at_host=at_host)
+    return D.build(name, ra, dec, z, z_err, templates=templates, refresh=refresh, parts=("name", "dust", "host", "hostspec"), host_mode=mode, at_host=at_host, photo_z=photo_z)
+
+
+def candidate_masses(c, outdir, workers=1, mode="standard", photo_z=True, **kw):
+    """The stellar mass of every galaxy in hosts.candidate_table, by the same route as a card: `c` with logm, logm_err, logm_scale and logm_from added.
+
+        c = hosts.candidate_table(query.find_hosts("sne.csv", "hosts.csv"))
+        c = hostcard.candidate_masses(c, "masses")
+        alt = hosts.alternatives(c, "logm", "logm_err", unseen="mass", zero=10)
+
+    One dossier per galaxy goes to `outdir` (dossier.run_list with at_host: resumable, workers share the pace).  Each is measured at c.z.  A galaxy
+    without one gets the spectrum at its centre or, with photo_z, its photometric redshift; logm_from says 'photo-z' then.
+    nan where no usable mass came out, and where the card measured the brighter galaxy that a companion lies in (host_folded).  The hosts in doubt are
+    often close pairs, for which the standard card gives no mass (bad grade); alternatives() counts what is lost.  mode 'quick' takes
+    colour masses from catalogue rows: faster, fewer gaps, another scale (measure.MASS_SCALES).  Do not mix the two."""
+    import pathlib
+
+    import pandas as pd
+
+    from . import dossier as D
+    g = c[c.kind != "unseen"]
+    c, out = c.assign(logm=np.nan, logm_err=np.nan, logm_scale="", logm_from=""), pathlib.Path(outdir)
+    if not len(g):
+        return c
+    out.mkdir(parents=True, exist_ok=True)
+    g[["name", "ra", "dec", "z"]].to_csv(out / "candidates.csv", index=False)
+    D.run_list(out / "candidates.csv", out, workers=workers, at_host=True, host_mode=mode, photo_z=photo_z, **{"parts": ("name", "dust", "host"), **kw})
+    m = pd.read_csv(out / "summary.csv", low_memory=False)              # one row per galaxy, in the order given
+    other = m.host_folded.notna().to_numpy() if "host_folded" in m else np.zeros(len(m), bool)
+    c.loc[g.index[other], "logm_from"] = "none: piece of a brighter galaxy"
+    for tag, source in (("", "z"), ("_pz", "photo-z")):
+        if f"host_logm{tag}" in m:
+            v = pd.to_numeric(m[f"host_logm{tag}"], errors="coerce").to_numpy(float)
+            e = pd.to_numeric(m.get(f"host_logm{tag}_err", np.nan), errors="coerce") if f"host_logm{tag}_err" in m else np.nan
+            new = np.isfinite(v) & ~other & np.isnan(c.loc[g.index, "logm"].to_numpy(float))
+            i = g.index[new]
+            c.loc[i, "logm"], c.loc[i, "logm_err"], c.loc[i, "logm_from"] = v[new], np.broadcast_to(np.asarray(e, float), v.shape)[new], source
+            c.loc[i, "logm_scale"] = m["host_logm_scale"].fillna("").to_numpy(str)[new] if tag == "" and "host_logm_scale" in m else "hostsed"
+    return c

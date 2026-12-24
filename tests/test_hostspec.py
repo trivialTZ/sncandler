@@ -188,7 +188,7 @@ class Lines(unittest.TestCase):
         t = flat(dict(Halpha=3000.0, NII6584=900.0, Hbeta=1000.0), cont=5.0, noise=2.0)
         for blue, red, ok in ((45.0, 4.0, False), (2.0, 30.0, False), (np.nan, 2.6, True), (2.6, np.nan, True)):       # False: quoted wrong
             L, _ = H.fit_lines(t.assign(fwhm=np.where(t.wave_vac < 6000.0, blue, red)), 0.02, trough_ew=0.0)
-            self.assertTrue(np.isfinite(L.at["Hbeta", "flux"]) and (ok or L.at["Hbeta", "flags"] == "sig_at_bound"))
+            self.assertTrue(np.isfinite(L.at["Hbeta", "flux"]) and (ok or "sig_at_bound" in L.at["Hbeta", "flags"]))
             if ok:
                 self.assertAlmostEqual(L.at["Hbeta", "flux"] / 1000.0, 1.0, delta=0.03)
 
@@ -513,6 +513,31 @@ def test_dn4000_ignores_nan_outside_the_bands():
     bad = lam == 3820.0
     out = hs.dn4000(lam, np.where(bad, np.nan, flux), np.where(bad, np.nan, var))
     assert out["reason"] == "" and abs(out["value"] - hs.dn4000(lam, flux, var)["value"]) < 1e-12
+
+
+def test_mw_dust_follows_the_law_into_the_infrared_and_ultraviolet():
+    """The correction was held at its 9090 A value for every redder pixel: 2.6 % too much at 1.035 micron and 7.7 % at 1.5 micron for E(B-V) = 0.1."""
+    from sncandler import dustlaw
+    w = np.array([1500.0, 2500.0, 3650.0, 6500.0, 9000.0, 9800.0, 10350.0, 15000.0, 19000.0])
+    t = H._table(w, np.ones(w.size), np.full(w.size, 4.0), w / 1000, frame_in="vacuum")
+    out = H.deredden_mw(t, 0.1)
+    want = 10 ** (0.4 * dustlaw.a_lambda(H.vac_to_air(w), 0.1, 3.1, "ccm89"))
+    np.testing.assert_allclose(out["flux"], want, rtol=1e-12)
+    np.testing.assert_allclose(out["ivar"], 4.0 / want ** 2, rtol=1e-12)
+    assert np.isfinite(H.deredden_mw(H._table(np.array([4.0e4, 5.0e4]), np.ones(2), np.ones(2), np.ones(2)), 0.1)["flux"]).all()
+
+
+def test_line_flux_at_prism_resolution():
+    """SYNTHETIC lines through R 100, 150 and 2000: the instrument alone is wider than 600 km/s below R 212, the old limit of the
+    line width (R 100: 0.3 of the flux and a ratio [N II]/Halpha 5 times too high, both with small errors)."""
+    truth = dict(Halpha=100.0, NII6584=30.0, Hbeta=35.0, OIII5007=40.0)
+    for R in (100, 150, 2000):
+        t = flat(truth, z=1.0, noise=0.02, fwhm=13000.0 / R, lo=9000.0, hi=14000.0, step=min(10.0, 6500.0 / R), draw=False)
+        t["fwhm"] = 13000.0 / R
+        L, _ = H.fit_lines(t, 1.0, trough_ew=0.0)
+        for n in ("Halpha", "Hbeta", "OIII5007"):
+            assert abs(L.at[n, "flux"] / truth[n] - 1) < 0.05, (R, n, L.at[n, "flux"])
+        assert abs(L.at["NII6584", "flux"] / 30.0 - 1) < 0.05, (R, L.at["NII6584", "flux"])
 
 
 if __name__ == "__main__":

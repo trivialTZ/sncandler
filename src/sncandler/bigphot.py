@@ -78,6 +78,7 @@ import numpy as np
 import pandas as pd
 
 from . import frames, hostsed, query, sky
+from ._arrays import floats
 
 VIEWER = "https://www.legacysurvey.org/viewer/fits-cutout"
 NATIVE = {"ls-dr10": 0.262, "ls-dr9-north": 0.262, "unwise-neo7": 2.75, "unwise-w3w4": 2.75, "galex": 1.5}
@@ -103,6 +104,7 @@ MAX_PIXELS = 600
 FILTER_A25 = {"W3": 139.0, "W4": 278.0}   # arcsec: from this D25 / 2 on (half a box of the coadds' background filter) the band is not used
 BLEED_G = 11.0            # Gaia G: brighter stars also get a cross (3 x their radius long) for bleed trails and spikes
 STAR_SNR = 4.0            # parallax or proper-motion S/N above which a Gaia source on the galaxy is a foreground star
+CORE_A25 = 0.05           # stars closer to the centre than this many a25 are not masked, a mask would take the nucleus (flag star_on_nucleus)
 GROW = 2.5                # catalogued size too small (the light still rises at the largest aperture): a25 x GROW, at most twice
 MIN_A25 = 10.0            # arcsec: images are not worth it below this (the catalogue route is fine)
 KNOT_RATIO = 0.25         # a catalogued entry inside a galaxy and smaller than this fraction of it is a piece of it (HII region, knot)
@@ -639,6 +641,7 @@ def sky_level(img, good, R, r_in, r_out, theta_map, n_sec=16, nsig=2.5, centre=N
     Pixel noise from source-clipped pixels. Returns dict(level, err_level, pix_sd, corr (noise of 4x4-pixel sums over the white
     prediction), n_pix, n_sectors, inner_outer, centre, gradient in image units per pixel)."""
     from scipy.ndimage import binary_dilation
+    img = floats(img)
     ann = good & np.isfinite(img) & (R >= r_in) & (R < r_out)
     if ann.sum() < 50:
         return None
@@ -728,6 +731,7 @@ def measure_band(img, cov, mask, R, sky_, pixscale, a25, r_max, step=None, centr
     pixel point-symmetric through the centre (x, y pixels) where that one is good, else with the mean of their elliptical
     ring (R: semi-major axis map, arcsec); curve of growth out to r_max.  img in nanomaggies per pixel.
     Returns dict(sky, r (outer ring edges), cog, npix, ring_flux, ring_err, fill_flux, fill_ring_flux, nodata, nmask), or None."""
+    img = floats(img)
     im = _subtract_sky(img, sky_)
     cov = cov & np.isfinite(img)
     good = cov & ~mask
@@ -1074,6 +1078,14 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
             d["flags"].append(flag("w3_offset", "W3 totals run 0.06 mag (D25/2 < 45\") to 0.14 mag (80-139\") fainter than z0MGS, whose coadds skip the background "
                                                 "filter: inside the 15 % error floor.", "note"))
         out_bands[key] = d
+    if stars is not None and len(stars) and out_bands.get("r", {}).get("flux_nmgy", 0) > 0:
+        dx, dy = sky.offsets(stars.ra.to_numpy(float), stars.dec.to_numpy(float), ra0, dec0)
+        u = sky.ellipse_radius(dx, dy, a25, float(np.clip(g["q"], 0.15, 1)), np.radians(float(g["pa_deg"])))
+        on = (u <= CORE_A25) & ((stars.plx_snr.to_numpy(float) > STAR_SNR) | (stars.pm_snr.to_numpy(float) > STAR_SNR))
+        share = float(np.sum(10 ** (-0.4 * (stars.g.to_numpy(float)[on] - 22.5)))) / out_bands["r"]["flux_nmgy"]
+        if share > 0.02:                              # a mask there would take the nucleus: say how much light it is (G read as r)
+            flags.append(flag("star_on_nucleus", f"a Gaia source with a measured parallax or motion lies on the nucleus (within {CORE_A25 * a25:.1f}\") and is not "
+                                                 f"masked: up to {min(share, 1):.0%} of the r light is its. Look at the image.", "check"))
     # northern z for large galaxies: the MzLS mosaics lose smooth light (module lessons)
     if "z" in out_bands and out_bands["z"].get("layer") == "ls-dr9-north" and a25 >= LARGE_A25:
         out_bands["z"]["status"] = "rejected"
@@ -1142,7 +1154,7 @@ def _tile_band(results, centres, out_bands, layers, c, b, g, stars, others, a25,
 
 def _mask(wcs, shape, R, DX, DY, g, stars, others, band, ps, a25, companions=None):
     """Stars (outside the galaxy: every Gaia source; on it: only those with a significant parallax or proper motion; never
-    within 0.05 a25 of the centre) and other catalogued galaxies (D25 ellipse x 1.2, the target's own centre excluded).
+    within CORE_A25 x a25 of the centre) and other catalogued galaxies (D25 ellipse x 1.2, the target's own centre excluded).
     companions records the innermost masked radius, or None if the two nuclei could not be separated."""
     m = np.zeros(shape, bool)
     if stars is not None and len(stars):
@@ -1150,7 +1162,7 @@ def _mask(wcs, shape, R, DX, DY, g, stars, others, band, ps, a25, companions=Non
         dx, dy = sky.offsets(stars.ra.to_numpy(float), stars.dec.to_numpy(float), float(g["ra"]), float(g["dec"]))
         u = sky.ellipse_radius(dx, dy, a25, float(np.clip(g["q"], 0.15, 1)), np.radians(float(g["pa_deg"])))
         real = (stars.plx_snr.to_numpy(float) > STAR_SNR) | (stars.pm_snr.to_numpy(float) > STAR_SNR)
-        use = ((u > 1.0) | real) & (u * a25 > 0.05 * a25) & (x > -50) & (y > -50) & (x < shape[1] + 50) & (y < shape[0] + 50)
+        use = ((u > 1.0) | real) & (u > CORE_A25) & (x > -50) & (y > -50) & (x < shape[1] + 50) & (y < shape[0] + 50)
         sep = np.hypot(dx, dy)
         rad = np.minimum(star_radius(stars.g.to_numpy(float), band), np.maximum(0.8 * sep, 1.5 * BANDS[band][4])) / ps    # never over the nucleus
         from .imphot import disc_mask

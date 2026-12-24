@@ -142,6 +142,43 @@ def _turn(host):
         _last[host] = time.time()
 
 
+_next: dict = {}                 # shared_wait without file locks
+
+
+def shared_wait(host, gap=1.0):
+    """Wait until the time that shared_until set for this host, in any process sharing the cache folder, then claim the next `gap` seconds.
+    For services that tell how long to wait (TNS).  The lock is held while waiting, so parallel workers queue up one behind the other."""
+    _shared_clock(host, lambda t: (time.sleep(max(t - time.time(), 0.0)), time.time() + gap)[1])
+
+
+def shared_until(host, t):
+    """Nobody calls this host before the time t (seconds, time.time())."""
+    _shared_clock(host, lambda old: max(old, t))
+
+
+def _shared_clock(host, change):
+    try:
+        import fcntl
+        p = cache_dir() / host / ".next_call"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        f = open(p, "a+")
+    except (ImportError, OSError):
+        _next[host] = change(_next.get(host, 0.0))
+        return
+    with f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        try:
+            t = float(f.read().strip() or 0.0)
+        except ValueError:
+            t = 0.0
+        t = change(t if t < time.time() + 3600 else 0.0)             # a clock that jumped must not stop everybody
+        f.seek(0)
+        f.truncate()
+        f.write(f"{t:.3f}")
+        f.flush()
+
+
 class _Slot:
     """Hold one of AT_ONCE[host] lock files in the cache folder while a call is in flight (no limit without file locks)."""
 
@@ -478,6 +515,48 @@ def twomass_xsc(ra, dec, radius=120.0):
     return _cone(t, ra, dec, radius)
 
 
+IRSA_TAP = "https://irsa.ipac.caltech.edu/TAP/sync"
+EUCLID_DEEP = ((269.73, 66.02), (52.93, -28.09), (61.24, -48.42))       # centres of the Deep Fields North, Fornax and South, degrees
+EUCLID = ("object_id ra dec tileid vis_det spurious_flag point_like_prob det_quality_flag gaia_id gal_ebv semimajor_axis position_angle ellipticity fwhm "
+          "flux_detection_total fluxerr_detection_total flux_vis_sersic fluxerr_vis_sersic flux_y_sersic fluxerr_y_sersic flux_j_sersic fluxerr_j_sersic "
+          "flux_h_sersic fluxerr_h_sersic").split()
+EUCLID_FIRST_Z = 0.1
+EUCLID_PHZ = "object_id phz_median phz_70_int_1 phz_70_int_2 phz_95_int_1 phz_95_int_2 phz_flags phz_classification".split()
+
+
+def euclid(ra, dec, radius=60.0, photo_z=True):
+    """Euclid DR1 sources from IRSA: positions, sizes (pixels of 0.1"), fluxes in VIS, Y, J and H (microJy, AB, dust not removed) and photometric
+    redshifts of the nearest 80.  Adds sep and layer ('deep' or 'wide').  Empty where DR1 has no coverage (about 1,900 square degrees).
+
+    Slow: 20 s for the sources and 40 s more for the redshifts (December 2026), so find_host asks only with euclid=True.  If the redshifts fail
+    the sources are still returned, and attrs['down'] says so.  object_id is an 18-digit integer, negative in the south, and the
+    archive says that it need not be unique.  Terms: CC BY-NC 3.0 IGO, with ESA's credit line for DR1."""
+    ra, dec = float(ra), float(dec)
+    layers = ("deep", "wide") if any(sky.separation(ra, dec, x, y) < 5 * 3600 for x, y in EUCLID_DEEP) else ("wide",)
+    t = pd.DataFrame()
+    for layer in layers:             # aliases: a bare position_angle is a reserved word to this service
+        t = tap(IRSA_TAP, f"SELECT {', '.join('m.' + c for c in EUCLID)} FROM euclid_dr1_mer_catalogue_{layer}_survey m WHERE "
+                f"CONTAINS(POINT('ICRS', m.ra, m.dec), CIRCLE('ICRS', {_ra(ra)}, {dec:.6f}, {radius / 3600:.6f})) = 1", ("object_id", "ra", "dec"), timeout=180)
+        if len(t):
+            break
+    if not len(t):
+        return pd.DataFrame()
+    t = _cone(t.assign(object_id=t.object_id.astype("Int64"), layer=layer), ra, dec, radius)
+    if photo_z and len(t):
+        try:
+            ids = ",".join(str(int(x)) for x in t.object_id[:80])
+            p = tap(IRSA_TAP, f"SELECT {', '.join(EUCLID_PHZ)} FROM euclid_dr1_phz_photo_z_{'deep_survey' if layer == 'deep' else 'wide'} WHERE object_id IN ({ids})",
+                    EUCLID_PHZ, timeout=180)
+            t = t.merge(p.astype({"object_id": "Int64"}).drop_duplicates("object_id", keep=False), on="object_id", how="left")
+        except SourceDown as e:
+            warnings.warn(f"no photo-z: {e}")
+            t.attrs["down"] = [f"Euclid photo-z: {e}"]
+    return t
+
+
+_euclid = euclid         # gather and find_host have an argument of this name
+
+
 def galaxy_atlas(ra, dec, radius=1800.0):
     """Siena Galaxy Atlas 2020 (D > 20", Legacy Surveys sky): ra, dec, a_arcsec (D26 / 2), q, pa_deg, z (HyperLEDA's, not always a
     spectrum), galaxy.  VizieR, else NOIRLab."""
@@ -735,7 +814,7 @@ def _rows(t):
     return t is not None and len(t) > 0
 
 
-def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=True, rules=None, z_also=(), extras=True):
+def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=True, rules=None, z_also=(), extras=True, euclid=False):
     """Every reply find_host needs, without deciding: (tables, problems).  decide_tables(ra, dec, z, tables) decides offline.
 
     z_also: more trial redshifts (nan allowed) covered by the same replies (z_err should then be the largest of their errors), so
@@ -747,7 +826,7 @@ def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=
     extras: where Legacy Surveys has no source, or a gap at the transient (hosts.image_gap), ask Gaia DR3 ('gaia': proper motions and
     parallaxes mark the stars); where Pan-STARRS1 has none either, ask the NOIRLab Source Catalog DR2 ('nsc') and the 2MASS
     extended-source catalogue ('xsc').  'radii' holds the search radii covered.  find_host(nearby=False) leaves the extras out, as the
-    original rule did.
+    original rule did.  euclid: also ask Euclid DR1 ('euclid', with 'gaia' where it answers with sources): slow, off by default.
     """
     from . import hosts as H
     ra, dec = H._position(ra, dec)
@@ -759,10 +838,10 @@ def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=
         T["ls"] = T["ls"].assign(fetched="cone")
     big = H.isophote_vote(ra, dec, T["sga"]) if T["sga"] is not None else None
     centres = [(big.ra, big.dec, 5.0, "atlas")] if big else []
-    near = [x for x in zs if nearby and H.is_nearby(x, rules)]
+    near = [x for x in zs if nearby and H.is_nearby(x, rules, z_err)]
     if near:
         try:
-            T["leda"] = nearby_galaxies(ra, dec, max(radii(x)["leda"] for x in near))
+            T["leda"] = nearby_galaxies(ra, dec, max(radii(H.lowest_z(x, z_err))["leda"] for x in near))
             if T["leda"].attrs.get("down"):
                 bad["leda_z"] = " | ".join(T["leda"].attrs["down"])
             for x in near:
@@ -772,6 +851,7 @@ def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=
         except SourceDown as e:
             T["leda"], bad["leda"] = None, str(e)
     T["radii"] = {k: max(radii(x)[k] for x in zs) for k in ("images", "atlas", "spectra", "leda")}
+    T["radii"]["leda"] = max([T["radii"]["leda"]] + [radii(H.lowest_z(x, z_err))["leda"] for x in near])
     r_img, T["ls_centres"] = T["radii"]["images"], []
     for cra, cdec, rad, tag in centres:
         if T["ls"] is None:
@@ -788,6 +868,13 @@ def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=
             except SourceDown as e:
                 bad["ls_centre"] = " | ".join(filter(None, [bad.get("ls_centre"), f"{cra:.5f} {cdec:+.5f}: {e}"]))
         T["ls_centres"].append((cra, cdec, rad, tag, ok))
+    if euclid:
+        try:
+            T["euclid"] = _euclid(ra, dec, r_img)
+            if T["euclid"].attrs.get("down"):
+                bad["euclid_photo_z"] = " | ".join(T["euclid"].attrs["down"])
+        except SourceDown as e:
+            T["euclid"], bad["euclid"] = None, str(e)
     if not extras:
         T["down"] = sorted(bad)
         return T, bad
@@ -795,7 +882,7 @@ def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=
     if not gap:
         ls, ps = H.candidates_from_tractor(T["ls"]), H.candidates_from_ps1(T["ps1"]) if _rows(T["ps1"]) else None
         gap = any(H.image_gap(ra, dec, ls, ps, x, rules) for x in zs)
-    if gap:
+    if gap or _rows(T.get("euclid")):
         try:
             T["gaia"] = gaia(ra, dec, r_img)
         except SourceDown as e:
@@ -851,13 +938,13 @@ def decide_tables(ra, dec, z, T, z_err=None, extra_votes=(), nearby=True, **kw):
     ra, dec = H._position(ra, dec)
     rules = kw.pop("rules", H.NEARBY if nearby else H.RULES)
     z = H.known_z(z)
-    near = bool(nearby and H.is_nearby(z, rules))
-    R = radii(z)
     T = dict(T)
     if isinstance(z_err, dict):        # documented shorthand: decide_tables(ra, dec, z, *gather(...))
         T["down"], z_err = sorted(z_err), None
     if z_err is None:
         z_err = T.get("z_err", np.nan)
+    near = bool(nearby and H.is_nearby(z, rules, z_err))
+    R = dict(radii(z), leda=radii(H.lowest_z(z, z_err))["leda"])
     exclude = kw["exclude"] = set(kw.get("exclude", ()))
     omitted = {key for key, voter in (("ned", "NEDLVS"), ("glade", "GLADE"), ("sga", "SGA"), ("leda", "LEDA")) if voter in exclude}
     for key in omitted:
@@ -870,7 +957,7 @@ def decide_tables(ra, dec, z, T, z_err=None, extra_votes=(), nearby=True, **kw):
         def cut(t, rad):
             return t[sky.separation(ra, dec, t.ra.to_numpy(float), t.dec.to_numpy(float)) <= rad + 1e-6] if _rows(t) else t
         for k, rad in (("ps1", R["images"]), ("sga", R["atlas"]), ("sdss", R["spectra"]), ("desi", R["spectra"]), ("ned", R["spectra"]),
-                       ("glade", R["spectra"]), ("leda", R["leda"]), ("gaia", R["images"]), ("nsc", R["images"])):
+                       ("glade", R["spectra"]), ("leda", R["leda"]), ("gaia", R["images"]), ("nsc", R["images"]), ("euclid", R["images"])):
             if k in T:
                 T[k] = cut(T[k], rad)
         if _rows(T.get("ls")) and "fetched" in T["ls"]:
@@ -890,6 +977,9 @@ def decide_tables(ra, dec, z, T, z_err=None, extra_votes=(), nearby=True, **kw):
     gap = more and ls is not None and any(H.image_gap(ra, dec, ls, c, z, rules) for c in cands[1:2])
     if gap:                                  # the next image catalogue votes and is searched first
         cands = [*cands[1:], ls]
+    eu = star(H.candidates_from_euclid(T["euclid"])) if _rows(T.get("euclid")) else None
+    if eu is not None:                       # deeper than all others, but it cuts big galaxies into pieces: nearby it comes last
+        cands = [*cands, eu] if cands and np.isfinite(z) and z < EUCLID_FIRST_Z else [eu, *cands]
     rows = []
     for key, src in (("desi", "DESI"), ("sdss", "SDSS"), ("glade", "GLADE"), ("ned", "NED")):
         t = T.get(key)
@@ -899,6 +989,8 @@ def decide_tables(ra, dec, z, T, z_err=None, extra_votes=(), nearby=True, **kw):
                                       "spectype": t.get("spectype", t.get("class")), "pedigree": t.get("pedigree", "independent")}))
     spec = H.SpecZ(pd.concat(rows, ignore_index=True) if rows else None)
     prim = ls if not gap and ls is not None and (~ls.is_star.astype(bool)).any() else ps if ps is not None else next(iter(fb), None)
+    if eu is not None and (prim is None or cands[0] is eu):
+        prim = eu
     v, _ = H.dlr_vote(ra, dec, prim, z, max_blend=rules.blend_limit, rules=rules, specz=spec, z_err=z_err)
     if v:
         votes.append(v)
@@ -909,7 +1001,7 @@ def decide_tables(ra, dec, z, T, z_err=None, extra_votes=(), nearby=True, **kw):
     for key, name in (("glade", "GLADE"), ("ned", "NEDLVS")):
         if T.get(key) is not None:
             tried.add("CAT")
-            s = H.redshift_vote(ra, dec, z, T[key], voter=name, rules=rules)
+            s = H.redshift_vote(ra, dec, z, T[key], voter=name, rules=rules, z_err=z_err)
             if s:
                 votes.append(s)
     if not near:
@@ -923,7 +1015,7 @@ def decide_tables(ra, dec, z, T, z_err=None, extra_votes=(), nearby=True, **kw):
         if not all(c[4] for c in centres):
             decision.require_review("centre_not_fetched", "Legacy Surveys did not answer around the centre of a large galaxy")
         _review_stars(decision, T)
-    missing = set(T.get("down", ())) - {"photo_z"} - omitted    # photo-z affects which candidate, not whether there is one
+    missing = set(T.get("down", ())) - {"photo_z", "euclid_photo_z"} - omitted    # photo-z affects which candidate, not whether there is one
     if "leda" not in tags:
         missing -= {"leda", "leda_z"}
     if not more:
@@ -937,7 +1029,7 @@ def decide_tables(ra, dec, z, T, z_err=None, extra_votes=(), nearby=True, **kw):
     return decision
 
 
-def find_host(ra, dec, z=np.nan, z_err=np.nan, extra_votes=(), photo_z=True, verbose=False, nearby=True, refresh=False, **kw):
+def find_host(ra, dec, z=np.nan, z_err=np.nan, extra_votes=(), photo_z=True, verbose=False, nearby=True, refresh=False, euclid=False, **kw):
     """One call from a position to an identified host, using public archives.
 
     Returns (HostDecision, problems, tables).  problems lists the archives that did not answer.
@@ -948,11 +1040,13 @@ def find_host(ra, dec, z=np.nan, z_err=np.nan, extra_votes=(), photo_z=True, ver
     redshifts (table 'leda') and let them review the answer (hosts.decide_nearby); at any z a host named by galaxy catalogues
     alone is at most fair.  nearby=False is the original decision rule (hosts.decide with RULES).  A failed 'leda' leaves the
     answer of hosts.decide and is listed in problems.  Same as decide_tables(ra, dec, z, *gather(ra, dec, z)).
+    euclid=True also asks Euclid DR1 (about 1,900 square degrees; a minute more per transient): fainter hosts, photometric redshifts and near-infrared
+    fluxes.  From z = EUCLID_FIRST_Z on, or without a redshift, it then gives the image vote.
     """
     from . import hosts as H
     rules = kw.pop("rules", H.NEARBY if nearby else H.RULES)
     with _refreshing(refresh):
-        T, bad = gather(ra, dec, z, z_err, photo_z=photo_z, verbose=verbose, nearby=nearby, rules=rules, extras=rules.extras)
+        T, bad = gather(ra, dec, z, z_err, photo_z=photo_z, verbose=verbose, nearby=nearby, rules=rules, extras=rules.extras, euclid=euclid)
     decision = decide_tables(ra, dec, z, dict(T, down=sorted(bad)), z_err, extra_votes, nearby=nearby, rules=rules, **kw)
     return decision, bad, T
 
@@ -985,7 +1079,7 @@ def _num(x):
     return x if np.isfinite(x) else np.nan
 
 
-RULES_REVISION = 5       # raise it with every change of the host rules or of what is fetched: rows saved under another number are decided again
+RULES_REVISION = 7       # raise it with every change of the host rules or of what is fetched: rows saved under another number are decided again
 
 
 def _batch_signature(options):
@@ -1061,6 +1155,8 @@ def find_hosts(table, out, workers=1, retry_down=True, verbose=True, *, z_cmb_co
         raise ValueError("table needs columns name, ra, dec (and optional z, z_err)")
     if T.name.isna().any() or (T.name.astype(str).str.strip() == "").any():
         raise ValueError("each row needs a name")
+    if any(isinstance(v, (float, np.floating)) and abs(v) >= 2**53 for v in T.name):
+        raise ValueError("names are floating-point numbers too large to be exact. Read ids as strings or integers")
     T = T.assign(name=T.name.astype(str))
     for col in ("ra", "dec", "z", "z_err"):
         if col in T:

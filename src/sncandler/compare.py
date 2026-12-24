@@ -35,7 +35,7 @@ Errors in variables and intrinsic scatter (read before choosing a score):
   * the consistent score for an EIV fit is its own predictive distribution of the held-out brightness GIVEN the measured
     width and colour (cv_eiv): the conditional mean E[mB | x1_obs, c_obs] shrinks the noisy x1, c towards their host-
     dependent population means, and the conditional variance carries sigma_int, the measurement covariance and the
-    latent spread.  A colour cut (c_window) leaves this conditional density unchanged.  Score it by RMSE of the conditional
+    latent spread.  A cut on c or x1 (c_window, x1_window) leaves this conditional density unchanged.  Score it by RMSE of the conditional
     residual and by the log predictive density (lpd, nats per supernova; positive gain: B better).
   * with per-object errors and a fitted sigma_int (cv_gain(err=...)), each training fit is weighted least squares with
     sigma_int profiled by maximum likelihood; the lpd then rewards a model that explains scatter, the unweighted RMSE does
@@ -579,7 +579,7 @@ def information(y, base, a, b, err=None, host=None):
 def eiv_conditional(theta, D):
     """Conditional mean and variance of the observed mB given the observed (x1, c) under eiv's latent model.
 
-    Single measurement state only.  Returns (mean, var) per row of D (an eiv.EIVData).  The truncation in c, if any,
+    Single measurement state only.  Returns (mean, var) per row of D (an eiv.EIVData).  The truncation in c or x1, if any,
     does not change this conditional density (the cut acts on the conditioning variable)."""
     (M, al, be, ga, lsi, mux, dx, lsx, muc, dc, lsc), rho = eiv.unpack(theta, len(theta) - 3 * max(len(D.surveys) - 1, 0) == 12)
     if D.K != 1:
@@ -601,7 +601,7 @@ def eiv_conditional(theta, D):
 
 
 def cv_eiv(mB, x1, c, cov, mu, la, lb, host, folds=None, n_folds=10, fold_seed=0, sigma_mu=0.0, c_window=None,
-           n_boot=500, seed=0, n_refit=0, strata=None, groups=None):
+           n_boot=500, seed=0, n_refit=0, strata=None, groups=None, x1_window=None):
     """Does the brightness depend on the host variable lb?  Held-out test with errors in variables (the likelihood of fit_tripp).
 
     la, lb   the host variable of model A and of model B (eiv allows ONE per model: a 0/1 step, a probability, or a
@@ -616,6 +616,7 @@ def cv_eiv(mB, x1, c, cov, mu, la, lb, host, folds=None, n_folds=10, fold_seed=0
     se_fixed is from a host bootstrap of the per-object scores (fixed predictions; too small by 30-50 % in the linear
     case); n_refit > 0 adds that many refit draws (about 30 fits each) and se_refit, which is the one to quote (n_refit_lost: draws in
     which a fit failed, stopped at a bound or saw one kind of host).
+    c_window, x1_window  the cuts the sample went through, as in fit_tripp.
     groups   survey per row: one zero point, mean x1 and mean c each, as in fit_tripp.  Without it pass one survey, or mu with per-survey offsets removed.
     Returns a dict: also rmse_a, rmse_b, rmse_nostep (gain_brightness = rmse_nostep - rmse_b, gain_total = rmse_a - rmse_b), fit_a, fit_b,
     residuals, variances, reason.  gain_brightness is nan, with the reason, when lb does not vary.
@@ -636,7 +637,7 @@ def cv_eiv(mB, x1, c, cov, mu, la, lb, host, folds=None, n_folds=10, fold_seed=0
     la, lb = label(la, "la"), label(lb, "lb")
     fits, models = {}, {}                                            # models: name -> (rows, held parameters)
     for k, v in (("a", la), ("b", lb)):
-        f = fits[k] = fit_tripp(mB, x1, c, cov, mu, v, sigma_mu, c_window, groups)
+        f = fits[k] = fit_tripp(mB, x1, c, cov, mu, v, sigma_mu, c_window, groups, x1_window)
         models[k] = (f["_data"], {})
         if "gamma" not in eiv.cannot_tell(f["_data"]):
             models["nostep" + "_a" * (k == "a")] = (f["_data"], {"gamma": 0.0})

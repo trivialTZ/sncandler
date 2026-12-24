@@ -1,5 +1,5 @@
 """Offline tests of dustlaw on SYNTHETIC inputs and published coefficients. Run with python -m pytest tests/test_dustlaw.py"""
-import importlib.util, sys, unittest, unittest.mock
+import importlib.util, sys, unittest, unittest.mock, warnings
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
@@ -104,6 +104,30 @@ class Costs(unittest.TestCase):
     def test_refit_reproduces_supplement(self):
         r = D.cost_by_refit(3.1, "ccm89", ("ztfg", "ztfr", "ztfi"), 0.05)
         self.assertAlmostEqual(r["cost"], 4.0326, delta=0.01)
+
+    @unittest.skipUnless(HAS["sncosmo"] and HAS["iminuit"], "requires sncandler[salt]")
+    def test_refit_at_higher_redshift_needs_the_model_errors(self):
+        # Independent scale: SNANA simulations of DES at z >= 0.5 with F99 dust. Without the model's errors the refit gives 6.3.
+        want = float(D.cost_from_rv(3.1, "snana_f99_des_z_ge_0p5"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            r = D.cost_by_refit(3.1, "f99", ("desg", "desr", "desi", "desz"), 0.6, modelcov=True)
+        self.assertAlmostEqual(r["cost"], want, delta=0.3)
+        with self.assertWarnsRegex(UserWarning, "modelcov"):
+            r = D.cost_by_refit(3.1, "f99", ("desg", "desr", "desi", "desz"), 0.6)
+        self.assertGreater(r["cost"], want + 1)
+
+    @unittest.skipUnless(HAS["sncosmo"] and HAS["iminuit"], "requires sncandler[salt]")
+    def test_a_refit_that_did_not_converge_gives_no_cost(self):
+        import sncosmo
+        real = sncosmo.fit_lc
+
+        def fake(*a, **k):
+            r, m = real(*a, **k)
+            r.message = "Covariance may not be accurate. Covariance not positive definite."
+            return r, m
+        with unittest.mock.patch("sncosmo.fit_lc", fake), self.assertRaisesRegex(ValueError, "did not converge"):
+            D.cost_by_refit(3.1)
 
 
 class CoreTail(unittest.TestCase):

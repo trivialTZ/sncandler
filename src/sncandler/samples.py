@@ -22,6 +22,9 @@ def _text(x):
     # One catalogue may have cast integer IDs to float to accommodate missing
     # cells. Keep leading zeroes and all other characters in textual IDs.
     if isinstance(x, (float, np.floating)) and np.isfinite(x) and x.is_integer():
+        if abs(x) >= 2**53:        # neighbouring 64-bit ids are already the same number: they would become one supernova or one host
+            raise ValueError(f"id {x:.17g} is a floating-point number too large to be exact. Read ids as strings or integers "
+                             "(in pandas a missing cell turns an integer column into floats: use dtype 'string' or 'Int64')")
         return str(int(x))
     return (x.decode() if isinstance(x, bytes) else str(x)).strip()
 
@@ -53,7 +56,8 @@ def host_key(host, n=None, *, zero_is_missing=None):
     0 is an id, unless at least 5 rows have it, more than 3 times as many as any other id (which then has at most 10): that is a
     table that writes 0 for "no host", as SNANA files do in HOSTGAL_OBJID.  Set zero_is_missing explicitly
     if the catalogue convention is known. With False a zero ID gets a reserved group label so that a later
-    resampling step cannot mistake it for missing. Pass large IDs as strings or integers to preserve every digit."""
+    resampling step cannot mistake it for missing. Pass large IDs as strings or integers to preserve every digit: a
+    float of 2^53 or more, such as a 64-bit survey id that went through a table with missing cells, is a ValueError."""
     # Converting pandas nullable Int64 or [int, nan] to a plain numpy array first rounds long IDs.
     h = np.asarray(host, dtype=object)
     if h.ndim != 1 or (n is not None and len(h) != n):
@@ -92,19 +96,23 @@ def normal_name(s):
 
 
 def _positions(ra, dec, radius):
+    """Rows with a position on the sky.  RA may be written 0 to 360 or -180 to 180; equal negative values (-9, -9) are a code for none."""
     if not 0 <= radius <= 180 * 3600:
         raise ValueError("radius must be in arcsec between 0 and 648000")
-    return np.flatnonzero((ra >= 0) & (ra <= 360) & (np.abs(dec) <= 90))
+    return np.flatnonzero((ra >= -180) & (ra <= 360) & (np.abs(dec) <= 90) & ~((ra < 0) & (ra == dec)))
 
 
-def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, dz=0.02, peak=None, dt=35.0, survey=None):
+def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, dz=0.02, peak=None, dt=35.0, survey=None, z_err=None):
     """Give every row an sn_id, shared by rows of the same physical supernova.
 
     Rows join on a shared normalised name (give survey= for multiple surveys so numeric ids stay local to one survey),
     even when other columns disagree. Inspect conflicts before using those matches. Position matches require
-    valid degrees (RA 0 to 360, Dec -90 to 90) within radius arcsec, nearest pairs first, provided the
+    valid degrees (RA 0 to 360 or -180 to 180, Dec -90 to 90) within radius arcsec, nearest pairs first, provided the
     redshifts agree to dz and, if a peak date column is given, the dates to dt days: one galaxy can host two supernovae.  The
     two whole groups must agree, so a row without a date cannot link two supernovae whose dates differ.
+    z_err names a column of redshift errors, for samples with photometric redshifts: two rows then agree within dz or 3 times their
+    joint error, and a redshift with 3 z_err above dz is compared row by row but does not count in the spread of a group.  Give peak
+    too: without dates, two supernovae of one distant galaxy lie within the radius and become one.
     Returns (table with sn_id, report).  report['refused_pairs'] are neighbours kept apart.  report['conflicts'] lists the
     groups to read by hand, with the reason: members that disagree in position (5 arcsec), redshift (0.01) or date (dt),
     and rows without redshift or date that match two different supernovae.
@@ -118,6 +126,8 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
     par, members = list(range(n)), {i: [i] for i in range(n)}
     nan = np.full(n, np.nan)
     zz, tt = floats(t[z]) if z in t else nan, floats(t[peak]) if peak else nan
+    ez = np.where(floats(t[z_err]) > 0, floats(t[z_err]), 0.0) if z_err else np.zeros(n)      # -9 and nan: not given
+    exact = np.where(3 * ez > dz, np.nan, zz)
     alpha, delta = floats(t[ra]), floats(t[dec])
 
     def span(v, rows):
@@ -137,9 +147,12 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
             members[a] += members.pop(b)
         return a != b
 
+    def differ(i, j):
+        return abs(zz[i] - zz[j]) > max(dz, 3 * np.hypot(ez[i], ez[j])) or abs(tt[i] - tt[j]) > dt
+
     def disagree(i, j):          # an unknown value refuses nothing; a spread that one group already has is not held against the other
         a, b = members[find(i)], members[find(j)]
-        return any(abs(v[i] - v[j]) > tol or span(v, a + b) > max(tol, span(v, a), span(v, b)) for v, tol in ((zz, dz), (tt, dt)))
+        return differ(i, j) or any(span(v, a + b) > max(tol, span(v, a), span(v, b)) for v, tol in ((exact, dz), (tt, dt)))
     seen, by = {}, {"name": 0, "position": 0}
     sv = t[survey] if survey else None
     for col in ((names,) if isinstance(names, str) else names):
@@ -168,12 +181,12 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
     root = np.array([find(i) for i in range(n)])
     t["sn_id"] = pd.factorize(root, sort=True)[0]
     # refused only because of the rest of the two groups: one of the two rows has no redshift or date and could belong to either
-    torn = {find(k) for i, j in refused if not any(abs(v[i] - v[j]) > tol for v, tol in ((zz, dz), (tt, dt))) for k in (i, j)}
+    torn = {find(k) for i, j in refused if not differ(i, j) for k in (i, j)}
     bad = []
     for r, m in sorted(members.items()):
         x = xyz[m][np.isfinite(xyz[m][:, 0])]
         s = max((float(chord_to_arcsec(np.linalg.norm(x - q, axis=1).max())) for q in x), default=0.0)
-        w, d = span(zz, m), span(tt, m)
+        w, d = span(exact, m), span(tt, m)
         why = [k for k, hit in (("position", s > 5), ("redshift", w > 0.01), ("date", d > dt),
                                 ("a row also matches another supernova", r in torn)) if hit]
         if why:
@@ -184,7 +197,7 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
 
 def crossmatch(a, b, radius=1.0, ra="ra", dec="dec"):
     """Nearest row of b for each row of a.  Returns (index into b or -1, separation in arcsec, number of b rows inside radius).
-    A missing or out-of-range position (RA 0 to 360, Dec -90 to 90 degrees) matches nothing: -1, nan, 0."""
+    A missing or out-of-range position (RA 0 to 360 or -180 to 180, Dec -90 to 90 degrees) matches nothing: -1, nan, 0."""
     out = np.full(len(a), -1), np.full(len(a), np.nan), np.zeros(len(a), int)
     (ax, ay), (bx, by) = ((floats(t[ra]), floats(t[dec])) for t in (a, b))
     p, q = _positions(ax, ay, radius), _positions(bx, by, radius)

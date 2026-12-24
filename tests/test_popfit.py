@@ -428,6 +428,42 @@ def test_what_the_data_do_not_measure_is_shown():
     assert np.isnan(t.value["dust"]) and np.isfinite(t.value["total"]) and np.isfinite(t.value["grey"])
 
 
+def test_pulls_equal_direct_integration():
+    w = P.world(40, "near", seed=5, r=0.8, lt=-0.3, mx=0.6)
+    d = P.inputs(w)
+    for shape in (1, 3):
+        D = P._Data(**d)
+        lay, q = P._Layout(1, D.groups, dust_shape=shape), w["truth"]
+        got = P._pulls(np.array([q.get(k, 0.0) for k in lay.names]), D, lay)
+        E, step = np.linspace(0, 2.5, 50000, endpoint=False), 2.5 / 50000
+        E = E + step / 2
+        for i in range(0, 40, 5):
+            total = np.zeros(3)
+            for H, p in ((0, 1 - d["p_low"][i]), (1, d["p_low"][i])):
+                tau, R = np.exp(q["lt0"] + q["lt"] * H) / shape, q["R0"] + q["r"] * H
+                A = np.array([[-q["alpha"], q["beta"]], [1, 0], [0, 1]])
+                V = A @ np.diag(np.exp([2 * q["lsx0"], 2 * q["lsc0"]])) @ A.T + d["cov"][i]
+                V[0, 0] += np.exp(2 * q["lsi0"]) + d["sigma_mu"][i] ** 2
+                mx, mc, S = q["mx0"] + q["mx"] * H, q["mc0"] + q["mc"] * H, np.linalg.inv(V[1:, 1:])
+                r = np.array([np.full(len(E), d["x1"][i] - mx), d["c"][i] - mc - E])
+                weight = p * np.sqrt(np.linalg.det(S)) * E ** (shape - 1) / tau ** shape * np.exp(-E / tau - 0.5 * np.einsum("in,ij,jn->n", r, S, r))
+                mean = q["M"] + q["gamma"] * H - q["alpha"] * mx + q["beta"] * mc + R * E + V[0, 1:] @ S @ r
+                total += [weight.sum(), weight @ mean, weight @ (mean ** 2 + V[0, 0] - V[0, 1:] @ S @ V[1:, 0])]
+            m, v = total[1] / total[0], total[2] / total[0] - (total[1] / total[0]) ** 2
+            assert got[i] == pytest.approx((d["mB"][i] - d["mu"][i] - m) / np.sqrt(v), abs=1e-6)
+
+
+def test_other_types_in_the_sample_are_pointed_out():
+    """SYNTHETIC: 1.5 % of supernovae 1.5 mag fainter than type Ia."""
+    d = P.inputs(P.world(800, "near", seed=3, limit=False))
+    clean = P.fit(**d, n_start=1)
+    assert len(clean["pull"]) == 800 and not any("5 sigma" in q for q in clean["notes"])
+    d["mB"][:12] += 1.5
+    f = P.fit(**d, n_start=1)
+    assert any("5 sigma" in q for q in f["notes"])
+    assert set(np.flatnonzero(np.abs(f["pull"]) > 5)) <= set(range(12)) and (f["pull"][:12] > 5).sum() >= 6
+
+
 def test_parts_add_up_to_the_raw_difference():
     w = P.world(n=8000, seed=29, limit=False, c_window=None, x1_window=None, gamma=0.05, **DUST)
     f, low, y = P.fit(**P.inputs(w), n_start=1), w["host_true"] == 1, w["mB"] - w["mu"]

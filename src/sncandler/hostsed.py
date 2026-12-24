@@ -8,10 +8,10 @@ Every flux comes out in microjansky, AB, Milky Way dust removed; each conversion
 quadrature.  Negative fluxes are kept.  A band that could not be asked, is not covered or has no source is a row with a
 status, never a silent gap.  checks() says whether every band means the same galaxy and the same light.
 Part 2, fit(phot, z_hel, z_cmb): a grid of composite stellar populations (3,000 histories drawn from Bagpipes' continuity
-prior, or a delayed-tau grid) x 6 metallicities x A_V (x the UV slope of the attenuation curve when GALEX detects the
-galaxy) on Bagpipes' own BC03-MILES Kroupa SSPs with its Cloudy nebular emission (logU -3) scaled to the lines of
+prior, or a delayed-tau grid) x 6 metallicities x A_V (x the UV slope of the attenuation curve when the galaxy is
+seen below rest 0.3 micron) on Bagpipes' own BC03-MILES Kroupa SSPs with its Cloudy nebular emission (logU -3) scaled to the lines of
 real galaxies (gas='sdss', GAS_SDSS), amplitude marginalised
-with a Gaussian approximation. About 1 s per galaxy with GALEX (kc13 dust), 0.3 s without. Three optional extra data:
+with a Gaussian approximation. About 0.6 s per galaxy with a free UV slope (kc13 dust), 0.12 s without. Three optional extra data:
   ir='auto' (default): the dust luminosity of every model (light absorbed = light emitted) against L_TIR from W4 or W3
   (Cluver+17, K-corrected, stellar part removed; ir_luminosity) - a measurement, an upper limit, or off for AGN colours;
   indices={...}: Dn4000, HdA, HgA, Hb, [MgFe]' with errors (spectral_indices() or MPA-JHU), modelled from band integrals of
@@ -19,6 +19,9 @@ with a Gaussian approximation. About 1 s per galaxy with GALEX (kc13 dust), 0.3 
   prior='population': GSWLC-X2's p(log sSFR | log M) replaces the history family's own sSFR prior.
 The gas light counts: with Bagpipes' own strength star-forming galaxies had lines 1.5 to 5 times too strong, and Lyman alpha made
 20-30 % of the FUV above z 0.12.  gas='cloudy' gives that light back (Bagpipes has no switch for it: fit_bagpipes keeps it).
+Rubin, Roman and Euclid: LSST ugrizy, the eight Roman WFI bands and Euclid VIS Y J H are in BANDS (lsst_measurements reads a Rubin Object row, euclid_measurements a MER row),
+add_band() registers any other filter, fit_pz() takes a redshift distribution instead of a redshift, same_footing() says whether the
+masses of one sample mean the same at every redshift.
 Every result carries flags, a grade per quantity ('ok', 'weak' = mostly prior, 'bad' = do not use) and, by default,
 statistical and systematic errors separately (<key>_sys, <key>_p16_tot ...).  fit_bagpipes() runs Bagpipes itself with the
 continuity settings checked here (optional dependency, ~7 min per galaxy on one core).
@@ -41,8 +44,11 @@ Lessons (checks on REAL galaxies; docs/VALIDATION.md; development half for every
   masses are 0.25-0.45 dex low (flag young_light; extra 0.4 dex error).  Delayed-tau masses are 0.14 dex lower and scatter
   twice as much: a delayed-tau history cannot hold an old population and a young one at once.
 - GALEX UV is fainter than a Calzetti curve extrapolates from the optical: dust='auto' frees the UV slope when GALEX
-  detects the galaxy (sSFR scatter 0.50 -> 0.28 dex).  A UV non-detection is a limit, not a passive vote; a source that the
-  quality cuts leave out is neither (galex_measurements).
+  detects the galaxy (sSFR scatter 0.50 -> 0.28 dex), and also when another band sees it below rest 0.3 micron.  The second
+  rule touches 27 of the 446 SDSS galaxies (z 0.19-0.28, SDSS u but no GALEX detection): log M moves by -0.02 dex in the median, for 24 by less than its
+  error, and their SFR comes nearer to GSWLC (offset -0.68 -> -0.15 dex, SD 0.80 -> 0.60).  The other three (a blend and two red galaxies with
+  wide errors) fall by 0.4-0.6 dex, because a free slope also allows young stars behind dust.  A UV non-detection is a limit, not a
+  passive vote; a source that the quality cuts leave out is neither (galex_measurements).
 - The infrared term: star-forming SFR scatter against GSWLC 0.25 -> 0.22 dex with GALEX and 0.27 -> 0.22 without it;
   against MPA-JHU 0.30 -> 0.26 and 0.26 -> 0.23; against extinction-corrected H-alpha sSFR inside MaNGA bundles (Pipe3D,
   139 star-forming galaxies, no SED fit in the reference) 0.42 -> 0.22 and 0.45 -> 0.29, offset +0.19 dex (whole galaxy
@@ -64,6 +70,15 @@ Lessons (checks on REAL galaxies; docs/VALIDATION.md; development half for every
   colours centre-weighted.  Broken input gives numbers: M101 and NGC 1316 as assembled fitted log M 5.3 and log SFR +2.3;
   both now grade 'bad' (chi2, colour-based mass check).  Grades on 446 good galaxies: 18 masses 'bad', 4 of them within
   0.2 dex of GSWLC (false alarms ~1 %).
+- z 0.2-2.5 (REAL COSMOS2020 galaxies, i < 25, their photometric redshifts): u, HSC grizy and UltraVISTA YJHKs give log M
+  -0.08 to +0.06 dex from LePhare in every redshift bin (NMAD 0.08-0.13; EAZY lies 0.2-0.4 higher).  Without the near infrared the
+  same galaxies come out +0.03 (z 0.35), +0.16 (0.65), +0.25 (0.95), +0.32 (1.25), +0.26 (1.8) and +0.46 (2.2) dex heavier, more than
+  their statistical errors above z 0.5: the prior on the history decides where no band sees the old stars (flag no_red_band; logm_sys then
+  holds half the difference of the two history families).  The size follows the reddest rest wavelength (RED_SHIFT_DEX), so it
+  fakes an evolution of the masses of a sample: run same_footing().  P(log M > 10) is then 0.12 too high on average (with J and H 0.01), and a wider
+  error does not cure it.  With one band at 1.25 micron the continuity fit is within 0.05 up to z 1.1, with two (1.25, 1.65) up to z 2.
+- young_light: beyond z 0.1 its limit rises with the main sequence (young_light_limit).  A fixed limit marked 28 % (z 0.65) to 93 % (z 2.2) of the
+  star-forming COSMOS2020 galaxies, whose masses agree with LePhare as well as those of the others; now 0 to 4 %, and those lie 0.1 to 0.25 dex low.
 - z 0.1-1 (COSMOS, Legacy Surveys g r i z + W1-W4, no UV): masses within the 0.23 dex disagreement of COSMOS2020's two
   catalogues (EAZY -0.0 to -0.19, LePhare +0.10 to +0.16), NMAD 0.10-0.17; measure.stellar_mass (Taylor+11 g - i) agrees
   with fit() to 0.06 NMAD below z 0.5 (0.1 dex lower below z 0.3) but scatters 0.2-0.26 dex above z 0.5, where rest i
@@ -81,7 +96,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.special import log_ndtr
+from scipy.special import log_ndtr, ndtr, ndtri
 
 from . import frames, query, sedgrids, sky
 from ._arrays import floats
@@ -90,14 +105,14 @@ from .measure import DATA, load_filter
 
 UJY_PER_NMGY = 3.631
 LSUN_CGS, C_AA, MPC_CM = 3.828e33, 2.99792458e18, 3.0856776e24
-FILTER_FILE = DATA / "hostsed_v1" / "filters.npz"      # GALEX, SDSS u z, 2MASS, Pan-STARRS1; the rest are in filters_speclite_0.20
+FILTER_FILE = DATA / "hostsed_v1" / "filters.npz"      # GALEX, SDSS u z, 2MASS, Pan-STARRS1, LSST, Roman, Euclid; the rest are in filters_speclite_0.20
 
 
 # ------------------------------------------------------------------ bands
 @dataclass(frozen=True)
 class Band:
     filt: str          # filter curve (package speclite folder or the grid file)
-    mw: str            # key of the A_band / E(B-V)_SFD98 coefficient
+    mw: str | float | None     # key of the A_band / E(B-V)_SFD98 coefficient, or its value; None: not known
     floor: float       # fractional error floor added in quadrature (calibration + model)
     fit: bool          # enters the stellar-population fit by default
     lam_um: float      # nominal wavelength, micron
@@ -123,11 +138,52 @@ BANDS = {
     "2mass_ks": Band("twomass-Ks", "2mass_k", 0.10, False, 2.159),
     "wise_w1": Band("wise2010-W1", "wise_w1", 0.05, True, 3.40), "wise_w2": Band("wise2010-W2", "wise_w2", 0.05, True, 4.60),
     "wise_w3": Band("wise2010-W3", "wise_w3", 0.15, False, 12.0), "wise_w4": Band("wise2010-W4", "wise_w4", 0.20, False, 22.0),
+    **{f"lsst_{b}": Band(f"lsst2023-{b}", f"lsst_{b}", 0.10 if b == "u" else 0.05, True, w) for b, w in zip("ugrizy", (0.3706, 0.4786, 0.6208, 0.7549, 0.8675, 0.9751))},
+    **{f"roman_{b}": Band(f"roman-{b.upper()}", f"roman_{b}", 0.05, True, w) for b, w in
+       zip(("f062", "f087", "f106", "f129", "f146", "f158", "f184", "f213"), (0.629, 0.870, 1.057, 1.290, 1.438, 1.575, 1.839, 2.123))},
+    **{f"euclid_{b.lower()}": Band(f"euclid-{b}", f"euclid_{b.lower()}", 0.05, True, w) for b, w in zip(("VIS", "Y", "J", "H"), (0.725, 1.080, 1.364, 1.768))},
 }
+_ADDED = {}                    # filter curves of add_band: name -> (wavelength in A, photon response)
+_TO_ANGSTROM = {"Angstrom": 1.0, "nm": 10.0, "micron": 1e4}
+
+
+def add_band(name, wavelength, response, *, unit, mw=None, floor=0.05, fit=True):
+    """Make a filter known to combine(), fit() and model_photometry() for this Python session.
+
+    wavelength, response: the total PHOTON response (any scale) at increasing wavelengths; unit 'Angstrom', 'nm' or 'micron'.
+    For an energy response divide by the wavelength first.  mw: A_band / E(B-V)_SFD98, needed only where a flux comes without a Milky Way
+    transmission.  floor: fractional error floor.  fit: enters the fit by default.  Fluxes are AB microJy like all others
+    (1 nJy = 0.001 microJy).  LSST (lsst_u ... lsst_y), Roman (roman_f062 ... roman_f213) and Euclid (euclid_vis, _y, _j, _h) are there already.
+    A band that sncandler has keeps its curve: ValueError.  Adding your own band again replaces it."""
+    if name in BANDS and name not in _ADDED:
+        raise ValueError(f"{name} is one of sncandler's own bands: choose another name")
+    if unit not in _TO_ANGSTROM:
+        raise ValueError(f"unit: one of {tuple(_TO_ANGSTROM)}")
+    w, r = floats(wavelength) * _TO_ANGSTROM[unit], floats(response)
+    if w.ndim != 1 or w.shape != r.shape or len(w) < 3 or not (np.isfinite(w).all() and np.isfinite(r).all() and (np.diff(w) > 0).all()):
+        raise ValueError("give one finite response per wavelength, at increasing wavelengths")
+    if (r < 0).any() or not r.max() > 0:
+        raise ValueError("the response must be non-negative and somewhere positive")
+    if not w[-1] > 1000.0:
+        raise ValueError(f"the filter ends at {w[-1]:g} Angstrom: check the unit")
+    if not (np.isfinite(floor) and floor >= 0) or (mw is not None and not (np.isfinite(mw) and mw >= 0)):
+        raise ValueError("floor and mw must be finite and non-negative")
+    r = np.where(r > 1e-3 * r.max(), r, 0.0) / r.max()                # traces far from the band would ask for wavelengths the models lack
+    on = np.flatnonzero(r > 0)
+    cut = slice(max(on[0] - 1, 0), on[-1] + 2)
+    w, r = w[cut], r[cut]
+    BANDS[name] = Band("added:" + name, None if mw is None else float(mw), float(floor), bool(fit),
+                       float(np.sqrt(np.trapezoid(r * w, w) / np.trapezoid(r / w, w)) * 1e-4))
+    _ADDED[name] = (w, r)
+    return BANDS[name]
 
 
 def mw_coefficient(band):
     b = BANDS[band].mw
+    if b is None:
+        raise ValueError(f"{band} has no Milky Way coefficient: give the flux its mw_transmission (1.0 if the dust is already removed), or add_band(mw=)")
+    if not isinstance(b, str):
+        return float(b)
     return GALEX_A_PER_EBV[b] if b in GALEX_A_PER_EBV else frames.A_PER_EBV_SFD[b]
 
 
@@ -285,6 +341,9 @@ def _selected(T, bands):
     """Select one row per band for a stellar fit, including tables read back from a CSV file."""
     choose = T.band.isin(bands) if bands is not None else T.fit.isin([True, "True", "true", "1"])
     use = T[choose & T.status.isin(["ok", "limit"])]
+    unknown = sorted(set(use.band) - set(BANDS))
+    if unknown:
+        raise ValueError(f"unknown bands {', '.join(map(str, unknown))}: give them a filter curve with hostsed.add_band")
     repeated = use.band[use.band.duplicated()].unique()
     if len(repeated):
         raise ValueError(f"duplicate measurements for {', '.join(repeated)}: provide one flux or limit per band")
@@ -593,6 +652,49 @@ def ps1_measurements(row, bands="grizy"):
     return out
 
 
+def lsst_measurements(row, bands="ugrizy", flux="cModel"):
+    """A row of the Rubin Object table (columns of the DP1 schema: <b>_cModelFlux, <b>_cModelFluxErr in nJy, <b>_cModel_flag) to
+    Measurements: flux 'cModel' (default) or 'sersic' (<b>_sersicFlux; one flag for all bands).  Both are totals with one shape per galaxy, AB,
+    NOT corrected for Milky Way dust: give combine() the row's ebv (SFD98 scale).  A flagged flux is 'rejected', a negative one is kept.
+    The PSF, fixed-aperture and GAaP fluxes are not totals: a mass from them is too low."""
+    if flux not in ("cModel", "sersic"):
+        raise ValueError("flux: 'cModel' or 'sersic'")
+    out, src = [], f"Rubin_Object_{flux}"
+    for b in bands:
+        f, e = _num(row, f"{b}_{flux}Flux"), _num(row, f"{b}_{flux}FluxErr")
+        flags = [k for k in ((f"{b}_cModel_flag",) if flux == "cModel" else ("sersic_unknown_flag", "sersic_no_data_flag")) if _num(row, k) > 0]
+        if not (np.isfinite(f) and np.isfinite(e) and e > 0):
+            out += missing([f"lsst_{b}"], "no_data", src, "no flux or error")
+        elif flags:
+            out += missing([f"lsst_{b}"], "rejected", src, ", ".join(flags))
+        else:
+            out.append(Measurement(f"lsst_{b}", f * 1e-3, e * 1e-3, src, f"{flux}_total"))
+    return out
+
+
+def euclid_measurements(row, ground=None):
+    """A row of the Euclid MER catalogue (IRSA euclid_q1_mer_catalogue, euclid_dr1_mer_catalogue_*) to Measurements of VIS, Y, J and H, and with
+    ground='decam' (southern fields) of DECam g r i z: flux_<b>_sersic, the totals of one Sersic model in all bands, microJy, AB,
+    NOT corrected for Milky Way dust: give combine() E(B-V) on the SFD98 scale (gal_ebv comes from a Planck map).  A band that is saturated or cut by a
+    border (flag_<b> 4 or 8) is 'rejected'; near or blended neighbours (1, 2) are named in flags; a negative flux is kept.
+    Use DR1: in the first release (Q1) VIS is too faint.  181 REAL Q1 galaxies fitted in g r i z VIS Y J H: Y, J and H agree with the fit to the other bands
+    to -0.05 to +0.02 mag, VIS lies 0.12 mag (NMAD 0.03) below at every colour, and so do stars.  In a DR1 field stars lie 0.03 mag off."""
+    if ground not in (None, "decam"):
+        raise ValueError("ground: None or 'decam' (the other ground bands of the catalogue have no filter curve here)")
+    names = {b: f"euclid_{b}" for b in ("vis", "y", "j", "h")} | ({f"{b}_ext_decam": f"decam_{b}" for b in "griz"} if ground else {})
+    out, src = [], "Euclid_MER_sersic"
+    for c, band in names.items():
+        f, e, flag = _num(row, f"flux_{c}_sersic"), _num(row, f"fluxerr_{c}_sersic"), _num(row, f"flag_{c}")
+        bits = int(flag) if np.isfinite(flag) and flag > 0 else 0
+        if not (np.isfinite(f) and np.isfinite(e) and e > 0):
+            out += missing([band], "no_data", src, "no flux or error")
+        elif bits & 12:
+            out += missing([band], "rejected", src, "saturated" if bits & 4 else "cut by a border")
+        else:
+            out.append(Measurement(band, f, e, src, "sersic_total", flags={"neighbours": bits} if bits else {}))
+    return out
+
+
 def twomass_measurements(row):
     """2MASS XSC row (VizieR VII/233: J.ext, e_J.ext, ... total extrapolated, Vega) to Measurements; Vega to AB in combine().
     XSC totals are shallow (K < 13.5) and miss low-surface-brightness light: not fitted unless asked (see checks)."""
@@ -781,7 +883,7 @@ def assemble(ra, dec, z=None, *, sources=("ls", "galex", "sdss", "ps1", "2mass")
     w1, w2 = (next((m for m in meas if m.band == b and m.status == "ok"), None) for b in ("wise_w1", "wise_w2"))
     if w1 is not None and w2 is not None and w1.flux > 5 * w1.err and w2.flux > 5 * w2.err:
         checks["w1_minus_w2_vega"] = float(-2.5 * np.log10(w1.flux / w2.flux) + 0.64)
-        if checks["w1_minus_w2_vega"] > 0.8:
+        if checks["w1_minus_w2_vega"] > 0.8 and not (z is not None and z > AGN_Z_MAX):
             warn.append(f"W1 - W2 = {checks['w1_minus_w2_vega']:.2f} (Vega) > 0.8: an AGN may light W1/W2 (and the UV) (Stern+12)")
     for k, v in (("r_tractor_minus_sdss_cmodel_mag", 0.3), ("r_tractor_minus_ps1_kron_mag", 0.4)):
         if k in checks and abs(checks[k] - (0.0 if "sdss" in k else -0.1)) > v:
@@ -904,6 +1006,23 @@ def gas_scale(gas):
     return tuple((k, float(d[k])) for k in GAS_SDSS)
 
 
+# Mean optical depth of the hydrogen between the galaxy and us in Lyman alpha to delta (Inoue+14, Table 2): rest wavelength (A),
+# coefficients of the forest at (lambda_obs / rest)^1.2 below 2.2, ^3.7 below 5.7, ^5.5 above.  The damped systems and the higher
+# lines are left out: 0.2 % of the light in LSST u at z 2.5.
+IGM_LINES = ((1215.670, 1.68976e-2, 2.35379e-3, 1.02611e-4), (1025.720, 4.69229e-3, 6.53625e-4, 2.84940e-5),
+             (972.537, 2.23898e-3, 3.11884e-4, 1.35962e-5), (949.743, 1.31901e-3, 1.83735e-4, 8.00974e-6))
+
+
+def igm_transmission(lam_rest, z):
+    """Mean share of a galaxy's light at rest wavelength lam_rest (A) that intergalactic hydrogen lets through to z 0."""
+    lam = np.asarray(lam_rest, float)
+    tau = np.zeros_like(lam)
+    for line, *a in IGM_LINES:
+        x = lam * (1 + z) / line
+        tau += (lam < line) * np.where(x < 2.2, a[0] * x ** 1.2, np.where(x < 5.7, a[1] * x ** 3.7, a[2] * x ** 5.5))
+    return np.exp(-tau)
+
+
 class SSPGrid:
     """BC03 (2016, MILES) Kroupa SSPs as Bagpipes bins them in age (42 bins, 1 Myr - 13.5 Gyr), 7 metallicities, with
     Bagpipes' Cloudy nebular continuum + lines (logU -3) below 10 Myr, scaled per group of lines (gas_scale); rest 912 A - 6
@@ -943,6 +1062,8 @@ class SSPGrid:
         self.L_r = (stars_only * self.lam ** 2 / C_AA) @ self._weights(rf, 0.0)      # [Z, age] rest r f_nu of the stars (Lsun/Hz) per Msun formed
 
     def filter(self, name):
+        if name.startswith("added:"):
+            return _ADDED[name[6:]]
         if name not in self._filters:
             self._filters[name] = load_filter(DATA / "filters_speclite_0.20" / f"{name}.ecsv")
         return self._filters[name]
@@ -965,7 +1086,7 @@ class SSPGrid:
         far = [b for b in bands if not self.covers(b, z)]
         if far:
             raise ValueError(f"{', '.join(far)}: unsupported by the stellar grid at z={z:g}. W3 and W4 enter through ir='auto'")
-        return np.stack([self._weights(self.filter(BANDS[b].filt), z) for b in bands], 1)
+        return np.stack([self._weights(self.filter(BANDS[b].filt), z) for b in bands], 1) * igm_transmission(self.lam, z)[:, None]
 
     def at_logz(self, logz):
         """SSP spectra and live fractions linearly interpolated in log Z (clipped to the grid)."""
@@ -1106,7 +1227,10 @@ class GridSpec:
     Gallazzi+05 mass-metallicity relation (z_prior='gallazzi05') or flat; A_V uniform 0-av_max (Calzetti, one screen for
     stars and nebular emission, as Bagpipes eta = 1); dust='kc13' adds the UV slope delta (attenuation_curve) on a uniform
     grid -0.8..+0.2 instead (5 x slower). eta multiplies A_V for the young bins with gas emission.
-    GAS_SDSS was calibrated with eta = 1. Other values are sensitivity checks."""
+    GAS_SDSS was calibrated with eta = 1. Other values are sensitivity checks.
+    av_scale: None = the uniform A_V; a number (mag) = weights exp(-A_V / av_scale) on the same nodes.  It matters for faint galaxies without
+    near-infrared data.  SYNTHETIC hosts in LSST ugrizy with A_V of mean 0.4: at S/N 10-50 the uniform prior gives P(log M > 10)
+    0.08 too high on average, av_scale 0.4 0.00; the wrong way round (A_V uniform to 2.5, av_scale 0.4) it is 0.08 too low."""
     dlog_age: float = 0.05
     log_tau: tuple = tuple(np.round(np.arange(-1.0, 1.4801, 0.1), 3))
     logz: tuple = (-0.7, -0.48, -0.26, -0.04, 0.18, 0.4)
@@ -1116,6 +1240,7 @@ class GridSpec:
     dust: str = "calzetti"
     delta: tuple = (-0.8, -0.6, -0.4, -0.2, 0.0, 0.2)
     eta: float = 1.0
+    av_scale: float | None = None
 
 
 AGE_KEYS = ("log_age_mw", "log_age_lw")
@@ -1165,13 +1290,16 @@ IR_UPPER_SIGMA = 0.35          # dex: cold dust in quiet galaxies has a lower mi
 IR_ZERO_POINT = -0.3           # dex added to Cluver's L_TIR: their nearby calibrators sit 0.3 dex above the GSWLC-2 (Herschel-calibrated) scale of SDSS galaxies
 
 
+AGN_Z_MAX = 1.2        # the W1 - W2 > 0.8 rule (Stern+12) ends here: beyond it the 1.6 micron bump of ordinary galaxies passes it too
+
+
 def ir_luminosity(phot, z_hel, z_cmb=None, snr_min=3.0, agn_w1w2=(0.5, 0.8), n_sigma_upper=2.0, zero_point=None):
     """Total infrared (dust) luminosity, log10 Lsun, from WISE W4 or W3 with Cluver+17's relations (CLUVER17): the constraint
     fit() multiplies in (ir='auto').  Returns dict(mode, log_lir, err (dex), band, w1_w2_vega, reason, candidates):
     mode 'measured' (two-sided: the band is detected above snr_min after the starlight share of W1 is removed, it exceeds what
     old stars make (OLD_DUST_PER_W1), and W1 - W2 < 0.5 Vega); 'upper' (log_lir is a ceiling at measured + n_sigma_upper
     errors: not detected, no more than old stars make, or W1 - W2 0.5-0.8 where an AGN may add warm dust; err IR_UPPER_SIGMA);
-    'off' (W1 - W2 > 0.8: an AGN heats the dust; no W1; beyond z_max of both bands).  Of two measured bands the one with the
+    'off' (W1 - W2 > 0.8 below z 1.2: an AGN heats the dust; no W1; beyond z_max of both bands).  Of two measured bands the one with the
     smaller error wins.  W4 counts only where W3 is detected and W4/W3 is 0.5-15 (W4_PER_W3), or, measured on images (bigphot),
     where W3 was rejected.  Luminosity distance (1 + z_hel) D_M(z_cmb); nuL_nu at rest lambda_obs/(1+z), K-corrected to the band."""
     T = phot.table if isinstance(phot, Photometry) else pd.DataFrame(phot)
@@ -1189,7 +1317,7 @@ def ir_luminosity(phot, z_hel, z_cmb=None, snr_min=3.0, agn_w1w2=(0.5, 0.8), n_s
     if w2 is not None and w2.status == "ok" and w2.flux > 5 * w2.err_total and w1.flux > 5 * w1.err_total:
         out["w1_w2_vega"] = float(-2.5 * np.log10(w1.flux / w2.flux) + 0.64)
     agn = out["w1_w2_vega"] if np.isfinite(out["w1_w2_vega"]) else -9.0
-    if agn > agn_w1w2[1]:
+    if agn > agn_w1w2[1] and z_hel <= AGN_Z_MAX:
         out["reason"] = f"W1 - W2 = {agn:.2f} (Vega) > {agn_w1w2[1]}: an AGN heats the dust"
         return out
     dl = sky.COSMO.luminosity_mpc(z_cmb, z_hel) * MPC_CM
@@ -1380,8 +1508,10 @@ SYS = {
     "log_age_lw": {k: 0.10 for k in _R},
 }
 YOUNG_LIGHT = (-9.0, 0.4)      # log sSFR above which young stars hide the old ones; extra mass error (dex), set on the dev half
-AGE_FAMILY_SHARE = 0.5         # the age's systematic term adds this share of the difference between the two history families
+YOUNG_LIGHT_Z = 0.1            # median redshift of the galaxies above it; beyond, the limit rises with the main sequence (young_light_limit)
+FAMILY_SHARE = 0.5             # the age's systematic term, and the mass's without a red band, add this share of the difference between the two history families
 AGE_FAMILY_TYPICAL = 0.30      # dex: that difference when only the table is used (systematics='table'); median of SDSS fibre fits
+MASS_FAMILY_TYPICAL = 0.30     # the same for log M without a red band: medians 0.24 to 0.40 dex at z 0.65 to 2.2 (REAL COSMOS2020 galaxies, u to y)
 SYS_NOTE = """Systematic terms make the intervals cover an independent reference after its own errors and one overall scale
 offset (GSWLC-X2 for mass and SFR; Gallazzi+05 for fibre ages): the scale offsets are in SCALE_OFFSETS and are not part of
 the error.  A passive galaxy's SFR is close to an upper limit in every code; its term (0.45 dex) covers GSWLC's value."""
@@ -1392,7 +1522,19 @@ WEAK_MASS_DEX = 0.5            # 68 % interval of log M above this: 'weak'
 WEAK_RATIO = 0.6               # posterior 68 % width / prior 68 % width above this: the prior, not the data, sets the value
 CHI2_BAD, CHI2_CHECK = 1e-6, 1e-3      # chi-square tail probabilities of the best model (degrees of freedom n_bands - 2)
 ML_COLOUR_DEX = (0.4, 0.7)             # |log M - colour-based mass (measure.stellar_mass)|: check, bad
+ML_COLOUR_Z_MAX = 0.5                  # beyond it rest i leaves the optical bands and the colour mass itself fails (measure.stellar_mass)
+FAINT_SNR = 5.0                        # all bands together: below this the galaxy's light is hardly seen and the mass is an upper limit
+SYS_Z_MAX = 0.3                        # redshift range of the galaxies behind SYS
+SEEN_SNR = 3.0                         # flux over total error from which a band counts as having seen the galaxy
+REST_RED_UM = 0.6                      # micron: with no such band beyond this rest wavelength the prior on the history sets much of log M
+REST_UV_UM = 0.3                       # micron: dust='auto' frees the ultraviolet slope when such a band lies below this rest wavelength
 MASS_RANGE = (5.0, 12.5)
+
+
+def young_light_limit(logm, z):
+    """log sSFR (1/yr) above which young stars outshine the older ones enough to hide mass: YOUNG_LIGHT up to z 0.1, where it was
+    measured (about 1 dex above the main sequence), and the same distance above the main sequence beyond (ms_shift)."""
+    return YOUNG_LIGHT[0] + np.maximum(ms_shift(logm, z, YOUNG_LIGHT_Z), 0.0)
 
 
 def _regime(out, has_uv, z):
@@ -1446,7 +1588,7 @@ def _assess(out, phot_checks, T, det, z_hel, z_cmb, has_uv, prior_w, systematics
     if ml_check:
         cm = _colour_mass(T, z_hel, z_cmb)
         out["logm_colour"] = cm
-        if np.isfinite(cm) and abs(lm - cm) > ML_COLOUR_DEX[0]:
+        if np.isfinite(cm) and abs(lm - cm) > ML_COLOUR_DEX[0] and z_hel <= ML_COLOUR_Z_MAX:
             lev = "bad" if abs(lm - cm) > ML_COLOUR_DEX[1] else "check"
             flags.append(_flag("ml_colour", f"log M {lm:.2f} differs from the colour-based mass {cm:.2f} by {lm - cm:+.2f} dex: the bands disagree on the mass-to-light ratio", lev))
             bad_all |= lev == "bad"
@@ -1459,9 +1601,12 @@ def _assess(out, phot_checks, T, det, z_hel, z_cmb, has_uv, prior_w, systematics
             flags.append(_flag("band_disagrees", f"{wb} is {pulls[wb]:+.1f} sigma from the best model: aperture, blend, AGN or a wrong match (check_bands tests each band)", "check"))
     c = phot_checks or {}
     w12 = c.get("w1_minus_w2_vega", out.get("w1_w2_vega", np.nan))
-    agn = np.isfinite(_num({"x": w12}, "x")) and float(w12) > 0.8
+    agn = np.isfinite(_num({"x": w12}, "x")) and float(w12) > 0.8 and z_hel <= AGN_Z_MAX
     if agn:
         flags.append(_flag("agn_w1w2", f"W1 - W2 = {float(w12):.2f} (Vega) > 0.8: an AGN may light the UV, W1/W2 and the dust; star formation not usable", "bad"))
+    if np.isfinite(_num({"x": w12}, "x")) and float(w12) > 0.8 and z_hel > AGN_Z_MAX:
+        flags.append(_flag("agn_untested", f"W1 - W2 = {float(w12):.2f} (Vega): above z {AGN_Z_MAX} ordinary galaxies reach 1.2 to 1.3, so this colour cannot tell an AGN. "
+                           "One as bright as the galaxy in W1 makes log M 0.5 dex too high (SYNTHETIC): compare with a fit without W1 and W2", "check"))
     for k, lim, lev in (("r_tractor_minus_sdss_cmodel_mag", (0.3, 0.75), None), ("r_tractor_minus_ps1_kron_mag", (0.4, 0.9), -0.1)):
         v = _num(c, k)
         if np.isfinite(v):
@@ -1484,37 +1629,56 @@ def _assess(out, phot_checks, T, det, z_hel, z_cmb, has_uv, prior_w, systematics
         pw = prior_w.get(k, np.nan)
         ratio[k] = float((out[k + "_p84"] - out[k + "_p16"]) / pw) if pw > 0 else np.nan
         out[k + "_prior_ratio"] = ratio[k]
+    no_red = not out["rest_red_um"] >= REST_RED_UM
+    if no_red:
+        flags.append(_flag("no_red_band", f"no band beyond rest {REST_RED_UM} micron sees the galaxy (the reddest that does: {out['rest_red_um']:.2f}): log M hangs on the "
+                           "prior on the star-formation history.  REAL galaxies with u to y alone came out 0.2 dex heavier at z 0.65 and 0.3 to 0.5 dex at z 1 to 2.5 than "
+                           "with Y to Ks added; family='delayed' did not.  logm_sys holds half the difference of the two families; a band redward is the cure", "check"))
+    faint = out.get("snr", np.inf) < FAINT_SNR
+    if faint:
+        flags.append(_flag("faint", f"the galaxy's light is seen at only {out['snr']:.1f} sigma in all bands together: logm_p97.5 is an upper limit, "
+                           "the lower percentiles of log M and log SFR mean nothing", "check"))
     g = {}
-    g["logm"] = "bad" if bad_all or nd < 3 else ("weak" if out["logm_p84"] - out["logm_p16"] > WEAK_MASS_DEX else "ok")
+    g["logm"] = "bad" if bad_all or nd < 3 else ("weak" if faint or out["logm_p84"] - out["logm_p16"] > WEAK_MASS_DEX else "ok")
     g["log_sfr"] = "bad" if bad_all or agn else ("weak" if not ratio["log_ssfr"] <= WEAK_RATIO else "ok")
     g["log_age_lw"] = "bad" if bad_all else ("weak" if not ratio["log_age_lw"] <= WEAK_RATIO else "ok")
     if g["log_sfr"] == "weak":
         flags.append(_flag("sfr_prior", f"the star-formation rate is mostly the prior's (posterior {ratio['log_ssfr']:.0%} of the prior width): add the UV, the infrared or a spectrum", "check"))
-    young = out.get("log_ssfr_p50", -99) > YOUNG_LIGHT[0]
+    y_lim = float(young_light_limit(lm, z_hel))
+    young = out.get("log_ssfr_p50", -99) > y_lim
     if young:
-        flags.append(_flag("young_light", "young stars outshine the older ones (sSFR above 1e-9 / yr): the mass is often 0.2-0.5 dex low "
-                           "(GSWLC-X2 comparison); its systematic error includes this", "check"))
+        flags.append(_flag("young_light", f"young stars outshine the older ones (log sSFR above {y_lim:.1f}, 1 dex above the main sequence): the mass is "
+                           "often 0.2-0.5 dex low (GSWLC-X2 comparison); its systematic error includes this", "check"))
     if g["log_age_lw"] == "weak":
         flags.append(_flag("age_prior", f"the age is mostly the prior's (posterior {ratio['log_age_lw']:.0%} of the prior width)", "check"))
     out["grade"] = g
     for k, v in g.items():
         out["grade_" + k] = v
     if systematics:
+        if z_cmb > SYS_Z_MAX:
+            flags.append(_flag("sys_extrapolated", f"the systematic terms (*_sys) come from galaxies below z {SYS_Z_MAX}: at z {z_cmb:.2f} they are a lower bound", "note"))
         reg = _regime(out, has_uv, z_cmb)
         out["regime"] = "/".join(reg)
         for k in GRADE_KEYS:
             s = float(SYS[k][reg])
             if k == "log_age_lw":
-                s = float(np.hypot(s, AGE_FAMILY_SHARE * out.get("family_age_dex", AGE_FAMILY_TYPICAL)))
+                s = float(np.hypot(s, FAMILY_SHARE * out.get("family_age_dex", AGE_FAMILY_TYPICAL)))
+            if k == "logm" and no_red:
+                s = float(np.hypot(s, FAMILY_SHARE * out.get("family_mass_dex", MASS_FAMILY_TYPICAL)))
             if k == "logm" and young:
                 s = float(np.hypot(s, YOUNG_LIGHT[1]))
             out[k + "_sys"] = s
-            md = out[k + "_p50"]
-            out[k + "_p16_tot"] = md - float(np.hypot(md - out[k + "_p16"], s))
-            out[k + "_p84_tot"] = md + float(np.hypot(out[k + "_p84"] - md, s))
-            out[k + "_p2.5_tot"] = md - float(np.hypot(md - out[k + "_p2.5"], 1.96 * s))
-            out[k + "_p97.5_tot"] = md + float(np.hypot(out[k + "_p97.5"] - md, 1.96 * s))
+            _add_systematic(out, k)
     return out
+
+
+def _add_systematic(out, k):
+    """<k>_p16_tot ... from the statistical percentiles and <k>_sys, in quadrature."""
+    md, s = out[k + "_p50"], out[k + "_sys"]
+    out[k + "_p16_tot"] = md - float(np.hypot(md - out[k + "_p16"], s))
+    out[k + "_p84_tot"] = md + float(np.hypot(out[k + "_p84"] - md, s))
+    out[k + "_p2.5_tot"] = md - float(np.hypot(md - out[k + "_p2.5"], 1.96 * s))
+    out[k + "_p97.5_tot"] = md + float(np.hypot(out[k + "_p97.5"] - md, 1.96 * s))
 
 
 ESS_MIN = 60                   # grid models (effective number) below which fit() widens the posterior
@@ -1543,6 +1707,8 @@ def _validate_grid(spec, family, n_draws, n_sfh, n_sigma_limit):
         raise ValueError("n_sigma_limit must be finite and positive")
     if not np.isfinite(spec.eta) or spec.eta < 0:
         raise ValueError("eta must be finite and non-negative")
+    if spec.av_scale is not None and not (np.isfinite(spec.av_scale) and spec.av_scale > 0):
+        raise ValueError("av_scale must be None or finite and positive")
     axes = ["logz", "av"]
     if spec.dust == "kc13":
         axes.append("delta")
@@ -1568,7 +1734,9 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
     Keep the flags and statistical errors of assembled photometry. flux_cov and flux_cov_order in the result
     give the measurement covariance of fitted fluxes (microJy squared), excluding upper limits. Returns a dict:
     <key>_p16/p50/p84 (and _p2.5/_p97.5) for OUT_KEYS (statistical only),
-    chi2_min, chi2_p, n_bands, ess (effective number of grid models. Below ESS_MIN the posterior is widened to ESS_MIN if
+    chi2_min, chi2_p, n_bands, z_hel, rest_blue_um and rest_red_um (rest wavelengths, micron, of the bluest and the reddest band with a flux above
+    SEEN_SNR times its error; same_footing() compares them over a sample), snr (signal-to-noise ratio of all bands together, floors included; below FAINT_SNR flag 'faint': the
+    mass is an upper limit), ess (effective number of grid models. Below ESS_MIN the posterior is widened to ESS_MIN if
     the grid has enough models, flag 'few_models'), p_passive (P(sSFR < 0.2 / t_U(z))), log_evidence (natural
     log of the likelihood exp(-chi2 / 2) x limits, infrared and indices, averaged over the grid models and integrated over ln mass.
     Left out: the Gaussian norms, the width of the flat mass prior and the norm of the metallicity prior; so only differences
@@ -1576,16 +1744,18 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
     dict(code, text, level), level 'bad' = do not use), grade = {logm, log_sfr, log_age_lw: 'ok' | 'weak' | 'bad'} (also grade_<key>), and with systematics
     <key>_sys (dex) and <key>_p16_tot/_p84_tot/_p2.5_tot/_p97.5_tot for logm, log_sfr, log_age_lw (statistical + systematic in
     quadrature; the statistical keys are unchanged).  systematics: True (default) = the SYS table by regime, plus for the age
-    the difference to a second fit with the other history family (family_age_dex, log_age_lw_p50_other_family; ~0.2 s more);
+    the difference to a second fit with the other history family (family_age_dex, log_age_lw_p50_other_family; ~0.2 s more), and half
+    the same difference in log M (family_mass_dex, logm_p50_other_family) where no band beyond rest 0.6 micron sees the galaxy (flag 'no_red_band');
     'table' = the table only; False = none.  With return_draws also a DataFrame of draws.
 
     Likelihood: Gaussian in flux with err_total; a 'limit' row adds log Phi((n_sigma_limit x limit - model) / limit).
     The amplitude integral uses a Gaussian approximation about the positive best-fit mass, with the log-flat prior and
     flux limits evaluated at that mass. Weak detections can invalidate this approximation. Grid = GridSpec (the prior).
     family: 'continuity' (Bagpipes' continuity prior, 3,000 drawn histories, the default) or 'delayed' (delayed-tau grid).
-    dust: 'calzetti' (Bagpipes' curve), 'kc13' (UV slope free, attenuation_curve) or 'auto' = kc13 when a GALEX band is
-    detected (the optional detected column, else a positive GALEX catalogue flux), else calzetti. Signed forced
-    fluxes with status 'ok' enter the likelihood even for detected=False. Overrides spec.dust.
+    dust: 'calzetti' (Bagpipes' curve), 'kc13' (UV slope free, attenuation_curve; 5 times slower) or 'auto' = kc13 when the galaxy is seen in
+    the ultraviolet, else calzetti: a GALEX band is detected (the optional detected column, else a positive GALEX catalogue
+    flux), or another band below rest REST_UV_UM has a flux above SEEN_SNR times its error (LSST u above z 0.24, g above 0.6).
+    Signed forced fluxes with status 'ok' enter the likelihood even for detected=False. Overrides spec.dust.
     ir: 'auto' (default; energy balance: each model's absorbed starlight against the dust luminosity from W4 or W3,
     ir_luminosity: two-sided where measured, a ceiling where old stars or an AGN could make the mid-infrared, off for
     W1 - W2 > 0.8), 'off', or dict(log_lir=..., err=..., mode='measured' | 'upper') for your own L_TIR (Lsun).
@@ -1639,7 +1809,7 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
             use = use[~use.band.isin(outside)]
     det = use[use.status == "ok"]
     lim = use[use.status == "limit"]
-    out = {"n_bands": int(len(det)), "n_limits": int(len(lim)), "bands": ",".join(use.band), "flags": flags,
+    out = {"z_hel": z_hel, "n_bands": int(len(det)), "n_limits": int(len(lim)), "bands": ",".join(use.band), "flags": flags,
            "grade": {k: "bad" for k in GRADE_KEYS}, **{"grade_" + k: "bad" for k in GRADE_KEYS}}
     if "aperture" in use:
         out["aperture"] = ",".join(sorted(set(use.aperture.astype(str))))
@@ -1652,11 +1822,16 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
                            f"{2 * np.log10(1 + frames.V_SUN / sky.C_KMS / z_hel):.2f} dex", "note"))
     names = list(det.band) + list(lim.band) + predict_bands
     detected = det.detected.isin([True, "True", "true", "1"]) if "detected" in det else det.flux.to_numpy(float) > 0
-    has_uv = bool((det.band.str.startswith("galex") & detected).any())
+    galex = det.band.str.startswith("galex").to_numpy(bool)
+    has_uv = bool((galex & detected).any())
+    rest = np.array([BANDS[b].lam_um for b in det.band]) / (1 + z_hel)
+    seen = det.flux.to_numpy(float) > SEEN_SNR * det.err_total.to_numpy(float)
+    out["rest_blue_um"], out["rest_red_um"] = (float(rest[seen].min()), float(rest[seen].max())) if seen.any() else (np.nan, np.nan)
+    free_slope = has_uv or bool((seen & ~galex & (rest < REST_UV_UM)).any())
     if dust != "auto" or spec.dust != GridSpec.dust:
         spec = GridSpec(**{**asdict(spec), "dust": spec.dust if dust == "auto" else dust})
     else:
-        spec = GridSpec(**{**asdict(spec), "dust": "kc13" if has_uv else "calzetti"})
+        spec = GridSpec(**{**asdict(spec), "dust": "kc13" if free_slope else "calzetti"})
     _validate_grid(spec, family, n_draws, n_sfh, n_sigma_limit)
     f, s = det.flux.to_numpy(float), det.err_total.to_numpy(float)
     C = flux_covariance(det)
@@ -1697,6 +1872,10 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
             raise ValueError("av and delta give vanishing transmission on the stellar grid")
         extra_screen = atten ** (spec.eta - 1.)
     out["eta"] = float(spec.eta)
+    log_av = None
+    if spec.av_scale is not None:                                             # mean weight 1 over the dust nodes: evidences stay comparable
+        log_av = -np.array([x for x, _ in dust]) / spec.av_scale
+        log_av -= np.log(np.mean(np.exp(log_av)))
     # infrared: dust luminosity
     if ir in (None, False, "off"):
         iri = dict(mode="off", reason="ir='off'")
@@ -1769,6 +1948,8 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
             if spec.z_prior == "gallazzi05":
                 lw = lw + (_logz_prior_fast(lz, np.log10(np.where(amp > 0, amp, np.nan) * (M @ live)[:, None])) if z_prior_logm is None
                            else float(logz_prior(lz, z_prior_logm)))
+            if log_av is not None:
+                lw = lw + log_av
             if prior == "population":
                 lss = np.log10(np.clip(sfr_frac / 1e8 / (M @ live), 1e-30, None))                         # [n_sfh]
                 lmm = np.log10(np.where(amp > 0, amp, 1.0) * (M @ live)[:, None])                         # [n_sfh, n_dust]
@@ -1853,6 +2034,7 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
     out.update(_summ(D, OUT_KEYS + (("dust_delta",) if spec.dust == "kc13" else ()) + (("log_ldust",) if use_ir else ()) + ("ew_ha_nii",)))
     out["p_passive"] = float(np.mean(D.log_ssfr < float(passive_threshold(z_hel))))
     best = np.unravel_index(np.argmax(lw), shape)
+    out["snr"] = float(amp[best] / sa[best])
     out["model_flux_best"] = dict(zip(names, (amp[best] * (M[best[0]] @ B_all[best[1]][best[2]])).tolist()))
     if idx:
         out["index_model_best"], out["index_pull_best"] = {}, {}
@@ -1883,9 +2065,220 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
         if "log_age_lw_p50" in o2:
             out["log_age_lw_p50_other_family"] = o2["log_age_lw_p50"]
             out["family_age_dex"] = abs(out["log_age_lw_p50"] - o2["log_age_lw_p50"])
+            out["logm_p50_other_family"] = o2["logm_p50"]
+            out["family_mass_dex"] = abs(out["logm_p50"] - o2["logm_p50"])
     _assess(out, checks, T, det, z_hel, z_cmb, has_uv, prior_w, systematics, ml_check)
     out["seconds"] = round(time.time() - t0, 3)
     return (out, D) if return_draws else out
+
+
+def pz_from_quantiles(prob, z, step=0.002):
+    """(redshifts, density) for fit_pz() from the percentiles that a photometric-redshift catalogue lists for one galaxy.
+
+    prob: increasing probabilities; z: the redshifts below which they lie.  At least two, for example for the Rubin DP2 catalogues (columns
+    <algorithm>_z_...): pz_from_quantiles([0.025, 0.16, 0.5, 0.84, 0.975], [err95_lower, err68_lower, median, err68_upper, err95_upper]).
+    Between them z runs linearly in the Gaussian quantile of prob, and on with the slopes at the ends to 3.5 sigma: two or three
+    percentiles of a Gaussian give it back.  A second peak is lost, so take the tabulated p(z) where there is one.
+    NOT for the 70, 90 and 95 % intervals of Euclid (phz_70_int ...): they are the smallest intervals, not percentiles; Euclid's phz_pdf is
+    a table on z = 0, 0.01 ... 6 that fit_pz() takes as it is."""
+    prob, z = floats(prob), floats(z)
+    if prob.ndim != 1 or prob.shape != z.shape or len(z) < 2 or not (np.isfinite(z).all() and ((prob > 0) & (prob < 1)).all()):
+        raise ValueError("give at least two probabilities between 0 and 1 with one finite redshift each")
+    if not ((np.diff(prob) > 0).all() and (np.diff(z) > 0).all()):
+        raise ValueError("probabilities and redshifts must both increase")
+    x = ndtri(prob)
+    slope = np.diff(z) / np.diff(x)
+    lo, hi = min(x[0], -3.5), max(x[-1], 3.5)
+    xk = np.r_[lo, x, hi] if lo < x[0] and hi > x[-1] else x
+    zk = np.interp(xk, x, z) + slope[0] * np.minimum(xk - x[0], 0) + slope[-1] * np.maximum(xk - x[-1], 0)
+    edges = np.arange(max(zk[0], 0.0), zk[-1] + step, step)
+    cdf = ndtr(np.interp(edges, zk, xk))
+    return 0.5 * (edges[1:] + edges[:-1]), np.diff(cdf) / step
+
+
+def _z_cells(x, w, step, low=0.005):
+    """Group numbers of increasing x with weights w: groups at least step wide, up to 10 steps while they hold less than low."""
+    if step == 0:
+        return np.arange(len(x))
+    out, start, held, k = np.zeros(len(x), int), x[0], 0.0, 0
+    for i in range(len(x)):
+        wide = x[i] - start
+        if wide >= 10 * step or (wide >= step and max(held, w[i]) >= low):
+            start, held, k = x[i], 0.0, k + 1
+        out[i] = k
+        held += w[i]
+    return out
+
+
+def fit_pz(phot, z, pz, *, same_fluxes, z_cmb=None, n_draws=2000, seed=0, return_draws=False, min_share=1e-3, step=0.01, thresholds=(10.0,), **kw):
+    """fit() with an uncertain redshift: one fit per redshift, added up with the weight of each redshift.
+
+    z: increasing heliocentric redshifts; pz: the probability DENSITY there (any scale).  Take steps no wider than the narrowest
+    peak's sigma; about 10 to 30 redshifts are enough.  A catalogue's table can be given as it is, for example Rubin's 301 values
+    to z 3 or Euclid's 601 to z 6 (from percentiles: pz_from_quantiles): values closer than step in ln(1 + z) become one fit at their mean redshift
+    with their summed weight, and stretches with less than 0.5 % of the probability one fit per 10 steps (step 0: every value is one fit).
+    A galaxy with sigma_z = 0.03 (1 + z) and a floor of outliers from z 0 to 3 takes 25 to 30 fits.  z_cmb: the CMB redshifts of the same nodes (default as in fit()).
+    same_fluxes: say where p(z) comes from, there is no default.  True: a photometric redshift made with the fluxes given here, so p(z)
+    holds their information and is used as it is.  False: p(z) is independent of them (a spectrum, the supernova's light curve, a
+    luminosity prior); each redshift is then also weighted by how well the galaxy fits there (log_evidence).
+    A band that the models do not cover at some redshift is left out there, and with same_fluxes=False at all redshifts (flag 'outside_grid').
+    Nodes with less than min_share of the probability are skipped.  Other keywords go to fit().
+
+    Returns fit()'s dict of the most probable node, with the percentiles of every quantity, their *_tot intervals and p_passive replaced
+    by those of the mixture; plus z_p2.5 ... z_p97.5, p_logm_above = {threshold: P(log M > threshold)}, n_z and z_nodes, z_weights.
+    The errors of a measured redshift are inside the intervals, the systematic terms are fit()'s at the most probable node.
+    Quantities that hang on the redshift (mass, distance) stay correlated: take the draws (column z) to use them together.
+
+    1,032 SYNTHETIC hosts at z 0.3-1.6, sigma_z 0.03 (1 + z) and 5 % outliers, p(z) on Euclid's grid, truth inside the 68 / 95 % intervals of log M:
+    LSST bands: 0.63 / 0.91 with the point redshift taken as exact, 0.67 / 0.96 here (true redshift 0.70 / 0.97); with Euclid's four bands 0.63 / 0.91
+    and 0.71 / 0.97.  Percentiles instead of the table: 0.68 / 0.96.  An outlier stays one: half of the outliers with LSST bands are off by more
+    than 0.5 dex with either method (0.10 of the same hosts at the true redshift).  What finds them is p(z) from another source, such as the supernova."""
+    z, pz = floats(z), floats(pz)
+    if z.ndim != 1 or z.shape != pz.shape or len(z) < 2 or not (np.isfinite(z).all() and (z >= 0).all() and (np.diff(z) > 0).all()):
+        raise ValueError("z: at least two non-negative, increasing redshifts, with one density pz each")
+    if not (np.isfinite(pz).all() and (pz >= 0).all() and pz.max() > 0):
+        raise ValueError("pz must be finite, non-negative and somewhere positive")
+    if not isinstance(same_fluxes, (bool, np.bool_)):
+        raise ValueError("same_fluxes: True or False")
+    if z_cmb is not None and floats(z_cmb).shape != z.shape:
+        raise ValueError("z_cmb needs one redshift per node")
+    if not step >= 0:
+        raise ValueError("step must be 0 (every node is one fit) or positive")
+    dz = np.diff(z)
+    w = pz * 0.5 * (np.r_[dz, 0.0] + np.r_[0.0, dz])
+    w /= w.sum()
+    if z[0] == 0 and w[0] > min_share:
+        raise ValueError(f"p(z) has {w[0]:.1%} of its probability at z 0, where no galaxy can be fitted")
+    held = (w > 0) & (z > 0)
+    z, w, zc = z[held], w[held], None if z_cmb is None else floats(z_cmb)[held]
+    cell = _z_cells(np.log1p(z), w, step)
+    share = np.bincount(cell, w)
+    z = np.bincount(cell, w * z) / share
+    zc = [None] * len(z) if zc is None else np.bincount(cell, w * zc) / share
+    w = share
+    g = kw.pop("g", None) or grid(gas=kw.get("gas", "sdss"))
+    T = phot.table if isinstance(phot, Photometry) else pd.DataFrame(phot)
+    bands = list(_selected(T, kw.pop("bands", None)).band)
+    nodes = np.flatnonzero(w >= min_share * w.max())
+    # The quality of the fits is only compared for same_fluxes=False: then every redshift needs the same bands.
+    lost = [] if same_fluxes else [b for b in bands if b not in CLUVER17 and not all(g.covers(b, z[k]) for k in nodes)]
+    bands = [b for b in bands if b not in lost]
+    fits = {}
+    for k in nodes:
+        r = fit(phot, z[k], zc[k], bands=bands, g=g, return_draws=True, n_draws=n_draws, seed=seed + int(k), **{**kw, "systematics": False})
+        if isinstance(r, tuple):
+            fits[k] = r
+    if not fits:
+        return r
+    lw = np.array([np.log(w[k]) + (0.0 if same_fluxes else o["log_evidence"]) for k, (o, _) in fits.items()])
+    share = np.exp(lw - lw.max())
+    share /= share.sum()
+    keys = list(fits)
+    top = max(zip(share.round(6), [fits[k][0]["log_evidence"] for k in keys], keys))[2]         # of equal weights the better fit
+    rng = np.random.default_rng(seed)
+    take = rng.multinomial(n_draws, share)
+    D = pd.concat([fits[k][1].iloc[rng.choice(n_draws, n, replace=False)].assign(z=z[k]) for k, n in zip(keys, take) if n], ignore_index=True)
+    # fit() at the most probable redshift gives the flags, the grades and the systematic terms
+    out = fit(phot, z[top], zc[top], bands=bands, g=g, n_draws=n_draws, seed=seed + int(top), **kw)
+    out.update(_summ(D, [c for c in D.columns if f"{c}_p50" in out] + ["z"]))
+    for k in GRADE_KEYS:
+        if k + "_sys" in out:
+            _add_systematic(out, k)
+    md = out["log_age_lw_p50"]
+    out["log_age_lw_p16w"], out["log_age_lw_p84w"] = md - AGE_WIDEN * (md - out["log_age_lw_p16"]), md + AGE_WIDEN * (out["log_age_lw_p84"] - md)
+    out["p_passive"] = float(sum(s * fits[k][0]["p_passive"] for s, k in zip(share, keys)))
+    out["p_logm_above"] = {float(t): float(sum(s * np.mean(fits[k][1].logm > t) for s, k in zip(share, keys))) for t in thresholds}
+    out.update(n_z=len(keys), z_nodes=z[keys].tolist(), z_weights=share.tolist())
+    if out["logm_p84"] - out["logm_p16"] > WEAK_MASS_DEX and out["grade_logm"] == "ok":
+        out["grade"]["logm"] = out["grade_logm"] = "weak"
+    if lost:
+        out["flags"].append(_flag("outside_grid", f"{', '.join(lost)} left out: incomplete stellar wavelength coverage at some redshift of p(z)", "check"))
+    return (out, D) if return_draws else out
+
+
+# How much heavier fit() makes a galaxy when no band sees redder than a rest wavelength (micron), and the scatter of that (dex): log M of the same REAL
+# galaxies (2,498 of COSMOS2020, z 0.2-2.5, i < 25) from u or g to i, z, y, J, H minus log M with all bands to Ks.  At one rest wavelength it stays within
+# 0.1 dex from redshift to redshift (0.58 micron: 0.05, 0.16, 0.11, 0.02 at z 0.4, 0.65, 1.3, 1.8); it is 0.1 dex smaller above log M 10.3 and 0.1 larger
+# below 9.  SYNTHETIC galaxies of three kinds of history give half of it at 0.3-0.4 micron, so its size belongs to real galaxies like these.
+RED_SHIFT_UM = (0.28, 0.34, 0.39, 0.44, 0.49, 0.53, 0.585, 0.635, 0.685, 0.75, 0.85)
+RED_SHIFT_DEX = (0.56, 0.33, 0.32, 0.28, 0.24, 0.19, 0.10, 0.04, 0.03, 0.01, 0.0)
+RED_SHIFT_SCATTER = (0.27, 0.19, 0.16, 0.145, 0.15, 0.13, 0.10, 0.07, 0.07, 0.045, 0.02)
+FOOTING_DEX = 0.05             # same_footing(): a change of the mean shift between redshift bins above this is reported
+FOOTING_BINS, FOOTING_MIN = 5, 30
+
+
+def same_footing(fits, z=None, threshold=10.0, edges=None):
+    """Do the masses of one sample mean the same at every redshift?  Compares the reddest rest wavelength that saw each host.
+
+    fits: results of fit() (a list, or a table with the columns logm_p50 and rest_red_um; rest_blue_um, family and z_hel are used where present);
+    z: redshifts, if the table has no z_hel; edges: redshift bins (default up to 5 of equal number, 30 hosts or more each).
+    With LSST alone the reddest band slides from rest 0.9 micron at z 0.1 to 0.5 at z 1, and masses rise by 0.25 dex without any galaxy
+    changing: more hosts pass log M 10, and a step at 10 is mixed with hosts from below it, so a constant step seems to shrink.
+
+    Returns a dict: ok (the expected shift changes by less than FOOTING_DEX between the bins), shift_range (dex, largest minus smallest),
+    share_range (the same for the share above threshold: false evolution), step_kept_min, notes, shift (one expected false offset of log M per
+    host, positive = too heavy) and table, one row per redshift bin: z_lo, z_hi, n, z (median), rest_red_um (median), logm_shift, shift_sd (its spread about a
+    straight line in z: hosts with different bands at one redshift), share_above, share_above_expected (with the shift taken off), step_kept (the part of a true step at the threshold that the
+    called classes still show), share_nir (hosts seen beyond rest 1 micron), share_uv (below rest 0.3 micron).
+    The shift comes from RED_SHIFT_DEX, measured on REAL field galaxies with fit()'s defaults.  Table from one half, tried on the other half with u to y: the share
+    above 10 at z 0.8-1.1 is 0.37, expected 0.28, with near-infrared bands 0.30; at z 1.1-1.5 0.45, 0.33 and 0.29; step_kept 0.77 and 0.71 against 0.80 and 0.65.
+    On 91 other REAL galaxies (Euclid Q1), g r i z against g r i z VIS Y J H: -0.01, 0.04 and 0.13 dex at z 0.2, 0.4 and 0.6 (50, 31 and 8 galaxies), expected 0.01, 0.04, 0.13.
+    It says how large the effect is.  The cure is the same rest-frame coverage for all hosts (near-infrared bands, or bands = those that all
+    share), not the subtraction."""
+    T = fits if isinstance(fits, pd.DataFrame) else pd.DataFrame([{k: v for k, v in f.items() if np.isscalar(v)} for f in fits])
+    if not {"logm_p50", "rest_red_um"} <= set(T.columns) or (z is None and "z_hel" not in T):
+        raise ValueError("fits needs logm_p50 and rest_red_um (both from fit()), and redshifts: z_hel or z=")
+    zz, m, red = floats(T["z_hel"] if z is None else z), floats(T.logm_p50), floats(T.rest_red_um)
+    if zz.shape != m.shape:
+        raise ValueError("give one redshift per fit")
+    notes = []
+    other = np.isin(T.family, ["delayed"]) if "family" in T else np.zeros(len(T), bool)
+    shift = np.where(np.isfinite(red) & ~other, np.interp(red, RED_SHIFT_UM, RED_SHIFT_DEX), np.nan)
+    use = np.isfinite(zz) & np.isfinite(m) & np.isfinite(shift)
+    if other.any():
+        notes.append(f"{other.sum()} hosts fitted with the delayed family are left out: their masses are 0.1 to 0.14 dex lower with a red band, and the shift is not known for them")
+    if (~use & ~other).any():
+        notes.append(f"{(~use & ~other).sum()} hosts without a mass, a redshift or a band above {SEEN_SNR:g} sigma are left out")
+    empty = dict(ok=None, shift_range=np.nan, share_range=np.nan, step_kept_min=np.nan, shift=shift, table=pd.DataFrame())
+    if edges is None:
+        k = min(FOOTING_BINS, int(use.sum()) // FOOTING_MIN)
+        if k < 2:
+            return dict(empty, notes=notes + [f"{use.sum()} hosts: {2 * FOOTING_MIN} are needed for two redshift bins, or give edges"])
+        edges = np.unique(np.quantile(zz[use], np.linspace(0, 1, k + 1)))
+    edges = floats(edges)
+    if edges.ndim != 1 or len(edges) < 2 or not (np.diff(edges) > 0).all():
+        raise ValueError("edges: at least two increasing redshifts")
+    b = np.where(use & (zz >= edges[0]) & (zz <= edges[-1]), np.clip(np.searchsorted(edges, zz, "right") - 1, 0, len(edges) - 2), -1)
+    blue = floats(T.rest_blue_um) if "rest_blue_um" in T else np.full(len(T), np.nan)
+    p_true = ndtr((m - shift - threshold) / np.interp(red, RED_SHIFT_UM, RED_SHIFT_SCATTER))
+    rows = []
+    for i in range(len(edges) - 1):
+        q, high = b == i, m > threshold
+        if not q.any():
+            continue
+        trend = np.polyval(np.polyfit(zz[q] - zz[q].mean(), shift[q], 1), zz[q] - zz[q].mean()) if q.sum() > 5 and np.ptp(zz[q]) > 0 else shift[q].mean()
+        kept = p_true[q & high].mean() - p_true[q & ~high].mean() if (q & high).any() and (q & ~high).any() else np.nan
+        rows.append(dict(z_lo=edges[i], z_hi=edges[i + 1], n=int(q.sum()), z=np.median(zz[q]), rest_red_um=np.median(red[q]), logm_shift=shift[q].mean(),
+                         shift_sd=(shift[q] - trend).std(), share_above=high[q].mean(), share_above_expected=(m - shift > threshold)[q].mean(), step_kept=kept,
+                         share_nir=(red[q] > 1.0).mean(), share_uv=(blue[q] < REST_UV_UM).mean() if np.isfinite(blue[q]).any() else np.nan))
+    tab = pd.DataFrame(rows)
+    if len(tab) < 2:
+        return dict(empty, table=tab, notes=notes + ["fewer than two redshift bins hold hosts"])
+    false_share = tab.share_above - tab.share_above_expected
+    out = dict(ok=bool(np.ptp(tab.logm_shift) < FOOTING_DEX), shift_range=float(np.ptp(tab.logm_shift)), share_range=float(np.ptp(false_share)),
+               step_kept_min=float(tab.step_kept.min()), shift=shift, table=tab, notes=notes)
+    if not out["ok"]:
+        hi, lo = tab.loc[tab.logm_shift.idxmax()], tab.loc[tab.logm_shift.idxmin()]
+        step = f"{hi.step_kept:.0%} of a step at {threshold:g} is left (at z {lo.z:.2f}: {lo.step_kept:.0%})" if np.isfinite([hi.step_kept, lo.step_kept]).all() else "a step is diluted"
+        notes.append(f"the hosts at z {hi.z:.2f} are seen to rest {hi.rest_red_um:.2f} micron, those at z {lo.z:.2f} to {lo.rest_red_um:.2f}: their masses are expected {out['shift_range']:.2f} dex "
+                     f"heavier for that reason alone, the share above {threshold:g} is off by {false_share[hi.name]:+.2f}, and {step}.  "
+                     "Do not compare a host step between these redshifts before all hosts have the same rest-frame bands")
+    if tab.shift_sd.max() > FOOTING_DEX:
+        w = tab.loc[tab.shift_sd.idxmax()]
+        notes.append(f"near z {w.z:.2f} the expected shift differs by {w.shift_sd:.2f} dex (one sigma) from host to host: hosts with different bands are mixed")
+    if np.ptp(tab.share_uv.dropna()) > 0.5 if tab.share_uv.notna().any() else False:
+        notes.append("the share of hosts seen below rest 0.3 micron changes with redshift: star-formation rates and ages do not mean the same either")
+    return out
 
 
 def _summ(D, keys=OUT_KEYS):

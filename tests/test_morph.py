@@ -242,6 +242,75 @@ class Stars(unittest.TestCase):
         self.assertFalse(dark.any())
         self.assertGreater(grown.sum(), other.sum() + target.sum())
 
+    def test_an_undersampled_psf_is_flagged(self):
+        """SYNTHETIC PSF of 1.2 pixels FWHM: a stamp on the image's own pixels cannot be shifted, a finer one can."""
+        rng = np.random.default_rng(3)
+        fine = M.moffat_psf(1.2 * 5, 3.0, half=62)
+        native = fine.reshape(25, 5, 25, 5).sum(axis=(1, 3))
+        img = M.Band(np.zeros((41, 41)), np.ones((41, 41)), fine, psf_oversample=5, psf_has_pixel=False).render(20.3, 19.8, 3.0, 1.0, 0.7, 0.4)
+        noise = float(np.sqrt((img ** 2).sum()) / 200)
+        img = img + rng.normal(0, noise, img.shape)
+        iv = np.full(img.shape, noise ** -2)
+        good = M.fit_sersic(img, iv, fine, 20, 20, 0.11, psf_oversample=5, psf_has_pixel=False, psf_fwhm_err=0.0)
+        self.assertFalse(any("undersampled" in f for f in good["flags"]))
+        self.assertLess(abs(np.log10(good["re_arcsec"] / 0.33)), 0.03)
+        self.assertTrue(any("undersampled" in f for f in M.fit_sersic(img, iv, native, 20, 20, 0.11)["flags"]))
+
+    def test_flux_error_holds_the_measured_correlated_noise(self):
+        """SYNTHETIC: white noise blurred by 0.7 pixels, unit variance per pixel.  The ivar alone gives half the error of the flux."""
+        from scipy.ndimage import gaussian_filter
+        rng = np.random.default_rng(12)
+        noise = gaussian_filter(rng.normal(0, 1, (81, 81)), 0.7)
+        psf = M.moffat_psf(4.0, 3.0, half=16)
+        img = 900.0 * M.Band(np.zeros((81, 81)), np.ones((81, 81)), psf).render(40.2, 39.7, 3.0, 1.0, 0.7, 0.4) + noise / noise.std()
+        kw = dict(psf_fwhm_err=0.0, n_fixed=1.0)
+        white = M.fit_sersic(img, np.ones_like(img), psf, 40, 40, 0.2, **kw)["flux_err"]["b0"]
+        real = M.fit_sersic(img, np.ones_like(img), psf, 40, 40, 0.2, calibrate=True, noise="measured", n_sim=16, **kw)["flux_err"]["b0"]
+        self.assertTrue(1.5 < real / white < 3.3, real / white)
+
+    def test_a_band_without_data_has_no_flux(self):
+        """SYNTHETIC: a zero flux without an error would read as a measured dropout."""
+        psf = M.moffat_psf(4.0, 3.0, half=12)
+        img = 1000.0 * M.Band(np.zeros((51, 51)), np.ones((51, 51)), psf).render(25.2, 24.7, 3.0, 1.0, 0.7, 0.4)
+        img = img + np.random.default_rng(8).normal(0, 1, img.shape)
+        kw = dict(psf_fwhm_err=0.0, n_fixed=1.0, calibrate=True, n_sim=4, noise="measured")
+        f = M.fit_sersic(dict(r=img, y=np.full_like(img, np.nan)), np.ones_like(img), psf, 25, 25, 0.2, **kw)
+        self.assertTrue(np.isnan(f["flux"]["y"]) and np.isnan(f["sky"]["y"]) and np.isnan(f["flux_err"]["y"]))
+        self.assertTrue(np.isfinite([f["flux"]["r"], f["flux_err"]["r"], f["re_arcsec"], f["re_err_dex"]]).all())
+        self.assertIn("no data in y", f["flags"])
+
+    def test_a_masked_array_is_the_same_as_missing_pixels(self):
+        psf = M.moffat_psf(4.0, 3.0, half=12)
+        img = 1000.0 * M.Band(np.zeros((51, 51)), np.ones((51, 51)), psf).render(25.2, 24.7, 3.0, 1.0, 0.7, 0.4)
+        img = img + np.random.default_rng(8).normal(0, 1, img.shape)
+        bad = np.zeros(img.shape, bool)
+        bad[24:27, 29:33] = True
+        a, b = (M.fit_sersic(x, np.ones_like(img), psf, 25, 25, 0.2, psf_fwhm_err=0.0)
+                for x in (np.ma.array(np.where(bad, 1e4, img), mask=bad), np.where(bad, np.nan, img)))
+        self.assertEqual((a["status"], a["re_arcsec"], a["flux"]), (b["status"], b["re_arcsec"], b["flux"]))
+        self.assertLess(abs(a["flux"]["b0"] - 1000.0), 5 * a["flux_err"]["b0"])
+
+    def test_segment_mask_leaves_noise_peaks_in_the_sky(self):
+        """SYNTHETIC blank fields, white and with correlated pixels (ivar right per pixel).  Masking the highest noise peaks took
+        12-40 % of the field and left a sky that was too low by up to 0.1 of the pixel noise."""
+        from scipy.ndimage import gaussian_filter
+        rng = np.random.default_rng(5)
+        yy, xx = np.mgrid[:201, :201]
+        for width in (0.0, 0.7):
+            noise = rng.normal(0, 1, (201, 201))
+            if width:
+                noise = gaussian_filter(noise, width)
+                noise /= noise.std()
+            noise -= noise.mean()
+            other, _ = M.segment_mask([noise], [np.ones_like(noise)], 100, 100)
+            self.assertLess(other.mean(), 0.01)
+            self.assertLess(abs(noise[~other].mean()), 0.01)
+            # A neighbour of S/N 25 is masked out to where it fades into the noise, not only at its peak.
+            star = 4.0 * np.exp(-0.5 * ((xx - 150) ** 2 + (yy - 60) ** 2) / 1.8 ** 2)
+            other, _ = M.segment_mask([noise + star], [np.ones_like(noise)], 100, 100)
+            self.assertTrue(other[60, 150] and other[60, 154] and other[56, 150])
+            self.assertLess(star[~other].max(), 0.25)
+
     def test_star_psf_recovers_the_psf(self):
         img, iv, pos = star_field()
         p = M.star_psf(img, iv, pos)

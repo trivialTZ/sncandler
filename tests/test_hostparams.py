@@ -1,5 +1,6 @@
 """Offline tests of hostparams on SYNTHETIC inputs of known answer.  Run: python -m unittest discover -s tests"""
 import sys, unittest
+from unittest import mock
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
@@ -72,6 +73,14 @@ class Classes(unittest.TestCase):
         self.assertTrue((np.diff(p) > 0).all())
         F = np.array([1, 1.5, 0.25, 0.0625, 0.375, 0.0])
         self.assertAlmostEqual(float(H.p_passive_colour(1.5, 0.25)), 1 / (1 + np.exp(-F @ H.COLOUR_RULE)), 12)
+
+    def test_colour_rule_stops_at_its_redshifts(self):
+        """SYNTHETIC colours of a passive galaxy.  Below z 0.1 and beyond 0.45 the rule called it star-forming (P 0.03 and 0.002)."""
+        p = H.p_passive_colour([1.65, 1.89, 1.86, 1.83, 2.38, 0.95], [0.3, 0.4, 0.5, 0.6, 1.0, 0.05])
+        self.assertTrue((p[:2] > 0.9).all())
+        self.assertTrue(np.isnan(p[2:]).all())
+        self.assertEqual(H.host_class(p[2:]).tolist(), ["", "", "", ""])
+        self.assertTrue(np.isfinite(H.p_passive_colour(1.0, [0.1, 0.45])).all())
 
     def test_nuv_classes(self):
         c = H.nuv_r_class([3.0, 4.5, 6.0, np.nan, np.nan], [True, True, True, False, False], [np.nan, np.nan, np.nan, 5.5, 4.0])
@@ -286,6 +295,28 @@ class Position(unittest.TestCase):
         self.assertTrue(0.58 < np.mean(np.abs(B.d_dlr - Tb.d_dlr) < B.d_dlr_err) < 0.76)
         inner = Tb.d_dlr < 2
         self.assertGreater(np.median((B.d_dlr - Tb.d_dlr)[inner]), 0.5)
+
+    def test_large_samples_are_drawn_in_blocks(self):
+        """SYNTHETIC: the memory of the error draws must not grow with the sample (10^6 supernovae would need 26 GB)."""
+        import tracemalloc
+        n = 3000
+        rng = np.random.default_rng(1)
+        a = dict(sn_ra=150.0, sn_dec=rng.uniform(0.5, 4, n) * A, host_ra=150.0, host_dec=0.0, type_=np.where(np.arange(n) % 2, "REX", "SER"),
+                 shape_r=1.5, e1=0.2, e2=0.1, sersic=2.0, z=0.1, logm=rng.normal(10, 0.5, n), sigma_pos_arcsec=0.1, sigma_logre=0.075, n_mc=100)
+        whole = H.sn_position(**a)
+        peaks = []
+        for m in (1000, 3000):
+            with mock.patch.object(H, "MC_BLOCK", 500):
+                tracemalloc.start()
+                parts = H.sn_position(**{k: v[:m] if np.ndim(v) else v for k, v in a.items()})
+                peaks.append(tracemalloc.get_traced_memory()[1])
+                tracemalloc.stop()
+        self.assertLess(peaks[1], 1.5 * peaks[0])
+        err = [c for c in whole if c.endswith("_err")]
+        self.assertEqual(list(parts), list(whole))
+        self.assertTrue((parts[err].notna() == whole[err].notna()).all(axis=None))
+        for c in err:
+            self.assertAlmostEqual(np.nanmedian(parts[c] / whole[c]), 1.0, delta=0.02, msg=c)
 
 
 if __name__ == "__main__":

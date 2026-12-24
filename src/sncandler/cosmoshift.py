@@ -30,6 +30,13 @@ curved bananas, so 'shift / sigma' there is a local measure and best fits differ
 covariance of the Hubble diagram is held fixed; a new correction that changes the covariance is not followed.  Shifts of
 more than about 0.3 sigma or 30 mmag are nonlinear for some shapes: use the refit column.
 
+Forecasts: forecast_sample builds a Rubin + Roman Hubble diagram from published numbers, photoz_dmu turns a redshift error into a
+distance error, requirement says how small a distance error of a given shape has to be.  hostbias.distance_bias makes such a shape
+from a fitted model of hosts and dust.
+
+Large samples: SNSample(err=, modes=) holds independent errors plus one column per shared systematic and never builds an
+n x n matrix (10^6 supernovae with 12 systematics: 2.5 GB, under a minute).  read_snana_hd reads that form from SNANA.
+
 Checked (tests/test_cosmoshift.py; tests/validate_cosmoshift.py on the public files, 2026-12-17):
   * distances against quadrature to 1e-9; a constant shift moves nothing; Asimov fits return the fiducial.
   * 16 of 19 published values within the stated tolerance: DES-SN5YR SN LCDM Om 0.3518 (published 0.352 +- 0.017),
@@ -43,6 +50,10 @@ Checked (tests/test_cosmoshift.py; tests/validate_cosmoshift.py on the public fi
     (w0wa, SN + CMB + DESI DR1: refit +0.0447, -0.1424; observed-Hessian +0.0442, -0.1397).
   * errors from the observed Hessian: within 2.5 % of a fourth-order difference in 1,131 fits of 72 SYNTHETIC samples (100 to 1,200 SNe;
     wCDM and w0wa; SN alone, with CMB, BAO or both), and within 0.02 % on DES-SN5YR.
+  * a separate chi-square with its own distances, sound horizon and minimiser: 30 fits of a SYNTHETIC sample (three models, SN, CMB
+    and both BAO releases in every combination) agree to 2e-4 sigma in the best fit and in the shift.
+  * another compression of the CMB, (theta*, omega_b, omega_bc) as printed in DESI DR2 II appendix A, in place of (R, l_A, omega_b), on
+    DES-SN5YR + DESI DR2: w0 and wa move by less than 0.04 sigma, and w of wCDM by 0.0008.
   * linear against refit on DES-SN5YR + CMB + DESI DR2: within 0.04 sigma at 10 mmag for three shapes; at 30 mmag
     SN-only wCDM differs by up to 0.42 sigma (flagged).
 """
@@ -247,14 +258,48 @@ def desi_bao(release="dr2"):
 
 
 # ------------------------------------------------------------------ supernovae
+class _DiagonalPlusModes:
+    """Whitening of C = diag(err^2) + U U^T with the offset projected out, for W @ y and y @ W.
+
+    Memory and time grow as n k for k modes, so 10^6 supernovae fit on a laptop: no n x n matrix is ever built.
+    With A = U / err = Q s V^T, C^-1/2 = [1 - Q (1 - (1 + s^2)^-1/2) Q^T] / err."""
+    __array_ufunc__ = None                                    # let numpy leave y @ W to __rmatmul__
+
+    def __init__(self, err, modes=None):
+        self.w = 1.0 / err
+        A = np.zeros((len(err), 0)) if modes is None else modes * self.w[:, None]
+        self.Q, s, _ = np.linalg.svd(A, full_matrices=False) if A.shape[1] else (A, np.zeros(0), None)
+        self.g = 1.0 - 1.0 / np.sqrt(1.0 + s ** 2)
+        u = self._shrink(self.w)
+        self.u = u / np.linalg.norm(u)
+
+    @staticmethod
+    def _out(y, Q, g=1.0):
+        c = Q.T @ y
+        return y - Q @ (c.T * g).T
+
+    def _shrink(self, y):
+        return self._out(y, self.Q, self.g)
+
+    def __matmul__(self, y):
+        y = np.asarray(y, float)
+        return self._out(self._shrink((y.T * self.w).T), self.u[:, None])
+
+    def __rmatmul__(self, y):
+        x = self._out(np.asarray(y, float).T, self.u[:, None])
+        return self._shrink(x).T * self.w
+
+
 class SNSample:
     """Hubble diagram: z_HD, z_hel, mu (mag, any constant offset; None = no measured distances) and one of cov (n, n),
     inv_cov (n, n) or err (n,).  The whitening W includes the analytic marginalisation of the offset.
+    modes, with err: (n, k) errors shared between supernovae, one column per systematic (its mag at +1 sigma), so that
+    C = diag(err^2) + modes modes^T.  No n x n matrix is built: use this form above about 5,000 supernovae.
     Omitting zhel assumes z_hel = z_HD (zhel_assumed=True), as in a synthetic forecast without peculiar motions.
     The release readers retain the selected rows with their original indices and IDs in hd."""
 
-    def __init__(self, zhd, zhel=None, mu=None, cov=None, err=None, inv_cov=None, name="SN"):
-        self.hd = None
+    def __init__(self, zhd, zhel=None, mu=None, cov=None, err=None, inv_cov=None, name="SN", modes=None):
+        self.hd, self.modes, self.mode_labels = None, None, None
         self.zhd = _vector(zhd, "zhd")
         self.n, self.name = len(self.zhd), name
         self.zhel_assumed = zhel is None
@@ -264,18 +309,67 @@ class SNSample:
         self.mu = None if mu is None else _vector(mu, "mu", self.n)
         if sum(x is not None for x in (inv_cov, cov, err)) != 1:
             raise ValueError("give exactly one of cov, inv_cov or err")
-        if inv_cov is not None:
-            W0 = cholesky(_covariance(inv_cov, self.n, "inv_cov"), lower=False)  # P = U^T U, U C U^T = 1
-        elif cov is not None:
-            W0 = solve_triangular(cholesky(_covariance(cov, self.n, "cov"), lower=True), np.eye(self.n), lower=True)
-        else:
+        if err is not None:
             err = _vector(err, "err", self.n)
             if np.any(err <= 0):
                 raise ValueError("err must be strictly positive")
-            W0 = np.diag(1.0 / err)
+            if modes is not None:
+                self.modes = np.asarray(modes, float)
+                if self.modes.ndim != 2 or len(self.modes) != self.n or not np.isfinite(self.modes).all():
+                    raise ValueError("modes must be a finite (n, k) matrix, one column per shared error")
+            self.W = _DiagonalPlusModes(err, self.modes)
+            return
+        if modes is not None:
+            raise ValueError("modes go with err; cov and inv_cov must already hold them")
+        if inv_cov is not None:
+            W0 = cholesky(_covariance(inv_cov, self.n, "inv_cov"), lower=False)  # P = U^T U, U C U^T = 1
+        else:
+            W0 = solve_triangular(cholesky(_covariance(cov, self.n, "cov"), lower=True), np.eye(self.n), lower=True)
         u = W0 @ np.ones(self.n)
         uh = u / np.linalg.norm(u)
         self.W = W0 - np.outer(uh, uh @ W0)
+
+
+def _keep_rows(keep, n):
+    idx = np.arange(n) if keep is None else np.asarray(keep)
+    if idx.dtype.kind == "b" and idx.shape == (n,):
+        idx = np.flatnonzero(idx)
+    if (idx.ndim != 1 or not idx.size or idx.dtype.kind not in "iu" or (idx < 0).any() or (idx >= n).any()
+            or np.unique(idx).size != idx.size):
+        raise ValueError("keep must select at least one row by a boolean mask or distinct zero-based row indices")
+    return idx
+
+
+def _npz_sample(hd, idx, n, cov_file, name):
+    """The rows idx of an n-row Hubble diagram with a covariance written by SNANA's create_covariance.py: diag and U
+    (variances and one column per systematic), or cov (upper triangle of the INVERSE of the total covariance)."""
+    with np.load(cov_file, allow_pickle=False) as d:
+        part = {k: d[k] for k in ("nsn", "cov", "diag", "U", "vec_labels") if k in d.files}
+    if "diag" in part and "U" in part:
+        var, U = part["diag"], part["U"]
+        if var.shape != (n,) or U.ndim != 2 or len(U) != n:
+            raise ValueError("covariance size does not match the HD file")
+        err = np.sqrt(np.where(var[idx] > 0, var[idx], np.nan))
+        if "MUERR" in hd and not np.allclose(err, hd.MUERR.to_numpy(float), rtol=0, atol=2e-5):    # printed to 1e-5
+            raise ValueError("the variances of the covariance file are not MUERR^2 of the HD file: other rows, or another order")
+        sn = SNSample(hd.zHD, hd.zHEL, hd.MU, err=err, modes=U[idx], name=name)
+        sn.mode_labels = [str(x) for x in part.get("vec_labels", [])]
+        return sn
+    packed = np.ravel(part["cov"])
+    if int(np.ravel(part["nsn"])[0]) != n or packed.size != n * (n + 1) // 2:
+        raise ValueError("covariance size does not match the HD file")
+    P = np.zeros((n, n))
+    P[np.triu_indices(n)] = packed
+    P = P + np.triu(P, 1).T
+    if len(idx) < n or (idx != np.arange(n)).any():
+        # (C_kept)^(-1) = P_kk - P_ku P_uu^(-1) P_uk, where u indexes the omitted rows.
+        u = np.setdiff1d(np.arange(n), idx)
+        Pkk = P[np.ix_(idx, idx)]
+        if u.size:
+            B = solve_triangular(cholesky(P[np.ix_(u, u)], lower=True), P[np.ix_(u, idx)], lower=True)
+            Pkk -= B.T @ B
+        P = Pkk
+    return SNSample(hd.zHD, hd.zHEL, hd.MU, inv_cov=P, name=name)
 
 
 def read_des_sn5yr(hd_csv, cov_file, keep=None):
@@ -294,30 +388,10 @@ def read_des_sn5yr(hd_csv, cov_file, keep=None):
     else:
         t = pd.read_csv(hd_csv, comment="#", dtype={"CID": str}, keep_default_na=False)
     n = len(t)
-    idx = np.arange(n) if keep is None else np.asarray(keep)
-    if idx.dtype.kind == "b" and idx.shape == (n,):
-        idx = np.flatnonzero(idx)
-    if (idx.ndim != 1 or not idx.size or idx.dtype.kind not in "iu" or (idx < 0).any() or (idx >= n).any()
-            or np.unique(idx).size != idx.size):
-        raise ValueError("keep must select at least one row by a boolean mask or distinct zero-based row indices")
+    idx = _keep_rows(keep, n)
     hd = t.iloc[idx]
     if str(cov_file).endswith(".npz"):
-        with np.load(cov_file, allow_pickle=False) as d:
-            packed = np.ravel(d["cov"])
-            if int(np.ravel(d["nsn"])[0]) != n or packed.size != n * (n + 1) // 2:
-                raise ValueError("covariance size does not match the HD file")
-        P = np.zeros((n, n))
-        P[np.triu_indices(n)] = packed
-        P = P + np.triu(P, 1).T
-        if keep is not None:
-            # (C_kept)^(-1) = P_kk - P_ku P_uu^(-1) P_uk, where u indexes the omitted rows.
-            u = np.setdiff1d(np.arange(n), idx)
-            Pkk = P[np.ix_(idx, idx)]
-            if u.size:
-                B = solve_triangular(cholesky(P[np.ix_(u, u)], lower=True), P[np.ix_(u, idx)], lower=True)
-                Pkk -= B.T @ B
-            P = Pkk
-        sn = SNSample(hd.zHD, hd.zHEL, hd.MU, inv_cov=P, name="DES-Dovekie")
+        sn = _npz_sample(hd, idx, n, cov_file, "DES-Dovekie")
     else:
         C = _read_square(cov_file)
         if len(C) != n:
@@ -326,6 +400,29 @@ def read_des_sn5yr(hd_csv, cov_file, keep=None):
         if (err <= 0).any():
             raise ValueError("MUERR must be strictly positive")
         sn = SNSample(hd.zHD, hd.zHEL, hd.MU, cov=C[np.ix_(idx, idx)] + np.diag(err ** 2), name="DES-SN5YR")
+    sn.hd = hd
+    return sn
+
+
+def read_snana_hd(hd_file, cov_file=None, keep=None, name="SNANA HD"):
+    """Hubble diagram of SNANA's create_covariance.py (hubble_diagram.txt; one row per supernova or per bin) with its npz covariance.
+
+    cov_file  covtot_factorized_NNN.npz: variances and one column per systematic, the default output since October 2026.
+              Read without an n x n matrix; sn.mode_labels names the columns of sn.modes, so that shift(sn.modes[:, j], sn)
+              is the effect of systematic j at +1 sigma.  covtot_inv_NNN.npz: upper triangle of the inverse (n x n).
+              None: MUERR alone, no systematics.  INFO.YML in the same folder says which NNN holds which systematics.
+    keep      a boolean mask or distinct zero-based row positions; the errors of the omitted supernovae are marginalised.
+    sn.hd holds the selected rows in the order of sn.W.  MU of a simulation holds its own cosmology: see MUSIM."""
+    from .lightcurves import read_fitres
+    t = read_fitres(hd_file)
+    if t.attrs.get("rows_too_short"):
+        raise ValueError("short rows in the HD file prevent reliable alignment with the covariance")
+    need = [c for c in ("zHD", "zHEL", "MU", "MUERR") if c not in t]
+    if need or not len(t):
+        raise ValueError(f"the HD file has no {', '.join(need) or 'rows'}")
+    idx = _keep_rows(keep, len(t))
+    hd = t.iloc[idx]
+    sn = SNSample(hd.zHD, hd.zHEL, hd.MU, err=hd.MUERR, name=name) if cov_file is None else _npz_sample(hd, idx, len(t), cov_file, name)
     sn.hd = hd
     return sn
 
@@ -493,7 +590,9 @@ def _shift_covariance(cov, n):
     C = _covariance(cov, n, "cov_dmu")
     # Common calibration modes can be rank deficient. Allow roundoff, but never force a negative
     # variance from an indefinite matrix to zero when reporting the propagated shift error.
-    if np.any(C.diagonal() < 0) or np.linalg.eigvalsh(C)[0] < -1e-12 * np.max(np.abs(C)):
+    # Roundoff scales with the largest eigenvalue, about n times the largest element for a shared offset.
+    e = np.linalg.eigvalsh(C)
+    if np.any(C.diagonal() < 0) or e[0] < -1e-12 * e[-1]:
         raise ValueError("cov_dmu must be positive semidefinite")
     return C
 
@@ -521,6 +620,9 @@ def shift(dmu, sn, cmb=None, bao=None, models=("lcdm", "wcdm", "w0wa"), combos=N
     dmu       (n,) per SN in the order of sn, or (k,) per bin with edges (k+1) on sn.zhd.
     cov_dmu   covariance of dmu ((n, n) or (k, k)): propagated linearly to 'err_shift'.
     combos    subset of 'SN', 'SN+CMB', 'SN+BAO', 'SN+BAO+CMB' (default: all that the blocks given allow).
+    One common question is how well an effect must be known.  With dmu = the effect, 0.1 / |shift_over_sigma| of it moves the
+    parameter by a tenth of its error; the 'ellipse' row answers the same for w0 and wa together, which is the stricter number.
+    requirement does this in one call.
     asimov    True: fit the fiducial model's own distances (needs no measured mu; a design study). If sn.mu is None
               SN-only forecasts are automatically Asimov. Adding other blocks then requires asimov=True.
     Returns a DataFrame, one row per (data, model, parameter): base, sigma, shift (refit), shift_linear (observed
@@ -607,3 +709,171 @@ def shift(dmu, sn, cmb=None, bao=None, models=("lcdm", "wcdm", "w0wa"), combos=N
     df.attrs["input_span_mmag"] = 1000 * float(np.ptp(dmu))
     df.attrs["sign"] = "shift = after - before; dmu > 0 makes supernovae fainter"
     return df
+
+
+# ------------------------------------------------------------------ surveys that are still to come
+# z: mean redshift of a bin, n: supernovae after the cuts of the source, scatter: total statistical error of one distance (mag).
+FORECAST = {
+    "lowz": dict(z=[0.047], n=[2400], scatter=[0.105]),
+    "rubin_wide": dict(z=[0.079, 0.159, 0.253, 0.349, 0.443, 0.544, 0.639, 0.738, 0.836], n=[2500, 17700, 35600, 40300, 28800, 12300, 4900, 1300, 200],
+                       scatter=[0.112, 0.110, 0.109, 0.124, 0.153, 0.188, 0.210, 0.25, 0.25]),
+    "rubin_deep": dict(z=[0.135, 0.185, 0.245, 0.309, 0.383, 0.467, 0.557, 0.668, 0.785, 0.917, 1.073, 1.262],
+                       n=[20, 33, 68, 189, 159, 257, 522, 646, 994, 1159, 587, 297],
+                       scatter=[0.153, 0.142, 0.126, 0.159, 0.135, 0.153, 0.191, 0.196, 0.206, 0.232, 0.220, 0.230]),
+    "roman_wide": dict(z=np.arange(0.05, 2.3, 0.1), scatter=0.12, n=[6, 46, 108, 204, 332, 415, 552, 660, 774, 809, 777, 708, 630, 489, 410, 285, 180, 104,
+                                                                      58, 27, 10, 5, 1]),
+    "roman_deep": dict(z=np.arange(0.05, 3.0, 0.1), scatter=0.12, n=[2, 24, 52, 91, 141, 193, 255, 307, 360, 421, 455, 463, 515, 490, 451, 426, 380, 345,
+                                                                      306, 251, 222, 192, 142, 118, 83, 58, 37, 23, 23, 12]),
+}
+
+
+def forecast_sample(surveys=("lowz", "rubin_wide", "rubin_deep", "roman_wide", "roman_deep"), floor=0.005, zero_point=0.005):
+    """A Hubble diagram of surveys that are still to come: one row per survey and redshift bin, without distances (SYNTHETIC, Asimov).
+
+    surveys     names below; or {name: factor}, for more or fewer supernovae, or {name: dict(z=, n=, scatter=)} for your own numbers
+    floor       systematic error of every row, mag, independent from row to row: 0.005 is an ASSUMPTION, and it means more with finer bins
+    zero_point  mag, a calibration error shared by all rows of one instrument (rubin_wide and rubin_deep: the name up to the first "_"): a number,
+                or {instrument: number}.  Kessler et al. 2025 (below) take 0.005 for the zero point of every band; as an error of the distance,
+                and for lowz, it is an ASSUMPTION
+
+    err^2 = scatter^2 / n + floor^2.  scatter is the total statistical error of one supernova: intrinsic, photometric, lensing, velocity.
+    Returns an SNSample; sn.hd lists survey, z, n, scatter, err_stat, err of the rows, so that an effect can be given to one survey alone.
+
+    Where the numbers come from.  All are forecasts, simulated by the authors named, and none is a measurement:
+      lowz        2,400 at z < 0.1, reached only at the end of ten years of LSST (LSST DESC 2018, arXiv:1809.01669, appendix D4); redshifts
+                  as in Frohmaier et al. 2025, Fig. 11
+      rubin_wide  131,000 with a host redshift and 12,600 with a spectrum from five years of 4MOST-TiDES on the LSST wide survey (Frohmaier et
+                  al. 2025, arXiv:2501.16311, section 5.1).  n(z) is their Fig. 11, read from the curves and scaled to these numbers; scatter from
+                  their residual error bars and n (above z 0.7 rounded).  Contamination is not in it
+      rubin_deep  4,900 beyond z 0.1 from three years of the deep drilling fields, all with photometric redshifts and types (Mitra et al. 2025,
+                  arXiv:2512.06319, Fig. 9: number and distance error per bin).  {"rubin_deep": 10 / 3} is a guess for ten years
+      roman_wide, roman_deep  7,590 and 6,838 with a summed S/N above 40 in the High Latitude Time Domain Survey (Rubin et al. 2025,
+                  arXiv:2506.04327, Fig. 9; the definition committee, arXiv:2505.10574, rounds them to 7,500 and 6,800).  scatter 0.12: Kessler et
+                  al. 2025, arXiv:2506.04402, Figs. 15 and 16 give 0.11 to 0.12 between z 0.6 and 2, with half of the lensing removed and
+                  photometric redshifts.  They keep 6,180 and 4,010 after all their cuts
+
+    Checked with a separate Fisher code, without systematic errors and with the shift parameter of the CMB as in the papers: the numbers of
+    Kessler et al. give a figure of merit of 656 (published 680), rubin_deep with its low-z bin sigma(w0) 0.066 and sigma(wa) 0.29 (0.063, 0.27),
+    lowz + rubin_wide sigma(w) 0.012 (0.012).  The figure of merit of 85 in Frohmaier et al. is not reproduced (39 without the CMB, 800 with it;
+    they do not state the prior).  All five surveys with the defaults, planck18_distance_prior and desi_bao("dr2"): sigma(w0)
+    0.0255, sigma(wa) 0.113.
+    """
+    if isinstance(surveys, str):
+        surveys = [surveys]
+    surveys = dict(surveys) if isinstance(surveys, dict) else {k: 1.0 for k in surveys}
+    if not surveys:
+        raise ValueError("give at least one survey")
+    rows = []
+    for name, s in surveys.items():
+        if not isinstance(s, dict):
+            if name not in FORECAST:
+                raise ValueError(f"unknown survey {name}: use {list(FORECAST)}, or give dict(z=, n=, scatter=)")
+            s = dict(FORECAST[name], n=np.asarray(FORECAST[name]["n"], float) * float(s))
+        z = _vector(s["z"], f"{name}: z")
+        n, scatter = (_vector(np.broadcast_to(np.asarray(s[k], float), z.shape), f"{name}: {k}") for k in ("n", "scatter"))
+        if (n < 0).any() or (scatter <= 0).any():
+            raise ValueError(f"{name}: n must not be negative, and scatter must be positive")
+        rows.append(pd.DataFrame(dict(survey=name, z=z, n=n, scatter=scatter))[n > 0])
+    t = pd.concat(rows, ignore_index=True)
+    t["err_stat"] = t.scatter / np.sqrt(t.n)
+    t["err"] = np.hypot(t.err_stat, floor)
+    camera = t.survey.str.split("_").str[0]
+    shared = zero_point if isinstance(zero_point, dict) else {k: zero_point for k in camera.unique()}
+    if set(shared) - set(camera):
+        raise ValueError(f"zero_point for {sorted(set(shared) - set(camera))}: the instruments are {camera.unique().tolist()}")
+    modes = [np.where(camera == k, float(v), 0.0) for k, v in shared.items() if v]
+    sn = SNSample(t.z, err=t.err, modes=np.column_stack(modes) if modes else None, name="SYNTHETIC forecast: " + " + ".join(surveys))
+    sn.hd, sn.mode_labels = t, [f"zero point {k}" for k, v in shared.items() if v]
+    return sn
+
+
+def photoz_dmu(z, bias=0.0, scatter=0.0, density=None, response=0.0, fiducial=None):
+    """Distance error (mag, positive = too far) at each photometric redshift z from a redshift error, to second order in that error.
+
+    bias      mean of z_phot - z_true, a number or one per z;  scatter: its standard deviation
+    density   needed with scatter: supernovae per unit redshift at z (number of a bin / its width, any scale).  Where it rises with z,
+              more supernovae scatter down than up, so that the true redshift lies above the photometric one on average
+    response  d(mB + alpha x1 - beta c) / dz when the same light curve is fitted at another redshift.  0: light-curve parameters held fixed
+              (they came with a good redshift).  A refit makes up for part of the error, because colour and brightness move with the
+              redshift: for Roman light curves it is 0.6 to 1.3 times slope between z 0.4 and 2.4 (Kessler et al. 2025, arXiv:2506.04402, Fig. 18)
+
+        dmu = (response - slope) [bias - (scatter^2 density)' / density] + slope' scatter^2 / 2,     slope = dmu/dz of the fiducial cosmology
+
+    Returns dict(dmu, bias, scatter (the two parts of dmu), sigma_mu (scatter that a redshift error adds to one distance), slope).
+    An analysis that simulates its photometric redshifts corrects both parts.  What stays is dmu["bias"] for the error of the assumed mean, and
+    2 x dmu["scatter"] x the relative error of the assumed scatter.  Catastrophic redshifts are not in it: treat them as another population.
+    Checked against 20 million SYNTHETIC redshifts: for a scatter of 0.03 (1 + z) within 4 % from z 0.4 on and 6 % at z 0.2, for 0.05 (1 + z)
+    within 8 % and 13 %.  Uncorrected, a scatter of 0.03 (1 + z) gave +110 mmag at z 0.2 and -40 mmag at z 1.4 in that sample.
+    """
+    z = _vector(z, "z")
+    if (z <= 0).any():
+        raise ValueError("redshifts must be positive")
+    bias, scatter, response = (_vector(np.broadcast_to(np.asarray(a, float), z.shape), k) for a, k in ((bias, "bias"), (scatter, "scatter"), (response, "response")))
+    if (scatter < 0).any():
+        raise ValueError("scatter must not be negative")
+    p = dict(PLANCK18, **(fiducial or {}))
+    h, d = 1e-4, Distances(z.max() * 1.02 + 0.01).dc(z, p)
+    e, de = E2(z, p) ** -0.5, (E2(z + h, p) ** -0.5 - E2(z - h, p) ** -0.5) / (2 * h)
+    k = 5 / np.log(10)
+    slope, curve = k * (1 / (1 + z) + e / d), k * (de / d - (e / d) ** 2 - 1 / (1 + z) ** 2)
+    drift = np.zeros(z.shape)
+    if scatter.any():
+        if density is None:
+            raise ValueError("scatter needs density: how many supernovae per unit redshift lie at each z")
+        density = _vector(density, "density", len(z))
+        if (density <= 0).any() or len(z) < 3 or not (np.diff(z) > 0).all():
+            raise ValueError("scatter needs a positive density at three or more increasing redshifts")
+        drift = np.gradient(scatter ** 2 * density, z, edge_order=2) / density
+    parts = dict(bias=(response - slope) * bias, scatter=(slope - response) * drift + 0.5 * curve * scatter ** 2)
+    return dict(dmu=parts["bias"] + parts["scatter"], **parts, sigma_mu=np.abs(response - slope) * scatter, slope=slope)
+
+
+def requirement(shape, sn, cmb=None, bao=None, fraction=0.1, models=("wcdm", "w0wa"), combos=None, edges=None, asimov=True, fiducial=None, tol=0.1):
+    """How small a distance error of a given form in redshift has to be, so that it moves w0 and wa by no more than fraction of their error.
+
+    shape    the distance error per mag of the effect, per row of sn (or per bin, with edges).  Example: a brightness step between two kinds of
+             host that is left in the distances has as its shape the share of one kind at each redshift.  A constant part does not matter.
+             hostbias.distance_bias gives the shape of a fitted model: dmu / size of the effect
+    fraction of the error that sn, cmb and bao give for the parameter.  The other arguments are those of shift
+    asimov   True: only the errors of sn, cmb and bao count, and the fiducial model takes the place of their values.  False: keep the values
+
+    Returns a DataFrame, one row per data combination, model and parameter; param "w0,wa" is both together, the size
+    sqrt(d^T C^-1 d) of the shift in their plane, and the strictest of the three:
+      sigma                    error of the parameter
+      shift_per_mmag           shift of the parameter for 1 mmag of the effect
+      amplitude_mmag           size of the effect that moves the parameter by fraction x sigma: the requirement
+      span_mmag                the same as a distance error, from its lowest to its highest redshift value
+      reached                  shift / sigma of the full refit at that size, brought to fraction within 1 %.  flag: that failed by more than tol of
+                               fraction, or a fit failed.  It happens where a parameter hardly feels the shape: use "w0,wa"
+    The effect itself may be larger: the requirement is on what is left of it after the correction.
+    Tested: agrees with a separate Fisher code to 0.4 % for four shapes in w0 and in "w0,wa".
+    """
+    shape = _vector(shape, "shape")
+    size = float(np.ptp(shape))
+    if size <= 1e-12 * np.abs(shape).max():
+        raise ValueError("this shape is the same at every redshift: it goes into the absolute magnitude and moves no parameter")
+    if not 0 < fraction < 1:
+        raise ValueError("fraction must lie between 0 and 1")
+    models = [models] if isinstance(models, str) else list(models)
+    if not set(models) <= {"wcdm", "w0wa"}:
+        raise ValueError("models with dark energy parameters are wcdm and w0wa")
+    kw = dict(cmb=cmb, bao=bao, edges=edges, asimov=asimov, fiducial=fiducial)
+    rows = []
+    for _, r in shift(shape * 1e-3 / size, sn, models=models, combos=combos, **kw).iterrows():
+        if r.param == "Om" or r.param == "ellipse:Om,w0":
+            continue
+        a, reached, flag = 1e-3 / size, abs(r.shift_over_sigma), True
+        with warnings.catch_warnings():                           # the flag of the row says it
+            warnings.simplefilter("ignore")
+            for _ in range(5):
+                a *= fraction / reached if reached else np.nan
+                if not np.isfinite(a) or a * size > 1:            # 1 mag: this parameter does not feel the shape
+                    a, reached, flag = np.nan, np.nan, True
+                    break
+                q = shift(shape * a, sn, models=[r.model], combos=[r.data], **kw).set_index("param").loc[r.param]
+                reached, flag = abs(q.shift_over_sigma), bool(q.flag)
+                if abs(reached / fraction - 1) < 0.01:
+                    break
+        rows.append(dict(data=r.data, model=r.model, param=r.param.split(":")[-1], sigma=r.sigma, shift_per_mmag=r["shift"] * size, amplitude_mmag=1000 * a,
+                         span_mmag=1000 * a * size, reached=reached, flag=flag or not abs(reached / fraction - 1) <= tol))
+    return pd.DataFrame(rows)

@@ -350,7 +350,7 @@ def leave_one_out(y, x, groups, z=None, width=None, cluster=None, width_err=None
 
 
 # ------------------------------------------------------------------ Tripp with noisy x1 and c
-def _tripp_data(mB, x1, c, cov, mu, p_low, sigma_mu, c_window, groups):
+def _tripp_data(mB, x1, c, cov, mu, p_low, sigma_mu, c_window, groups, x1_window=None):
     """The inputs as eiv.EIVData.  Missing and impossible rows are refused by number, here for all functions."""
     mB, x1, c, mu, L = _finite(mB=mB, x1=x1, c=c, mu=mu, p_low=np.zeros(len(mB)) if p_low is None else p_low)
     n, cov = len(mB), floats(cov)
@@ -359,10 +359,10 @@ def _tripp_data(mB, x1, c, cov, mu, p_low, sigma_mu, c_window, groups):
     sigma_mu = np.broadcast_to(floats(sigma_mu), (n,))
     eiv._refuse(sigma_mu < 0, "have negative sigma_mu")
     return eiv.EIVData(np.column_stack([mB, x1, c]), cov.reshape(n, 3, 3), None, mu, sigma_mu ** 2, L,
-                       trunc=c_window, survey=groups)
+                       trunc=c_window, survey=groups, trunc_x=x1_window)
 
 
-def fit_tripp(mB, x1, c, cov, mu, p_low=None, sigma_mu=0.0, c_window=None, groups=None):
+def fit_tripp(mB, x1, c, cov, mu, p_low=None, sigma_mu=0.0, c_window=None, groups=None, x1_window=None):
     """alpha, beta, host step and intrinsic scatter, with x1 and c treated as noisy.
 
     cov        (n, 3, 3) covariance of (mB, x1, c) from the light-curve fit.  Not only the diagonal.
@@ -373,6 +373,9 @@ def fit_tripp(mB, x1, c, cov, mu, p_low=None, sigma_mu=0.0, c_window=None, group
                of 0.5 dex, 0.069 +- 0.002 with most p between 0.15 and 0.75).  popfit.fit averages over the two classes
     sigma_mu   distance error from peculiar velocities, mag
     c_window   (lo, hi) if the sample WAS cut on this c. Use -np.inf or np.inf for an open end. Rows outside raise ValueError
+    x1_window  the same for a cut on x1, e.g. (-3, 3).  Left out, the cut passes for a narrow spread of x1, so that too much of the measured
+               spread is called noise and alpha comes out too large.  SYNTHETIC, |x1| < 3, true alpha 0.150, true step 0.030: 0.150, 0.152
+               and 0.177 for x1 errors of 0.3, 0.6 and 1.0, the last with a step of 0.039
     groups     survey per row: one magnitude zero point, mean x1 and mean c each, also right for many surveys of 5 to 10 rows.
                Without it an offset between surveys with different host mixes goes into the step, offset x cov(survey, p_low) /
                var(p_low), and no error shows it (0.05 mag with 20 % and 60 % low-mass hosts: a step of 0.060 comes back as 0.080, with
@@ -391,8 +394,10 @@ def fit_tripp(mB, x1, c, cov, mu, p_low=None, sigma_mu=0.0, c_window=None, group
     dmB/dc of 3.9 in low-mass and 2.8 in massive hosts (intrinsic slope 2) returns a step of 0.06 (with a magnitude limit) to 0.09 mag;
     equal costs of 4 with mean dust colours of 0.06 and 0.11 return -0.015; the stated error is 0.011.  popfit.fit has the dust of
     each class in the likelihood.  A magnitude limit alone, with one slope for all, moves the step by less than 0.005 mag.
+    The covariances are taken as right.  Errors that are 1.3 times too small lower the step by 0.021 mag where x1 differs by 0.6, and alpha by
+    0.025 (SYNTHETIC, 8 samples of 150,000); 1 to 4 % of other types lower it by 0.004 to 0.009 and widen sigma_int from 0.11 to 0.14 to 0.20.
     """
-    D = _tripp_data(mB, x1, c, cov, mu, p_low, sigma_mu, c_window, groups)
+    D = _tripp_data(mB, x1, c, cov, mu, p_low, sigma_mu, c_window, groups, x1_window)
     f = eiv.fit(D)
     if f["failed"]:
         raise RuntimeError("fit_tripp: " + f["reason"])
@@ -460,7 +465,7 @@ def _tripp_row(D, cl, n_boot, seed, k):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         try:
-            f = fit_tripp(*D.y[k].T, q[0][:, 0], *q[1:3], np.sqrt(q[3]), D.trunc, np.array(D.surveys)[D.sv[k]] if D.surveys else None)
+            f = fit_tripp(*D.y[k].T, q[0][:, 0], *q[1:3], np.sqrt(q[3]), D.trunc, np.array(D.surveys)[D.sv[k]] if D.surveys else None, D.trunc_x)
         except RuntimeError as err:
             return dict(out, reason=str(err))
         e = bootstrap_tripp(f, cl[k], n_boot, seed)
@@ -471,11 +476,12 @@ def _tripp_row(D, cl, n_boot, seed, k):
     return dict(out, sigma_int=f["sigma_int"], n_lost=e["n_lost"], reason="; ".join(filter(None, (f["reason"], few))))
 
 
-def tripp_by_group(mB, x1, c, cov, mu, p_low, groups, cluster=None, sigma_mu=0.0, c_window=None, n_boot=100, seed=0, min_n=20):
+def tripp_by_group(mB, x1, c, cov, mu, p_low, groups, cluster=None, sigma_mu=0.0, c_window=None, n_boot=100, seed=0, min_n=20,
+                  x1_window=None):
     """The step of fit_tripp in each survey on its own: look here before the pooled number.  The noise of x1 and c is in the fit, so
     surveys of different depth can be compared.  Columns group, value (the step), se (bootstrap_tripp over cluster), n, n_low, n_high,
     alpha, beta, delta_x, delta_c with se_*, sigma_int, n_lost, reason.  A survey below min_n rows is a line of nan."""
-    D = _tripp_data(mB, x1, c, cov, mu, p_low, sigma_mu, c_window, None)
+    D = _tripp_data(mB, x1, c, cov, mu, p_low, sigma_mu, c_window, None, x1_window)
     g = row_labels(groups, D.n, "survey").astype(str)
     cl, rows = np.arange(D.n) if cluster is None else host_key(cluster, D.n), []
     for u in sorted(set(g)):
@@ -485,10 +491,10 @@ def tripp_by_group(mB, x1, c, cov, mu, p_low, groups, cluster=None, sigma_mu=0.0
     return pd.DataFrame(rows)
 
 
-def tripp_leave_one_out(mB, x1, c, cov, mu, p_low, groups, cluster=None, sigma_mu=0.0, c_window=None, n_boot=100, seed=0):
+def tripp_leave_one_out(mB, x1, c, cov, mu, p_low, groups, cluster=None, sigma_mu=0.0, c_window=None, n_boot=100, seed=0, x1_window=None):
     """The pooled step of fit_tripp(groups=...), one zero point and one mean x1 and c per survey, with each survey removed in turn.  First line: all.
     Columns as tripp_by_group.  One survey carrying the answer shows here."""
-    D = _tripp_data(mB, x1, c, cov, mu, p_low, sigma_mu, c_window, groups)
+    D = _tripp_data(mB, x1, c, cov, mu, p_low, sigma_mu, c_window, groups, x1_window)
     g, cl = np.array(D.surveys)[D.sv], np.arange(D.n) if cluster is None else host_key(cluster, D.n)
     left = [u for u in ("(none)",) + D.surveys if (g != u).any()]
     return pd.DataFrame([dict(left_out=u, **_tripp_row(D, cl, n_boot, seed, g != u)) for u in left])

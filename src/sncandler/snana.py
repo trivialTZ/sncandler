@@ -49,7 +49,7 @@ import pandas as pd
 
 from .lightcurves import _open, read_fitres  # re-exported: one FITRES reader for the package
 
-GRACEFUL = ("ENDING PROGRAM GRACEFULLY", "Program stopping gracefully")
+GRACEFUL = ("ENDING PROGRAM GRACEFULLY", "Program stopping gracefully", "DONE with snlc_sim")      # snlc_fit twice, snlc_sim
 FATAL = ("FATAL ERROR ABORT", "ABORT program on Fatal Error")
 CHUNK_LINE = "SNCANDLER_CHUNK"
 
@@ -409,7 +409,7 @@ def command_script(cmd, path, scheduler="slurm", setup="", cwd=None, log=None, n
 
 
 def read_log(path):
-    """What a snlc_fit log says: rc (from the SNCANDLER_CHUNK line), graceful end, fatal error, ids accepted by
+    """What a snlc_fit or snlc_sim log says: rc (from the SNCANDLER_CHUNK line), graceful end, fatal error, ids accepted by
     the CID list (CUTSTAT CID), supernovae after fitter cuts, SNANA version."""
     p = Path(path)
     if not p.exists():
@@ -824,25 +824,45 @@ def compare_fitres(a, b, on="CID", all_columns=False, atol=0.0):
 
 # ------------------------------------------------------------------ simulation input ('KEY: value' files)
 SIM_REQUIRED = ("GENVERSION", "GENMODEL", "SIMLIB_FILE", "KCOR_FILE", "GENRANGE_REDSHIFT", "GENRANGE_PEAKMJD", "GENFILTERS", "RANSEED")
-SIM_REPEATABLE = ("CUTWIN_SNRMAX", "CUTWIN_SNRMAX2", "GENOPT", "GENOPT_GLOBAL", "INPUT_FILE_INCLUDE", "SIMGEN_DUMP", "CUTWIN_EPOCHS_SNRMIN",
-                  "LCLIB_CUTWIN", "SIMLIB_IDLOCK", "HOSTLIB_SPECBASIS_FILE", "GENMAG_OFF_ZP", "GENMAG_OFF_MODEL")
+SIM_INCLUDE = ("INPUT_INCLUDE_FILE", "INPUT_FILE_INCLUDE")                  # both spellings are SNANA's
+SIM_ALTERNATIVE = {"KCOR_FILE": "CALIB_FILE"}                               # the newer name of the same file
+SIM_REPEATABLE = SIM_INCLUDE + (
+    "CUTWIN_SNRMAX", "CUTWIN_SNRMAX2", "GENOPT", "GENOPT_GLOBAL", "GENOPT(NON1A)", "SIMGEN_DUMP", "CUTWIN_EPOCHS_SNRMIN",
+    "LCLIB_CUTWIN", "SIMLIB_IDLOCK", "HOSTLIB_SPECBASIS_FILE", "GENMAG_OFF_ZP", "GENMAG_OFF_MODEL",
+    "DNDZ", "DNDZ_NON1A", "DNDZ_NONIA", "DNDZ_PEC1A", "DNDZ_PECIA", "NON1A", "NONIA", "NON1ASED", "NONIASED", "PEC1A", "PECIA",      # a rate per redshift range, one line per template
+    "ZVARIATION_POLY", "GENMAG_SMEAR_FILTER", "GENMAG_SMEARPAR_OVERRIDE", "WARP_SPECTRUM", "TAKE_SPECTRUM",
+    "SIMSED_PARAM", "SIMSED_GRIDONLY", "SIMSED_WGTMAP_FILE", "FUDGESHIFT_ZPT_FILTER", "FUDGESCALE_FLUXERR_FILTER")
+_SIM_KEY = r"[A-Za-z_][\w\-]*(?:[\(\[][^\s:]*[\)\]])?"                         # TAKE_SPECTRUM(WIDE/10), SIMSED_REDCOR(stretch,color)
+
+
+def _sim_lines(text):
+    """(key, value, first line, last line) per key; only SIMGEN_DUMP, whose list of names may run on, spans several lines."""
+    out, doc, names = [], False, 0
+    for i, ln in enumerate(text.split("\n")):
+        s = re.split(r"#|(?:^|\s)[!%@]", ln, maxsplit=1)[0].strip()          # SNANA drops the words from one that starts with # ! % or @
+        if s.startswith("DOCUMENTATION:"):
+            doc = True
+        if doc:
+            doc = not s.startswith("DOCUMENTATION_END:")
+            continue
+        m = re.match(rf"^({_SIM_KEY}):(\s.*|)$", s)
+        if m:
+            k, v = m.group(1), m.group(2).strip()
+            w = v.split()
+            names = int(w[0]) - len(w) + 1 if k.startswith("SIMGEN_DUMP") and w and w[0].isdigit() else 0
+            out.append((k, v, i, i))
+        elif s and names > 0:
+            k, v, a, _ = out[-1]
+            out[-1] = (k, f"{v} {s}", a, i)
+            names -= len(s.split())
+    return out
 
 
 def read_sim_input(text):
-    """[(key, value, line number)] of the 'KEY: value' lines (comments after '#' removed; repeats kept).  snlc_sim reads
-    words, so an indented key counts.  Lines inside DOCUMENTATION blocks are skipped."""
-    out, doc = [], False
-    for i, ln in enumerate(_text(text).split("\n")):
-        s = ln.split("#", 1)[0].rstrip()
-        if s.strip().startswith("DOCUMENTATION:"):
-            doc = True
-        if doc:
-            doc = not s.strip().startswith("DOCUMENTATION_END:")
-            continue
-        m = re.match(r"^([A-Za-z_][\w\-\(\)\[\]]*):(\s.*|)$", s.strip())
-        if m:
-            out.append((m.group(1), m.group(2).strip(), i))
-    return out
+    """[(key, value, line number)] of the 'KEY: value' lines (repeats kept; comments removed, which in SNANA start with a word in
+    #, !, % or @).  snlc_sim reads words, so an indented key counts.  The value of SIMGEN_DUMP includes the names on the
+    lines below it.  Lines inside DOCUMENTATION blocks are skipped."""
+    return [(k, v, i) for k, v, i, _ in _sim_lines(_text(text))]
 
 
 def _sim_value(v):
@@ -857,11 +877,12 @@ def edit_sim_input(text, overrides, add_missing=True, marker="[sncandler removed
     for a repeatable key (CUTWIN_SNRMAX, GENOPT, ...), where a LIST gives one line per item.  A key present several
     times is refused unless it is repeatable and given a list.  Keys are case-sensitive, as in snlc_sim."""
     lines = _text(text).split("\n")
-    where, tail = {}, []
-    for k, _, i in read_sim_input(text):
+    where, tail, last = {}, [], {}
+    for k, _, i, j in _sim_lines("\n".join(lines)):
         where.setdefault(k, []).append(i)
+        last[i] = j
     for k, v in overrides.items():
-        if not re.fullmatch(r"[A-Za-z_][\w\-\(\)\[\]]*", k):
+        if not re.fullmatch(_SIM_KEY, k):
             raise ValueError(f"key {k!r}")
         at = where.get(k, [])
         many = isinstance(v, list) and k in SIM_REPEATABLE
@@ -871,7 +892,8 @@ def edit_sim_input(text, overrides, add_missing=True, marker="[sncandler removed
             raise ValueError(f"{k} is not in the input")
         new = [] if v is None else ([f"{k}: {_sim_value(x)}" for x in v] if many else [f"{k}: {_sim_value(v)}"])
         for i in at:
-            lines[i] = f"# {marker} " + lines[i]
+            for j in range(i, last[i] + 1):
+                lines[j] = f"# {marker} " + lines[j]
         if new and at:
             lines[at[0]] = "\n".join(new) + "\n" + lines[at[0]]
         elif new:
@@ -882,22 +904,42 @@ def edit_sim_input(text, overrides, add_missing=True, marker="[sncandler removed
 def check_sim_input(text, env=None, check_files=False, required=SIM_REQUIRED):
     """Problems with a sim-input file, as a list of sentences (empty = none found).
 
-    Looks for: missing required keys (one of NGENTOT_LC, NGEN_LC, NGEN_SEASON too), keys given twice that are not
-    repeatable, $VARIABLES that env (default os.environ) cannot resolve, whitespace inside a file value, GENPDF_FILE
-    together with GENPEAK / GENSIGMA of the same SALT2 parameter (SNANA then uses one silently), an INPUT_FILE_INCLUDE
-    (keys there are not checked), and with check_files, file values that do not exist (run this on the cluster).
+    Looks for: missing required keys (one of NGENTOT_LC, NGEN_LC, NGEN_SEASON too; CALIB_FILE counts as KCOR_FILE), keys
+    given twice that are not repeatable, $VARIABLES that env (default os.environ) cannot resolve, whitespace inside a file
+    value, GENPDF_FILE together with GENPEAK / GENSIGMA of the same SALT2 parameter (SNANA then uses one silently), and with
+    check_files, file values that do not exist (run this on the cluster).  Included files (INPUT_INCLUDE_FILE) are read
+    where they exist and checked with the rest, also for a key that is in two of the files; one that cannot be read is named,
+    and a key missing here may be in it.
     """
-    kv = read_sim_input(text)
-    keys = [k for k, _, _ in kv]
     env = dict(os.environ if env is None else env)
-    p = [f"missing {k}" for k in required if k not in keys]
-    if not {"NGENTOT_LC", "NGEN_LC", "NGEN_SEASON"} & set(keys):
-        p.append("missing NGENTOT_LC / NGEN_LC / NGEN_SEASON")
+
+    def expand(v):
+        return re.sub(r"\$\{?(\w+)\}?", lambda m: env.get(m.group(1), m.group(0)), v)
+    kv, p, unread = read_sim_input(text), [], False
+    included, seen = [], set()
+    todo = [(k, v) for k, v, _ in kv if k in SIM_INCLUDE and v]
+    for k, v in todo:                                        # grows while it runs: an included file may include another
+        f = Path(expand(v.split()[0]))
+        if f in seen:
+            continue
+        seen.add(f)
+        if f.is_file():
+            more = read_sim_input(f)
+            included += more
+            todo += [(k, v) for k, v, _ in more if k in SIM_INCLUDE and v]
+        else:
+            unread = True
+            p.append(f"{k}: {f} was not read, so the keys in it are not checked")
+    kv = kv + included
+    keys = [k for k, _, _ in kv]                             # one key in two of the files stops SNANA, as twice in one file does
+    have, hedge = set(keys), " (perhaps in the included file that was not read)" if unread else ""
+    p += [f"missing {k}" + (f" / {SIM_ALTERNATIVE[k]}" if k in SIM_ALTERNATIVE else "") + hedge
+          for k in required if not {k, SIM_ALTERNATIVE.get(k, k)} & have]
+    if not {"NGENTOT_LC", "NGEN_LC", "NGEN_SEASON"} & have:
+        p.append("missing NGENTOT_LC / NGEN_LC / NGEN_SEASON" + hedge)
     for k in sorted(set(keys)):
         if keys.count(k) > 1 and k not in SIM_REPEATABLE:
             p.append(f"{k} given {keys.count(k)} times")
-    if "INPUT_FILE_INCLUDE" in keys:
-        p.append("INPUT_FILE_INCLUDE: keys in the included file are not checked here")
     d = {k: v for k, v, _ in kv}
     if "GENPDF_FILE" in d:
         for par in ("SALT2x1", "SALT2c", "SALT2ALPHA", "SALT2BETA", "RV", "AV", "EBV"):
@@ -912,11 +954,11 @@ def check_sim_input(text, env=None, check_files=False, required=SIM_REQUIRED):
             if len(v.split()) > 1 and k.endswith("_FILE"):
                 p.append(f"{k}: value has whitespace")
             if check_files and ("/" in val or "$" in val):
-                path = re.sub(r"\$\{?(\w+)\}?", lambda m: env.get(m.group(1), m.group(0)), val)
+                path = expand(val)
                 if not (Path(path).exists() or Path(path + ".gz").exists()):
                     p.append(f"{k}: {path} does not exist")
-    if "GENVERSION" in d and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-]*", d["GENVERSION"]):
-        p.append(f"GENVERSION {d['GENVERSION']!r}: use letters, digits, _ and -")
+    if "GENVERSION" in d and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_+\-]*", d["GENVERSION"]):
+        p.append(f"GENVERSION {d['GENVERSION']!r}: use letters, digits, _, + and -")
     return p
 
 
@@ -1130,6 +1172,12 @@ def read_sim_truth(path, prefix="SIM_"):
         t["CID"] = _ids(t["SNID"])
         return t[["CID"] + [c for c in t.columns if c.startswith(prefix)]].reset_index(drop=True)
     t = _fitres(path)
+    n_short, n_read = t.attrs.get("rows_too_short", 0), t.attrs.get("rows_read", len(t))
+    if n_short:                                          # SNANA prints an unknown FIELD as nothing: every row is then one word short
+        text = f"{n_short} of {n_read} rows hold fewer words than VARNAMES" + (" (FIELD is blank in simulations without fields: leave it out of SIMGEN_DUMP)" if "FIELD" in t else "")
+        if n_short == n_read:
+            raise ValueError(text + ": no truth could be read")
+        warnings.warn(text + " and are left out")
     t["CID"] = _ids(t["CID"])
     sim = [c for c in t.columns if c.startswith(prefix)]
     return t[["CID"] + sim] if sim else t
@@ -1144,7 +1192,10 @@ def truth_residuals(fitres, truth=None, pairs=(("x1", "SIM_x1"), ("c", "SIM_c"),
     CID) supplies only the truth values, in place of embedded SIM_ columns. Its names may be those of a FITRES (SIM_x1)
     or of HEAD files (SIM_SALT2x1). ValueError if a fitted CID has two truths.
     rows.attrs: n_no_truth (fits without a truth row, left out with a warning) and pairs_skipped (fitted, no truth column).
-    mB: SNANA's SIM_mB uses the same 10.635 - 2.5 log10(x0) convention as the fit only for SALT2/SALT3 sims."""
+    mB: SNANA's SIM_mB uses the same 10.635 - 2.5 log10(x0) convention as the fit only for SALT2/SALT3 sims.
+    Host dust: SIM_c is the intrinsic colour and SIM_mB the brightness before dust.  In a simulation with SIM_AV > 0, as in the
+    dust models behind the DES and Roman examples of SNANA, d_c and d_mB therefore hold the dust and not only the error of the
+    fit.  A warning then says so, rows gets SIM_EBV = SIM_AV / SIM_RV to regress on, and rows.attrs['n_dusty'] counts them."""
     t = _fitres(fitres)
     t["CID"] = _ids(t["CID"])
     n_no = 0
@@ -1165,6 +1216,15 @@ def truth_residuals(fitres, truth=None, pairs=(("x1", "SIM_x1"), ("c", "SIM_c"),
     rows, summ = pd.DataFrame({"CID": t.CID}), {}
     pairs = [(f, s if s in source else _HEAD_NAME.get(s, s)) for f, s in pairs]
     rows.attrs.update(n_no_truth=n_no, pairs_skipped=[f for f, s in pairs if f in t and s not in source])
+    if {"SIM_AV", "SIM_RV"} <= set(source):
+        av, rv = (source[c].to_numpy(float, na_value=np.nan) for c in ("SIM_AV", "SIM_RV"))
+        dusty = (av > 0) & (rv > 0)
+        rows.attrs["n_dusty"] = int(dusty.sum())
+        if dusty.any():
+            rows["SIM_EBV"] = np.divide(av, rv, out=np.zeros(len(t)), where=dusty)
+            if {"c", "mB"} & {f for f, s in pairs if f in t and s in source}:
+                warnings.warn(f"{dusty.sum()} of {len(t)} events have simulated host dust (median E(B-V) {np.median(rows.SIM_EBV[dusty]):.3f}): "
+                              "SIM_c and SIM_mB are without it, so d_c and d_mB are not the errors of the fit alone")
     for f, s in pairs:
         if f in t and s in source:
             d = t[f].to_numpy(float, na_value=np.nan) - source[s].to_numpy(float, na_value=np.nan)

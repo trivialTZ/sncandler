@@ -67,6 +67,19 @@ def sigma_mu_from_velocity(z, sigma_v_kms=250.0):
     return 5 / np.log(10) * sigma / (C_KMS * np.where((z > 0) & np.isfinite(z), z, np.nan))
 
 
+def sigma_mu(z, sigma_v_kms=250.0, lensing=0.055):
+    """Distance-modulus scatter (mag) that is not in a light-curve fit: peculiar velocities and gravitational lensing, in quadrature.
+
+    lensing: mag per unit redshift.  0.055 is the scatter lensing x z of Jonsson et al. 2010 (MNRAS 405, 535; +0.039 -0.041; 175 supernovae
+    below z 1).  Beyond z 1 the straight line is an extrapolation.  Velocities rule below z 0.18, lensing above: 0.036, 0.014 and
+    0.055 mag at z 0.05, 0.2 and 1.  Lensing is skewed (most supernovae a little too faint, few much too bright); this is its width only.
+    Neither term holds the error of a photometric redshift, which moves the fitted colour and width as well."""
+    lens = floats(lensing)
+    if np.any(lens < 0):
+        raise ValueError("give a non-negative lensing scatter in mag per unit redshift")
+    return np.hypot(sigma_mu_from_velocity(z, sigma_v_kms), lens * floats(z))
+
+
 # ------------------------------------------------------------------ SFD98 maps
 @lru_cache(maxsize=4)
 def _sfd(hemi, d):
@@ -111,15 +124,23 @@ def ebv(ra, dec, scale="sf11", sfd_dir=None):
 
 # A_b / E(B-V)_SFD98 for R_V = 3.1, Fitzpatrick 1999 (Schlafly & Finkbeiner 2011, Table 6; Legacy Surveys DR9/DR10 for decam and WISE).
 # They already contain the 0.86: multiply by the 'sfd' value, not the 'sf11' one.
+# Roman and Euclid are not in that table: the same law through the curves of hostsed for a galaxy spectrum at z 0, times 1.032 to stand on
+# the table's scale (the same computation then meets its six LSST values to 0.6 %).  The source matters in the two very broad bands
+# only: a 7000 K star gives 9 % more in F146 and 2 % more in Euclid VIS.
 A_PER_EBV_SFD = {"sdss_u": 4.239, "sdss_g": 3.303, "sdss_r": 2.285, "sdss_i": 1.698, "sdss_z": 1.263,
                  "ps1_g": 3.172, "ps1_r": 2.271, "ps1_i": 1.682, "ps1_z": 1.322, "ps1_y": 1.087,
                  "decam_g": 3.214, "decam_r": 2.165, "decam_i": 1.592, "decam_z": 1.211, "decam_y": 1.064,
+                 "lsst_u": 4.145, "lsst_g": 3.237, "lsst_r": 2.273, "lsst_i": 1.684, "lsst_z": 1.323, "lsst_y": 1.088,
+                 "roman_f062": 2.253, "roman_f087": 1.330, "roman_f106": 0.957, "roman_f129": 0.681, "roman_f146": 0.643,
+                 "roman_f158": 0.492, "roman_f184": 0.390, "roman_f213": 0.319,
+                 "euclid_vis": 1.846, "euclid_y": 0.922, "euclid_j": 0.624, "euclid_h": 0.419,
                  "wise_w1": 0.184, "wise_w2": 0.113, "wise_w3": 0.0241, "wise_w4": 0.00910,
                  "2mass_j": 0.723, "2mass_h": 0.460, "2mass_k": 0.310}
 
 
 def mw_extinction(band, ebv_sfd):
-    """A_band in magnitudes from the SFD98-scale E(B-V).  Galaxy-like spectra only; a supernova needs its own spectrum folded in."""
+    """A_band in magnitudes from the SFD98-scale E(B-V).  Galaxy-like spectra only; a supernova needs its own spectrum folded in.
+    Bands: SDSS, Pan-STARRS, DECam, LSST, Roman, Euclid, 2MASS and WISE (the keys of A_PER_EBV_SFD, such as lsst_g, roman_f106, euclid_vis)."""
     return A_PER_EBV_SFD[band] * floats(ebv_sfd)
 
 

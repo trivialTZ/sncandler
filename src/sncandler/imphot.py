@@ -31,11 +31,11 @@ import io
 
 import numpy as np
 import pandas as pd
-from ._arrays import median_nearest
+from ._arrays import floats, median_nearest
 from scipy.signal import fftconvolve
 
 from . import query
-from .measure import aperture_weights
+from .measure import _sampled_sigma, aperture_weights
 
 FWHM_TO_SIGMA = 1 / 2.354820045
 LS_URL = "https://www.legacysurvey.org/viewer/"
@@ -219,7 +219,9 @@ def aperture_flux(image, ivar, weights, kernel=None, filled=None):
     Pixels with missing or non-positive ivar inside take the aperture's median ivar and are counted in frac_nodata.
     Non-finite pixels inside the aperture require filling before a flux can be reported. Multiply err by the
     empty_aperture_ratio (totals) or noise_factor (small local apertures).
+    Masked arrays: a masked entry counts as missing (here and in the other functions of this module).
     """
+    image, ivar = floats(image), floats(ivar)
     W = weights if kernel is None or kernel.shape == (1, 1) else fftconvolve(weights, kernel[::-1, ::-1], mode="same")
     iv = np.array(ivar, float)
     nod = ~np.isfinite(iv) | (iv <= 0) | ~np.isfinite(image)
@@ -238,6 +240,7 @@ def aperture_flux(image, ivar, weights, kernel=None, filled=None):
 def curve_of_growth(image, x0, y0, a, q, theta, radii, sub=5):
     """Flux inside ellipses of semi-major axis radii (pixels), same q and theta. Fill missing pixels first if their
     flux is to count. Process one subpixel offset at a time to keep the working arrays image-sized."""
+    image = floats(image)
     off = (np.arange(sub) + 0.5) / sub - 0.5
     yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
     c, s, q = np.cos(theta), np.sin(theta), float(np.clip(q, 0.05, 1.0))
@@ -295,6 +298,7 @@ def model_subtracted_flux(image, model, ivar, weights, host_model_flux):
     The model holds every catalogued source, so neighbours and their wings go; light Tractor did not model stays.  The host
     must be the nearest non-DUP, non-star Tractor source.  Subtract local_background(image - model) from image first.
     Error from ivar only: scale by empty_aperture_ratio."""
+    image, model, ivar = floats(image), floats(model), floats(ivar)
     m = aperture_flux(np.where(ivar > 0, image - model, 0.0), ivar, weights)
     return dict(m, flux=m["flux"] + float(host_model_flux), residual=m["flux"])
 
@@ -309,7 +313,7 @@ def gaussian_kernel(fwhm_band, fwhm_target, pixscale, nsig=5.0):
     sk = np.sqrt(st ** 2 - sb ** 2)
     h = max(1, int(np.ceil(nsig * sk)))
     y, x = np.mgrid[-h:h + 1, -h:h + 1]
-    k = np.exp(-0.5 * (x * x + y * y) / sk ** 2)
+    k = np.exp(-0.5 * (x * x + y * y) / _sampled_sigma(sk) ** 2)
     return k / k.sum(), float(sk), True
 
 
@@ -331,7 +335,8 @@ def gaussian_psf(n_half, fwhm_pix):
 
 
 def psf_match(image, kernel):
-    return np.array(image, float) if kernel.shape == (1, 1) else fftconvolve(image, kernel, mode="same")
+    image = floats(image)
+    return image.copy() if kernel.shape == (1, 1) else fftconvolve(image, kernel, mode="same")
 
 
 # ------------------------------------------------------------------ masks
@@ -367,15 +372,22 @@ def disc_mask(shape, xs, ys, r_pix):
     return m
 
 
-def fill_masked(image, bad, x0, y0):
+def fill_masked(image, bad, x0, y0, q=1.0, theta=0.0):
     """Replace bad pixels by the median of good pixels in the same 1-pixel ring about (x0, y0); a ring without good pixels
-    takes the nearest ring's value. If there are no good pixels anywhere, the filled values remain undefined (NaN)."""
-    out = np.array(image, float)
+    takes the nearest ring's value. If there are no good pixels anywhere, the filled values remain undefined (NaN).
+
+    q, theta: axis ratio and pixel angle of the rings, as in ellipse_weights.  Give them for an inclined galaxy: with round
+    rings (the default) a star mask on the major axis is filled too faint, on the minor axis too bright.  SYNTHETIC discs, a mask
+    of 0.6 R_e radius at 1 R_e: total flux -6 % / +4 % at q = 0.6, -17 % / +6 % at q = 0.3; with q and theta 0.5 % and 1.7 %."""
+    image = floats(image)
+    out = image.copy()
     bad = np.asarray(bad, bool) | ~np.isfinite(out)
     if not bad.any():
         return out
     yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
-    ring = np.floor(np.hypot(xx - x0, yy - y0)).astype(int)
+    c, s = np.cos(theta), np.sin(theta)
+    u, v = (xx - x0) * c + (yy - y0) * s, -(xx - x0) * s + (yy - y0) * c
+    ring = np.floor(np.hypot(u, v / float(np.clip(q, 0.05, 1.0)))).astype(int)
     good = ~bad & np.isfinite(image)
     med = np.full(ring.max() + 1, np.nan)
     rg, vg = ring[good], out[good]
@@ -400,10 +412,11 @@ def local_background(image, x0, y0, r_in, r_out=None, bad=None, nsig=3.0, iters=
     """3-sigma-clipped median and robust SD in an annulus r_in..r_out (pixels; default to the cutout edge) about (x0, y0),
     to subtract before every aperture.  Returns (level, rms, n_pixels).
     Viewer cutouts can carry residual sky of a few tenths of the pixel noise: over a large aperture that dominates."""
+    image = floats(image)
     yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
     rr = np.hypot(xx - x0, yy - y0)
     sel = (rr >= r_in) & (rr <= (min(image.shape) / 2 - 1 if r_out is None else r_out)) & np.isfinite(image)
-    v = np.asarray(image, float)[sel & (True if bad is None else ~bad)]
+    v = image[sel & (True if bad is None else ~bad)]
     if len(v) < 10:
         return np.nan, np.nan, len(v)
     for _ in range(iters):
@@ -424,6 +437,7 @@ def empty_aperture_ratio(image, ivar, ok, x0, y0, r_in, r_out, r_ap, kernel=None
     Returns (ratio, n_used); nan below 8 apertures or when the annulus is empty (r_out <= r_in)."""
     if not r_out > r_in:
         return np.nan, 0
+    image, ivar = floats(image), floats(ivar)
     k = np.ones((1, 1)) if kernel is None else kernel
     ok = np.asarray(ok, bool) & np.isfinite(image) & np.isfinite(ivar) & (ivar > 0)
     rng, sums, preds, tries = np.random.default_rng(seed), [], [], 0
@@ -456,14 +470,18 @@ def _smooth_background(img, size):
 
 
 def noise_factor(image, var, r_pix, sig_k=0.0, n_try=400, seed=0, avoid_xy=None, avoid_r_pix=0.0, min_n=25):
-    """Correlated-noise factor e >= 1: robust SD of random aperture sums on the image minus a median filter (width
-    max(9, 6 r)), over the variance-map prediction, at sky-dominated places only.
-    The high-pass filter removes sky structure larger than the filter: right for small local apertures, too small for
-    totals (use empty_aperture_ratio).  Returns (e, n_used); e is nan with fewer than min_n apertures (use 1 and flag)."""
+    """Correlated-noise factor e >= 1: robust SD of random aperture sums on the image minus a median filter, over the
+    variance-map prediction, at sky-dominated places only.
+    The filter is max(9, 10 r) pixels wide.  An image narrower than 20 r takes the widest one it allows, but not below 6 r (then nan).
+    It removes sky structure larger than the filter: right for small local apertures, too small for
+    totals (use empty_aperture_ratio).  It still takes a little of the noise where pixels are correlated: SYNTHETIC
+    noise blurred by 0.5 to 1.0 pixels, r = 2-5 pixels: 0-5 % low (a filter of 6 r took 5-16 %); white noise is right.  Sources are not masked here: give them
+    var = 0, or in a deep image they count as noise.  Returns (e, n_used); e is nan with fewer than min_n apertures (use 1 and flag)."""
+    image, var = floats(image), floats(var)
     H, Wd = image.shape
     W, hs = aperture_weights(r_pix, sig_k)
-    size = int(max(9, np.ceil(6 * r_pix)))
-    if size >= min(H, Wd) // 2 or 2 * hs + 1 >= min(H, Wd) // 2:
+    size = int(max(9, min(np.ceil(10 * r_pix), min(H, Wd) // 2 - 1)))
+    if size < 6 * r_pix or size >= min(H, Wd) // 2 or 2 * hs + 1 >= min(H, Wd) // 2:
         return np.nan, 0
     good = np.isfinite(image) & np.isfinite(var) & (var > 0)
     if good.sum() < 100:

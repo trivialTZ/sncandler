@@ -6,7 +6,8 @@ The MIT licence of sncandler covers its own code and text. Checked on 2026-12-23
 
 | Files | Origin | Terms |
 |---|---|---|
-| `data/sed/filters_speclite_0.20/*.ecsv`; GALEX, SDSS u z and 2MASS curves in `data/sed/hostsed_v1/filters.npz` | [speclite](https://github.com/desihub/speclite) 0.20. The curves in `filters.npz` are trimmed and scaled to peak 1. | BSD 3-Clause, © 2015–2025 Speclite Developers; text in `data/sed/filters_speclite_0.20/LICENSE.rst` |
+| `data/sed/filters_speclite_0.20/*.ecsv`; GALEX, SDSS u z, 2MASS, LSST (`lsst2023`, throughputs tag 1.9) and Euclid curves in `data/sed/hostsed_v1/filters.npz` | [speclite](https://github.com/desihub/speclite) 0.20. The curves in `filters.npz` are trimmed and scaled to peak 1. Those of LSST and Euclid are thinned to 0.2 % of the peak. | BSD 3-Clause, © 2015–2025 Speclite Developers; text in `data/sed/filters_speclite_0.20/LICENSE.rst` |
+| Roman WFI curves in `filters.npz` | Roman Project, [reference information](https://roman.gsfc.nasa.gov/science/Roman_Reference_Information.html) of 2020-11-30, via sncosmo; thinned to 0.2 % of the peak and scaled to peak 1 | NASA data |
 | Pan-STARRS1 curves in `filters.npz` | Tonry et al. 2012, ApJ 750, 99, via sncosmo; trimmed and scaled to peak 1 | Published measurement; cite Tonry et al. |
 | `data/cf4_distances.csv.gz` | Cosmicflows-4, Tully et al. 2023, [ApJ 944, 94](https://doi.org/10.3847/1538-4357/ac94d8), from VizieR J/ApJ/944/94. Columns selected and renamed, distance-ladder and group values joined. | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `data/sed/hostsed_v1/population_prior_gswlc_x2.npz` | Our histogram of 650,153 galaxies in [GSWLC-X2](https://salims.pages.iu.edu/gswlc/). No single galaxy is in it. | Cite Salim et al. 2016, 2018 |

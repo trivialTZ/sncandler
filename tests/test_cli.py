@@ -96,3 +96,23 @@ def test_pack_without_compression_extra_leaves_original_untouched(tmp_path, monk
         cli.main(["archive", "pack", "./exp/", "--root", str(tmp_path), "--archive", str(tmp_path / "archive")])
     assert item.read_text() == "SYNTHETIC"
     assert not (tmp_path / "archive").exists()
+
+
+def test_sexagesimal_positions_are_positions_not_names(monkeypatch):
+    build = Mock(side_effect=ValueError("stop here"))
+    monkeypatch.setattr(dossier, "build", build)
+    for words, want in ((["14:03:05.71", "-54:16:25.2"], (210.77379, -54.27367)), (["14:03:05.71 +54:16:25.2"], (210.77379, 54.27367)),
+                        (["210.5,20.3"], (210.5, 20.3)), (["10.5", "-20.3"], (10.5, -20.3))):
+        with pytest.raises(SystemExit, match="stop here"):
+            cli.main(["host", *words])
+        name, ra, dec = build.call_args.args[:3]
+        assert name is None and (ra, dec) == pytest.approx(want, abs=1e-5)
+    for words in (["SN", "2011fe"], ["SN 2011fe"], ["2011fe"], ["171141216047988777"]):
+        with pytest.raises(SystemExit, match="stop here"):
+            cli.main(["host", *words])
+        assert build.call_args.args[:3] == (" ".join(words), None, None)
+    with pytest.raises(SystemExit, match="stop here"):
+        cli.main(["sn", "--ra", "14:03:05.71", "--dec", "-54:16:25.2"])
+    assert build.call_args.args[1:3] == pytest.approx((210.77379, -54.27367), abs=1e-5)
+    with pytest.raises(SystemExit, match="not between"):
+        cli.main(["host", "400", "20"])

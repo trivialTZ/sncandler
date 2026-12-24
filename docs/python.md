@@ -51,6 +51,20 @@ if phot.checks.get("method") != "bigphot":
 
 Check the apertures and host match before interpreting a difference. The exact set used for each quantity is in the returned bands, flags and ledger.
 
+## A Rubin host with a photometric redshift
+
+```python
+import numpy as np
+from sncandler import hostsed
+
+# row: one line of the Rubin Object table (g_cModelFlux ... in nJy, ebv); z, pz: the redshifts and density of its p(z)
+table, ledger = hostsed.combine(hostsed.lsst_measurements(row), row["ebv"])
+fit = hostsed.fit_pz(table, z, pz, same_fluxes=True)       # True: this p(z) was made with these fluxes
+print(fit["logm_p50"], fit["logm_p16"], fit["logm_p84"], fit["p_logm_above"][10.0], fit["z_p50"])
+```
+
+Use `same_fluxes=False` when p(z) comes from something else, for example the supernova. The fit then also weighs the redshifts. Roman fluxes go in as `roman_f062` to `roman_f213` in µJy. `hostsed.add_band` registers any other filter.
+
 ## Every public spectrum of a galaxy
 
 ```python
@@ -91,6 +105,8 @@ Use the release's `mwebv` and `mwr_v` when comparing the DR2 fits. The [ZTF publ
 
 Keep each epoch's native `zp` and `zpsys` (alias `magsys`). With no declaration the fallback is AB. Check SNANA FLUXCAL conventions first. Use `band_map={"g": "ztfg", "unusable": None}` to rename one band and explicitly exclude another. Keep negative fluxes. For forced photometry retain `group`, `baseline_err`, `flux_err_independent` and `is_baseline` so the common baseline uncertainty survives binning and fitting.
 
+For Rubin and Roman photometry, photometric redshifts and their passbands see [Rubin and Roman](rubin-roman.md#1-light-curves).
+
 ## A supernova spectrum
 
 ```python
@@ -127,7 +143,7 @@ held = compare.cv_eiv(mB, x1, c, cov, mu, None, p_low, host=cluster,
 print(held["gain_brightness"], held["se_refit_brightness"], held["n_refit_lost"])
 ```
 
-If zero is a genuine host ID set `zero_is_missing=False` in `validation_groups`. If the sample was cut on measured colour, pass the same `c_window` to the three fit functions after applying that cut. `gain_brightness` compares predictions with and without a brightness term, allowing both models to use the host in the width and colour distributions. Positive values mean lower held-out RMSE in mag. Fix the selection function, cuts and features before inspecting the held-out scores.
+If zero is a genuine host ID set `zero_is_missing=False` in `validation_groups`. If the sample was cut on measured colour or on `x1`, pass the same `c_window` and `x1_window`, for example `(-3, 3)`, to the three fit functions after applying that cut. With `x1` errors near 1 a missing `x1_window` makes alpha 18 % too large (SYNTHETIC). `gain_brightness` compares predictions with and without a brightness term, allowing both models to use the host in the width and colour distributions. Positive values mean lower held-out RMSE in mag. Fix the selection function, cuts and features before inspecting the held-out scores.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/gallery/check-your-estimator-dark.png">
@@ -172,6 +188,40 @@ print(other["params"]["gamma"] - fit["params"]["gamma"])
 
 `decompose` gives the parts before any correction. With `alpha=` and `beta=` from your usual fit it gives what is left after the corrections for width and colour. The parts describe all supernovae that exploded. A magnitude limit removes the dustiest ones, so where dust makes the step, the survey sees a smaller one. Test your own numbers first with `popfit.world`, which makes a SYNTHETIC survey with a known answer, and read the [limits](limits.md#steps-between-hosts).
 
+### Photometric redshifts, types and uncertain hosts
+
+A redshift error makes a supernova too bright and too blue at once, and moves the mass of its host. A classifier lets other types in. `popfit` averages over what is not known. Every part can be switched on alone:
+
+```python
+# scans: lightcurves.salt_redshift_scan(flux, z_phot, z_phot_err, ebv) of every supernova
+alt = popfit.photoz_alternatives(z_phot, z_phot_err, logm, logm_err, prior="volume", scan=scans)
+fit = popfit.fit(mB, x1, c, cov, alt=alt, selection=survey,      # the distances and hosts are in alt
+                 p_ia=p_ia,                                      # probability to be type Ia; other=True if you have none
+                 fit_errors="all")                               # one factor for the stated light-curve errors
+z = (fit["alt_posterior"] * np.nan_to_num(alt["z"])).sum(1)      # the supernova sharpens its own redshift
+print(fit["other_share"], fit["p_ia_post"][:5], fit["params"]["err_scale"], fit["notes"])
+```
+
+If the host variable does not hang on the redshift, `popfit.redshift_alternatives` does without a mass. For several candidate hosts give `alt=dict(weight=..., p_low=...)` with one column per candidate. [Rubin and Roman](rubin-roman.md#4-the-population-fit) goes through all of it.
+
+### Step, line or bend?
+
+```python
+d = dict(mB=mB, x1=x1, c=c, cov=cov, mu=mu, host=logm - 10, host_err=logm_err, sigma_mu=sigma_mu, selection=survey)
+shapes = popfit.compare_shapes(d, shapes=("linear", ("step", 0.0), ("hinge", 0.0)))
+print(shapes["table"], shapes["notes"])
+fit = popfit.fit(**d, host_basis=("with_z", 0.4), z=z)           # does the slope change with redshift? gamma[h z]
+```
+
+### Limits in observed bands
+
+```python
+s = popfit.selection_from_depth(z, {"lsstr": 23.9, "lssti": 23.5}, c_window=(-0.3, 0.3), x1_window=(-3, 3))
+fit = popfit.fit(**{**d, "selection": s["selection"]})           # one limit per supernova
+```
+
+What host galaxies and dust do to w0 and wa, and how well they must be known, is on the page [Rubin and Roman](rubin-roman.md#5-what-it-does-to-dark-energy).
+
 ## Hosts from tables on your disk, without network
 
 ```python
@@ -183,5 +233,20 @@ votes = [v for v in (vote, hosts.Vote("SURVEY", survey_ra, survey_dec)) if v]
 row = hosts.decide(ra, dec, z, votes, [cands], hosts.SpecZ(spec_table), tried={"CAT"}).row()
 # The class comes from a score here. query.find_host takes it from P(host): pass rules=hosts.NEARBY for the same.
 ```
+
+For many transients and one deep catalogue (Rubin coadds, Roman, your own table) use `decide_many`. It takes about 5 ms per transient, asks no archive, and gives P(host) with the rules of `find_host`.
+
+```python
+import dataclasses
+import numpy as np
+
+# One band for all rows, corrected for Milky Way dust. zeropoint: the AB magnitude of flux 1, 31.4 for nJy.
+cands = hosts.candidates_from_profiles(galaxies, 31.4, catalog="LSST", depth_r=26.5)
+# z_err may be that of a photometric redshift. For transients without a redshift, say what redshifts your survey finds.
+rules = dataclasses.replace(hosts.NEARBY, z_unknown=(0.2, 0.4, 0.6, 0.9))
+table = hosts.decide_many(transients, cands, hosts.SpecZ(spec_table), rules=rules)
+```
+
+`galaxies` needs `ra`, `dec`, `a_arcsec` (half-light semi-major axis), `q`, `pa_deg` (north through east) and `flux`. Read the survey's column descriptions first: radii may be in pixels or need a factor, and angles may count from east. The table must reach 60″ beyond every transient. Below z = 0.03 use `find_host`, which also asks for the sizes of large galaxies.
 
 All modules: [Modules](modules.md).

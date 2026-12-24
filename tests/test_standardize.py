@@ -322,6 +322,24 @@ class Tripp(unittest.TestCase):
         self.assertTrue(np.isnan(few.value["tiny"]) and "fewer than" in few.reason["tiny"])
         self.assertTrue(np.isnan(few.value["low only"]) and np.isfinite(few.alpha["low only"]))
 
+    def test_a_cut_on_a_noisy_width(self):
+        """SYNTHETIC, x1 errors of 1.0 and |x1| < 3: without the window alpha is 0.18 and the step 0.04 for a true 0.15 and 0.03."""
+        r, n = np.random.default_rng(4), 30000
+        low, s = (r.random(n) < .45) * 1., np.array([.04, 1., .035])
+        x, c = -.4 + .6 * low + .9 * r.normal(size=n), .08 * r.normal(size=n)
+        y = np.c_[-19.3 - .15 * x + 2.8 * c + .03 * low + .1 * r.normal(size=n), x, c] + s * r.normal(size=(n, 3))
+        k = np.abs(y[:, 1]) < 3
+        mB, x1, c, low, cov = *y[k].T, low[k], np.tile(np.diag(s ** 2), (k.sum(), 1, 1))
+        f = S.fit_tripp(mB, x1, c, cov, np.zeros(k.sum()), low, x1_window=(-3, 3))
+        self.assertTrue(f["converged"])
+        for name, truth in (("alpha", .15), ("step", .03), ("beta", 2.8)):
+            self.assertLess(abs(f[name] - truth), 3 * f["err_" + name], name)
+        self.assertGreater(S.fit_tripp(mB, x1, c, cov, np.zeros(k.sum()), low)["alpha"] - .15, .02)
+        rows = S.tripp_by_group(mB, x1, c, cov, np.zeros(k.sum()), low, np.repeat(["a", "b"], [20000, k.sum() - 20000]), n_boot=0, x1_window=(-3, 3))
+        self.assertLess(np.abs(rows.alpha - .15).max(), .015)
+        with self.assertRaisesRegex(ValueError, "x1 outside the window"):
+            S.fit_tripp(mB, x1, c, cov, np.zeros(k.sum()), low, x1_window=(-2, 2))
+
     def test_bootstrap_needs_one_id_per_row(self):
         f = S.fit_tripp(**sample(200, seed=10))
         with self.assertRaises(ValueError):

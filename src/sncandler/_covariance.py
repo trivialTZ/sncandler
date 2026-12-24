@@ -36,7 +36,9 @@ def check_covariance(cov, name="covariance", *, return_mask=False):
         r = np.where(good[..., None, None], r, 0.)  # invalid matrices never reach the eigensolver
     rt = r.swapaxes(-1, -2)
     good &= require(np.isclose(r, rt, rtol=1.e-9, atol=1.e-11).all(axis=axes), "must be symmetric")
-    good &= require(np.linalg.eigvalsh(.5 * (r + rt))[..., 0] >= -1.e-10, "must be positive semidefinite")
+    e = np.linalg.eigvalsh(.5 * (r + rt))
+    round_off = np.finfo(float).eps * r.shape[-1] * e[..., -1]          # of the eigenvalue solver: passes 1e-10 for a fully shared error of 5,000 rows
+    good &= require(e[..., 0] >= -np.maximum(1.e-10, round_off), "must be positive semidefinite")
     return good if return_mask else c
 
 

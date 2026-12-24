@@ -490,6 +490,24 @@ class BackgroundFilter(unittest.TestCase):
             self.assertEqual(p.checks["bad"], not masked)
             self.assertEqual("r50_r_arcsec" in p.host, masked)
 
+    def test_a_star_on_the_nucleus_is_reported(self):
+        """SYNTHETIC: a star 1" from the centre cannot be masked.  Bright, it is most of the light; faint, it does not matter."""
+        self.a25 = 60.
+        g = dict(name="SYN", pgc=1, ra=150., dec=2., a25=self.a25, q=1., pa_deg=0., source="SYNTHETIC", others=pd.DataFrame())
+        for mag, moving, told in ((14.0, 20.0, True), (19.5, 20.0, False), (14.0, 0.0, False)):
+            star = pd.DataFrame([dict(ra=150., dec=2. + 1 / 3600, g=mag, plx_snr=moving, pm_snr=0.)])
+
+            def view(*a):
+                c = self.viewer(*a)
+                yy, xx = np.mgrid[0:c["image"].shape[1], 0:c["image"].shape[2]] - (c["image"].shape[1] - 1) / 2
+                spot = np.exp(-0.5 * np.hypot(xx * c["pixscale"], yy * c["pixscale"] - 1) ** 2)
+                c["image"] = c["image"] + 10 ** (-0.4 * (mag - 22.5)) * spot / spot.sum()
+                return c
+            with mock.patch.object(BP, "cutout", view), mock.patch.object(BP, "gaia_stars", return_value=star):
+                r = BP.measure(150., 2., g=g, bands=("r",), max_pixels=201)
+            self.assertEqual("star_on_nucleus" in [f["code"] for f in r["flags"]], told, (mag, moving))
+            self.assertEqual(r["bands"]["r"]["mask_frac"], 0.0)
+
     def assemble(self, a25, z0):
         self.a25 = a25
         g = dict(name="SYN", pgc=np.nan, ra=150.0, dec=2.0, a25=a25, q=1.0, pa_deg=0.0, source="SYNTHETIC", parent=None, others=pd.DataFrame(), down=[], r50_r=np.nan)

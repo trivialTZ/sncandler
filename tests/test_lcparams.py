@@ -115,6 +115,14 @@ class Peak(unittest.TestCase):
         k = m - 58000 > 7                                            # found after peak: passes the rules but is not bracketed
         self.assertFalse(P.peak(m[k], y[k], e[k], t_ref=58008.0)["bracketed"])
 
+    def test_a_curve_that_swings_through_a_gap_is_no_peak(self):
+        """SYNTHETIC: six points on three nights, whose visits differ by more than their errors.  The mean curve stands 1.7 mag above them."""
+        t, y = 59000 + np.array([0, 0.02, 3.0, 3.02, 16.0, 16.02]), np.array([1000, 1500.0, 5200, 6000, 21000, 24000])
+        r = P.peak(t, y, np.full(6, 60.0), 0.05, zp=31.4)
+        self.assertLess(r["peak_mag"], 31.4 - 2.5 * np.log10(y.max()) - 1)
+        self.assertIn("peak_not_constrained", r["reason"])
+        self.assertFalse(r["ok"])
+
     def test_negative_fluxes_kept(self):
         f = lambda t: shape(t)  # noqa: E731
         m, y, e = sample(f, 2.0, 0.08, seed=3)

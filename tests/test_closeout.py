@@ -17,6 +17,24 @@ class _Project(unittest.TestCase):
     def tearDown(self): self.t.cleanup()
 
 
+class SpecialFiles(_Project):
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_named_pipe_stops_the_pack_and_does_not_hang_it(self):
+        import signal
+        os.mkfifo(self.root / "exp/lane_one/pipe")
+
+        def late(*a):
+            raise AssertionError("pack waits for a pipe")
+        old = signal.signal(signal.SIGALRM, late)
+        signal.alarm(20)
+        try:
+            self.assertRaisesRegex(ValueError, "pipe", C.pack, self.root, "exp/lane_one", self.out)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+        self.assertEqual(C.folders(self.out), [])
+
+
 class PathsAndTrace(_Project):
     def test_only_relative_folders_inside_the_project(self):
         sibling = Path(self.t.name, "other")

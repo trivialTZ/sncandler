@@ -1,5 +1,5 @@
 """Offline tests on small SYNTHETIC inputs.  Run: python -m unittest discover -s tests"""
-import sys, tempfile, unittest, warnings
+import sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np, pandas as pd

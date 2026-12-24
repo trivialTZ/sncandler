@@ -20,6 +20,7 @@ import hashlib
 import multiprocessing
 import os
 import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -276,6 +277,8 @@ def pack(root, folder, out, level=9, skip_litter=True, only=None, threads=-1):
                 if skip_litter and LITTER.search(p):
                     continue
                 q, s = src / p, os.lstat(src / p)
+                if not (stat.S_ISREG(s.st_mode) or stat.S_ISLNK(s.st_mode)):        # opening a named pipe would wait for ever
+                    raise ValueError(f"{q}: a pipe, socket or device cannot be packed. Delete it, or name the files to pack with only=")
                 rows.append((p, s.st_size, s.st_mtime_ns, "link:" + os.readlink(q) if q.is_symlink() else _sha(q)))
                 tar.add(q, arcname=p, recursive=False)
                 tar.inodes.clear()                       # store hard links as plain files

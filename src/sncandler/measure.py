@@ -6,13 +6,15 @@ Give dereddened fluxes; each function says so where it matters.  Nothing here re
 """
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
 from scipy.optimize import nnls
-from scipy.special import expit, gamma, gammainc, gammaincc, ndtr
+from scipy.special import expit, gamma, gammainc, gammaincc, gammaincinv, ndtr, roots_genlaguerre
+from scipy.stats import ncx2
 
 from ._arrays import column, floats
 from .sky import C_KMS, COSMO, LS_NORTH_RELEASES
@@ -27,12 +29,25 @@ REST = ("sdss2010-g", "sdss2010-r", "sdss2010-i", "wise2010-W1", "wise2010-W2")
 
 
 # ------------------------------------------------------------------ templates and band averages
-def load_filter(path):
-    unit, rows = 1.0, []
+_TO_ANGSTROM = {"angstrom": 1.0, "nm": 10.0, "nanometer": 10.0, "micron": 1e4, "um": 1e4, "micrometer": 1e4}
+
+
+def load_filter(path, unit=None):
+    """(wavelength in Angstrom, photon response) of a two-column filter file, for example one of speclite's ECSV files.
+    The unit is read from an ECSV header (Angstrom, nm or micron); a file without one is taken in Angstrom unless `unit` says otherwise.
+    An unknown unit, or a curve that ends below 1000 Angstrom, raises.  A curve in nm that reaches beyond 1000 nm (LSST y, Roman) cannot be
+    recognised without a header: give unit="nm"."""
+    if unit is not None and unit.lower() not in _TO_ANGSTROM:
+        raise ValueError(f"unit {unit}: one of {sorted(_TO_ANGSTROM)}")
+    given, rows = unit is not None, []
+    unit = _TO_ANGSTROM[unit.lower()] if given else 1.0
     for line in Path(path).read_text().splitlines():
         if line.startswith("#"):
-            if "name: wavelength" in line and "micron" in line:
-                unit = 1e4
+            m = re.search(r"name: wavelength\b.*?\bunit: *([A-Za-z]+)", line)
+            if m and not given:
+                if m[1].lower() not in _TO_ANGSTROM:
+                    raise ValueError(f"{path}: wavelength unit {m[1]}: one of {sorted(_TO_ANGSTROM)}")
+                unit = _TO_ANGSTROM[m[1].lower()]
             continue
         p = line.split()
         if len(p) == 2 and p[0] != "wavelength":
@@ -40,7 +55,10 @@ def load_filter(path):
     a = np.array(rows)
     r = np.clip(a[:, 1], 0, None)
     k = np.flatnonzero(r > 1e-6 * r.max())
-    return a[k[0]:k[-1] + 1, 0] * unit, r[k[0]:k[-1] + 1]
+    w = a[k[0]:k[-1] + 1, 0] * unit
+    if not w[-1] > 1000.0:
+        raise ValueError(f"{path}: the filter ends at {w[-1]:g} Angstrom: is its wavelength column in nm or micron?")
+    return w, r[k[0]:k[-1] + 1]
 
 
 def band_average(filt, lam, tnu, shift=1.0):
@@ -150,6 +168,8 @@ def stellar_mass(flux, flux_err, z_hel, z_cmb=None, z_err=0.0, system="south", n
     within the template grid (default 0 to 2.4). Otherwise logm is nan.
 
     Scale: compare masses only after putting them on one system, see MASS_SCALES.
+    logm_w1 is W1 light times 0.7, the mass-to-light ratio of OLD stars, without an error: a ceiling.  SYNTHETIC galaxies: 0.02 dex above
+    the living mass for a passive galaxy below z 0.1, 0.25 to 0.5 for star-forming ones; beyond z 0.3 its K correction adds 0.1 to 0.4.
     When to use (own check on 1,158 REAL COSMOS galaxies, i < 22.5, zCOSMOS redshifts): below z 0.5
     it agrees with hostsed.fit on the same Legacy Surveys bands to 0.05-0.08 dex NMAD (0.1 dex lower below z 0.3, flat in
     colour and mass); above z 0.5 rest i lies beyond the z band and it scatters 0.2-0.26 dex, reading red galaxies up to
@@ -308,6 +328,20 @@ def sersic_index(type_, sersic):
 
 
 # ------------------------------------------------------------------ light at the transient's position
+def _sampled_sigma(sk):
+    """Width at which a Gaussian sampled at integer pixels has the variance sk^2.  Below about half a pixel the samples miss most
+    of it: sk = 0.3 taken as it stands gives a variance of 0.008 instead of 0.09, a kernel that hardly blurs."""
+    if sk >= 1:
+        return sk                                      # right to 1e-7
+    from scipy.optimize import brentq
+    j2 = np.arange(1, 9) ** 2
+
+    def excess(s):
+        g = np.exp(-0.5 * j2 / s ** 2)
+        return 2 * np.sum(j2 * g) / (1 + 2 * np.sum(g)) - sk ** 2
+    return brentq(excess, 0.03, 1.5) if excess(0.03) < 0 else sk
+
+
 def aperture_weights(r_pix, sigma_pix, dx=0.0, dy=0.0):
     """Weights equal to 'smooth the image with a Gaussian, then sum inside the circle', without resampling the image."""
     h = int(np.ceil(r_pix + 5 * sigma_pix + 3))
@@ -315,7 +349,7 @@ def aperture_weights(r_pix, sigma_pix, dx=0.0, dy=0.0):
     o = (np.arange((2 * h + 1) * ss) + 0.5) / ss - 0.5 - h
     X, Y = np.meshgrid(o, o)
     w = (((X - dx) ** 2 + (Y - dy) ** 2) <= r_pix ** 2).reshape(2 * h + 1, ss, 2 * h + 1, ss).mean(axis=(1, 3))
-    return (gaussian_filter(w, sigma_pix, mode="constant", truncate=5.0) if sigma_pix > 0.05 else w), h
+    return (gaussian_filter(w, _sampled_sigma(sigma_pix), mode="constant", truncate=8.0) if sigma_pix > 1e-3 else w), h
 
 
 def local_flux(image, variance, x, y, radius_arcsec, pixscale, fwhm, fwhm_target):
@@ -323,6 +357,7 @@ def local_flux(image, variance, x, y, radius_arcsec, pixscale, fwhm, fwhm_target
 
     Use the same fwhm_target (the worst band) for every band of a colour.  The variance ignores correlated noise:
     scale it with empty apertures.  If late images still hold the supernova, its light is in this number too.
+    How much of it is local: local_dilution.
     Masked pixels in either plane are excluded. With no usable weight the result is (nan, nan, 1).
     """
     if image.ndim != 2 or image.shape != variance.shape:
@@ -349,6 +384,84 @@ def local_flux(image, variance, x, y, radius_arcsec, pixscale, fwhm, fwhm_target
 
 def local_radius(kpc, z, fwhm_target):
     """(aperture radius in arcsec, resolved).  Never smaller than half the PSF; resolved is False where the PSF sets it.
-    Without a redshift above 0 the radius is nan."""
+    Without a redshift above 0 the radius is nan.  A resolved aperture can still be filled with light from elsewhere: see local_dilution."""
     r = kpc / COSMO.kpc_per_arcsec(z)
     return max(float(r), 0.5 * fwhm_target), bool(r >= 0.5 * fwhm_target)
+
+
+def _share_in_disc(rho, r_disc, fwhm, beta):
+    """Share of a point's light that a disc of radius r_disc receives when the point is rho from its centre and blurred by a Gaussian (beta
+    None) or a Moffat profile.  A Moffat profile is a sum of Gaussians of variance alpha^2 / (2 t), t following a gamma law of index beta - 1."""
+    if fwhm <= 0:
+        return (rho <= r_disc).astype(float)
+    if beta is None:
+        var, w = np.array([(fwhm / 2.354820045) ** 2]), np.ones(1)
+    else:
+        t, w = roots_genlaguerre(24, beta - 2)
+        var, w = (fwhm / 2) ** 2 / (2 ** (1 / beta) - 1) / (2 * t), w / w.sum()
+    near = np.abs(rho[:, None] - r_disc) < 9 * np.sqrt(var)              # farther out a Gaussian is wholly in or wholly out
+    out = np.where(rho[:, None] < r_disc, 1.0, 0.0) * np.ones_like(var)
+    i, k = np.nonzero(near)
+    out[i, k] = ncx2.cdf(r_disc ** 2 / var[k], 2, rho[i] ** 2 / var[k])
+    return out @ w
+
+
+def local_dilution(z, kpc, fwhm_target, r_kpc, re_kpc, n=1.0, q=1.0, phi_deg=45.0, beta=3.5):
+    """How much of a true local contrast a blurred image still shows at the transient's position.
+
+    A patch of radius kpc around the transient is brighter or bluer than the galaxy's smooth light.  The number is the share of the light in the
+    measured aperture (radius local_radius(kpc, z, fwhm_target)) that comes from inside the patch.  To first order the measured contrast
+    in surface brightness, and in colour, is the true one times this share; the rest of the aperture's light is the nucleus and the
+    neighbouring disc.  So 1 = local, 0 = the number says nothing about the place.  Below about 0.5 do not call a value local.
+
+    fwhm_target   width (arcsec) of stars in the images after matching, pixel included; beta: Moffat index of the blur, None = Gaussian
+    r_kpc         projected distance of the transient from the galaxy's centre, at the angle phi_deg from the major axis
+    re_kpc, n, q  half-light semi-major axis, Sersic index and axis ratio of the galaxy WITHOUT blur
+    Assumes a smooth Sersic galaxy around the patch and the same blur in all bands (local_flux).  Structure larger than the patch survives
+    better, smaller structure worse.  No noise: a high share can still have no signal.
+
+    Returns a dict of arrays (or numbers): dilution, r_ap_arcsec, resolved, fwhm_kpc, and patch_kept (the share of the patch's own light
+    that stays in the aperture).  Invalid input gives nan.
+    Checks: within 0.002 of brute-force images.  SYNTHETIC clumpy discs with an old bulge (clumps of 0.35 and 1 kpc, patch 1.5 kpc): the slope of
+    measured against true contrast was 0.2-0.3, 0.35-0.5, 0.6-0.7, 0.8 and 0.9 for shares of 0.15, 0.28, 0.43, 0.61 and 0.76, so the
+    share is a lower limit there.
+    Example, a disc of re 4 kpc (q 0.7) with the transient at 4 kpc.  Share at z 0.05, 0.1, 0.2, 0.3, 0.5, 1, 2, and the redshift where it falls below 0.5:
+      patch 1.5 kpc  stars 1.3" (Legacy Surveys g)       0.61 0.37 0.17 0.11 0.08 0.06 0.06   0.07
+                     stars 0.8" (LSST)                   0.75 0.56 0.33 0.22 0.14 0.10 0.09   0.12
+                     stars 0.5" (Euclid Y J H)           0.83 0.69 0.49 0.38 0.27 0.18 0.17   0.20
+                     stars 0.16" (Euclid VIS, Roman)     0.95 0.90 0.82 0.76 0.67 0.58 0.57   never
+      patch 1 kpc    the same four: below 0.5 from z 0.05, 0.08, 0.13 and 0.66;  patch 3 kpc: 0.19, 0.37, 0.90 and never."""
+    args = np.broadcast_arrays(*(floats(v) for v in (z, kpc, fwhm_target, r_kpc, re_kpc, n, q, phi_deg)))
+    shape = np.broadcast_shapes(*(np.shape(v) for v in (z, kpc, fwhm_target, r_kpc, re_kpc, n, q, phi_deg)))
+    if beta is not None and not beta > 1:
+        raise ValueError("beta must be above 1, or None for a Gaussian")
+    u = (np.arange(400) + 0.5) / 400                                    # shells of equal light
+    t = (np.arange(240) + 0.5) / 240 * 2 * np.pi
+    x, wx = np.polynomial.legendre.leggauss(24)
+    s, ws = 0.5 * (x + 1), 0.5 * wx                                     # rings in the patch: radius = kpc s^2, dense at its centre
+    rows = []
+    for zz, a, fw, r, r_e, nn, qq, phi in zip(*(v.ravel() for v in args)):
+        scale = float(COSMO.kpc_per_arcsec(zz)) if zz > 0 else np.nan
+        if not (np.isfinite([scale, a, fw, r, r_e, nn, qq, phi]).all() and a > 0 and fw >= 0 and r >= 0 and r_e > 0 and 0.2 <= nn <= 10 and 0 < qq <= 1):
+            rows.append((np.nan, np.nan, 0.0, np.nan, np.nan))
+            continue
+        fk = fw * scale
+        ap = max(a, 0.5 * fk)
+        x0, y0 = r * np.cos(np.radians(phi)), r * np.sin(np.radians(phi))
+        b = gammaincinv(2 * nn, 0.5)
+        m = r_e * (gammaincinv(2 * nn, u) / b) ** nn
+        far = max(ap, a) + r + m[-1]
+        node = np.unique(np.r_[0.0, np.geomspace(1e-3 * min(ap, fk or ap), far, 300), ap + (fk or 1e-6 * ap) * np.linspace(-3, 3, 121)].clip(0))
+        share = _share_in_disc(node, ap, fk, beta)
+        rho = np.hypot(m[:, None] * np.cos(t) - x0, qq * m[:, None] * np.sin(t) - y0)
+        total = np.interp(rho, node, share).mean()
+        d = a * s ** 2
+        px, py = x0 + d[:, None] * np.cos(t), y0 + d[:, None] * np.sin(t)
+        light = np.exp(-b * (np.hypot(px, py / qq) / r_e) ** (1 / nn)).mean(1) * b ** (2 * nn) / (nn * qq * r_e ** 2 * gamma(2 * nn))   # x 2 pi: a ring's mean
+        ring = 2 * a * s * ws * d                                        # radius x width of each ring
+        inside = np.interp(d, node, share)
+        own = np.sum(light * inside * ring)
+        rows.append((own / total, ap / scale, float(a >= 0.5 * fk), fk, np.sum(inside * ring) / np.sum(ring)))
+    out = dict(zip(("dilution", "r_ap_arcsec", "resolved", "fwhm_kpc", "patch_kept"), (c.reshape(shape) for c in np.array(rows, float).T)))
+    out["resolved"] = out["resolved"] > 0
+    return out if shape else {k: v.item() for k, v in out.items()}

@@ -18,6 +18,20 @@ def test_coverage_requires_two_physical_filters_and_a_rest_frame():
         assert not D.coverage(frame, 59000., z)[0]
 
 
+def test_alerce_position_error_has_two_units():
+    # Values of real objects, 2026-12-24.  Left: scatter of single detections in degrees.  Right: error of the mean in arcsec.
+    old = dict(sigmara=2.967528351351231e-05, sigmadec=2.9557126026224828e-05, ndet=31, meandec=8.3, step_id_corr="corr_bulk_0.0.1")
+    new = dict(sigmara=0.030032282455699662, sigmadec=0.029810475491383596, ndet=6, meandec=6.97, step_id_corr="27.5.7a32.dev1")
+    assert abs(D.alerce_position_error(old) - 0.027) < 0.001
+    assert abs(D.alerce_position_error(new) - 0.156) < 0.001          # 0.042 stated and 0.15 of astrometry; read as degrees it was 62 arcsec
+    assert abs(D.alerce_position_error({**new, "step_id_corr": None}) - 0.156) < 0.001
+    many = dict(sigmara=4.3e-4, sigmadec=4.2e-4, ndet=20000, meandec=0., step_id_corr="27.6.0")
+    assert abs(D.alerce_position_error(many) - 0.15) < 1e-3           # the mean of 20,000 detections is no better than the astrometry
+    polar = dict(sigmara=1.357e-4, sigmadec=2.602e-5, ndet=63, meandec=80.3, step_id_corr="corr_bulk_0.0.1")
+    assert abs(D.alerce_position_error(polar) - 0.0157) < 0.0005      # RA scatter counts times cos(Dec)
+    assert D.alerce_position_error(dict(sigmara=0, sigmadec=None, meandec=0, ndet=1)) is None
+
+
 # HAND-MADE replies, abridged from the forms the services gave on 2026-12-17
 SESAME_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
 <Sesame><Target option="SNVA"><name>SN 2011fe</name>
@@ -69,6 +83,198 @@ class Env(unittest.TestCase):
         self.addCleanup(self.env.stop)  # also when a subclass skips during setUp
 
 
+class AlercePosition(Env):
+    def test_the_card_gets_arcsec_from_a_reply_in_arcsec(self):
+        item = dict(oid="ZTF99aaaaaaa", meanra=210.7742, meandec=54.2737, sigmara=0.05, sigmadec=0.03, ndet=6, step_id_corr="27.6.0")      # HAND-MADE
+        with mock.patch.object(Q, "fetch", return_value=json.dumps({"items": [item]}).encode()), mock.patch.object(D, "sesame", side_effect=Q.SourceDown("SIMULATED")):
+            d = D.build("ZTF99aaaaaaa", parts=("name",))
+        self.assertAlmostEqual(d.get("pos_err_arcsec"), 0.156, delta=0.001)              # 0.042 stated, 0.15 of astrometry added
+
+
+RUBIN_ID = "170000000000000001"          # HAND-MADE; ids of this size do not survive a float
+
+
+def rubin_row(visit, band, mjd, flux, err=100.0, **kw):
+    """One row as ALeRCE's Rubin light curve gives it (HAND-MADE; the field names are those of 2026-12-24)."""
+    return dict(oid=int(RUBIN_ID), visit=2026110100000 + visit, detector=7, band=band, mjd=mjd, psfFlux=flux, psfFluxErr=err,
+                band_map={"6": "u", "1": "g", "2": "r", "3": "i", "4": "z", "5": "y"}, **kw)
+
+
+def rubin_reply():
+    det = lambda *a, **k: rubin_row(*a, **{"reliability": 0.9, "psfFlux_flag": 0, "isDipole": False, **k})
+    return dict(non_detections=[], detections=[det(1, 1, 61343.1, 900.0), det(2, 2, 61345.1, 2000.0), det(3, 2, 61346.1, 2100.0, pixelFlags_saturatedCenter=True),
+                                               det(4, 3, 61347.1, 2500.0, reliability=0.1)],
+                forced_photometry=[rubin_row(2, 2, 61345.1, 2050.0), rubin_row(3, 2, 61346.1, 2150.0), rubin_row(4, 3, 61347.1, 2550.0),
+                                   rubin_row(5, 3, 61353.1721, 2780.0), rubin_row(6, 3, 61353.1725, -2532.0), rubin_row(7, 4, 61360.1, -120.0), rubin_row(8, 5, 61361.1, 50.0, err=0.0)])
+
+
+class Rubin(Env):
+    def test_names(self):
+        for text in (f"LSST-AP-DO-{RUBIN_ID}", f"LSST-P-DO-{RUBIN_ID}", f"Rubin {RUBIN_ID}", RUBIN_ID, f"lsst {RUBIN_ID}"):
+            p = D.parse_name(text)
+            self.assertEqual((p["kind"], p["name"], D.lsst_id(text)), ("lsst", f"LSST-AP-DO-{RUBIN_ID}", RUBIN_ID), text)
+        for text in (f"LSST-DP1-DO-{RUBIN_ID}", "2460395820115015002", "20210101", "SN 2011fe", "ZTF18abcdefg", "PSN J03333599-3607377"):       # a data preview, a ZTF alert id ...
+            self.assertEqual(D.lsst_id(text), "", text)
+        self.assertEqual(D.parse_name("1.7e+17")["kind"], "ambiguous")
+
+    def test_fluxes(self):
+        t, rep = D.rubin_fluxes(rubin_reply())
+        self.assertEqual(list(zip(t.band, t.flux, t.kind)), [("lsstg", 900.0, "detection"), ("lsstr", 2050.0, "forced"), ("lssti", 2780.0, "forced"), ("lsstz", -120.0, "forced")])
+        self.assertEqual((set(t.zp), rep["dropped_flag"], rep["dropped_reliability"], rep["dropped_failed"], rep["dropped_invalid"], rep["kept"]), ({31.4}, 1, 1, 1, 1, 4))
+        r = rubin_reply()
+        r["detections"].append(rubin_row(9, 2, 61362.1, -900.0, reliability=0.9))           # the template holds the supernova: negative fluxes are real then
+        self.assertEqual(D.rubin_fluxes(r)[1]["dropped_failed"], 0)
+        self.assertEqual(len(D.rubin_fluxes({})[0]), 0)
+
+    def test_a_flux_of_exactly_zero_is_no_measurement(self):
+        """Rubin sends psfFlux 0 with a normal error where a band has no difference image yet (29 of 5,988 real forced fluxes)."""
+        r = dict(detections=[], forced_photometry=[rubin_row(1, 4, 61340.1, 0.0, 511.0, scienceFlux=60727.0), rubin_row(2, 4, 61341.1, 40.0, 500.0)])
+        t, rep = D.rubin_fluxes(r)
+        self.assertEqual((list(t.flux), rep["dropped_no_difference"], rep["kept"]), ([40.0], 1, 1))
+
+    def test_a_failed_visit_is_told_by_the_others_of_its_night(self):
+        def kept(night, seen=()):
+            r = dict(detections=[rubin_row(i, 3, 61340.1 + i * 5e-4, f, reliability=0.9) for i, f in enumerate(night) if i in seen],
+                     forced_photometry=[rubin_row(i, 3, 61340.1 + i * 5e-4, f) for i, f in enumerate(night)])
+            t, rep = D.rubin_fluxes(r)
+            self.assertEqual(rep["dropped_failed"] + rep["kept"], len(night))
+            return list(t.flux)
+        self.assertEqual(kept([5000.0, 5100.0, 80.0, 4900.0]), [5000.0, 5100.0, 4900.0])
+        self.assertEqual(kept([6400.0, -70.0], seen=[0]), [6400.0])
+        r = dict(detections=[rubin_row(1, 3, 61340.97, 6400.0)], forced_photometry=[rubin_row(1, 3, 61340.97, 6400.0), rubin_row(2, 3, 61341.42, -70.0), rubin_row(3, 3, 61341.97, -80.0)])
+        self.assertEqual(list(D.rubin_fluxes(r)[0].flux), [6400.0, -80.0])                 # dusk and dawn are one night, the next dusk is not
+        self.assertEqual(kept([6400.0, 70.0]), [6400.0, 70.0])                         # nobody can say which of the two failed
+        self.assertEqual(kept([5000.0, 5100.0, 80.0], seen=[2]), [5000.0, 5100.0, 80.0])          # a visit with a detection stays
+        self.assertEqual(kept([50000.0, 51500.0, 48500.0]), [50000.0, 51500.0, 48500.0])          # 15 sigma, but only 3 %: errors that are too small
+
+    # HAND-MADE, in the form of 2026-12-24: an older and a newer version, and a classifier with another question
+    CLASSES = [dict(classifier_name="stamp_classifier_rubin_beta", classifier_version=201, class_name="AGN", probability=0.97, ranking=1),
+               dict(classifier_name="stamp_classifier_rubin_beta_2", classifier_version=202, class_name="SN", probability=0.67, ranking=1),
+               dict(classifier_name="stamp_classifier_rubin_beta_2", classifier_version=202, class_name="AGN", probability=0.33, ranking=2),
+               dict(classifier_name="stamp_sn_offnuclear_rubin_beta", classifier_version=901, class_name="SNoffnuclear", probability=1.0, ranking=1)]
+
+    def lightcurve(self, dec=-5.0, year=2026, disc=61343.1, ids=(), objects=(dict(oid=int(RUBIN_ID), firstmjd=61343.1),)):
+        from sncandler import lightcurves as L
+        d = D.Dossier("SYNTHETIC")
+        d.put("name", f"SN {year}A")
+        d.put("discovery_mjd", disc, None, "MJD", "SYNTHETIC")
+        d.extra["rubin"] = list(ids)
+        with mock.patch.object(D, "alerce_objects", return_value=[]), mock.patch.object(D, "rubin_objects", return_value=list(objects)) as cone, \
+                mock.patch.object(D, "rubin_lightcurve", return_value=rubin_reply()) as lc, mock.patch.object(L, "fit_salt", return_value=FITTED), \
+                mock.patch.object(Q, "fetch", return_value=json.dumps(self.CLASSES).encode()):
+            D._lightcurve(d, "", 36.9, dec, 0.03, 0.05, None, None, ("salt3", None), False)
+        return d, cone, lc
+
+    def test_the_step_finds_a_rubin_light_curve(self):
+        d, cone, lc = self.lightcurve(ids=[RUBIN_ID])
+        self.assertEqual((d.status("lightcurve"), d.get("lc_points"), d.get("rubin_ids")), (D.FOUND, 4, [f"LSST-AP-DO-{RUBIN_ID}"]))
+        cone.assert_not_called()
+        self.assertEqual(d.get("alerce_rubin_class"), "SN")
+        self.assertIn("probability 0.67", d.values["alerce_rubin_class"]["note"])
+        d, cone, lc = self.lightcurve()
+        self.assertEqual((d.status("lightcurve"), d.get("lc_points"), lc.call_args.args[0]), (D.FOUND, 4, RUBIN_ID))
+        d, cone, lc = self.lightcurve(objects=(dict(oid=int(RUBIN_ID), firstmjd=61000.0),))          # another event at this position, a year before
+        lc.assert_not_called()
+        self.assertEqual(d.status("lightcurve"), D.NONE)
+        for kw in (dict(dec=60.0), dict(year=2019, disc=58600.0)):
+            cone = self.lightcurve(**kw)[1]
+            cone.assert_not_called()
+
+    def test_a_table_of_rubin_sources_is_a_light_curve_file(self):
+        path = Path(self.tmp.name) / "rubin.csv"                       # SYNTHETIC
+        path.write_text("diaObjectId,visit,band,expMidptMJD,psfFlux,psfFluxErr,psfDiffFlux,psfDiffFluxErr\n"
+                        f"{RUBIN_ID},1,g,61000.1,5000,100,900,110\n{RUBIN_ID},2,y,61001.1,6000,100,-20,110\n")
+        t, src = D.read_lc(path)
+        self.assertEqual((list(t.band), list(t.flux), list(t.flux_err), set(t.zp)), (["lsstg", "lssty"], [900, -20], [110, 110], {31.4}))         # not the flux with the host in it
+        self.assertIn("Rubin", src)
+        path.write_text("r:diaObjectId,r:midpointMjdTai,r:band,r:psfFlux,r:psfFluxErr\n" + f"{RUBIN_ID},61000.1,i,900,100\n")
+        self.assertEqual(list(D.read_lc(path)[0].band), ["lssti"])
+        for text, why in ((f"objectId,mjd,band,psfFlux,psfFluxErr\n{RUBIN_ID},61000.1,i,900,100\n", "psfDiffFlux"), (f"diaObjectId,band,psfDiffFlux,psfDiffFluxErr\n{RUBIN_ID},i,900,100\n", "time"),
+                          (f"diaObjectId,midpointMjdTai,band,psfFlux,psfFluxErr\n{RUBIN_ID},61000.1,i,900,100\n{RUBIN_ID[:-1]}2,61000.1,i,900,100\n", "2 objects"), ("a,b\n1,2\n", "unknown light-curve format")):
+            path.write_text(text)
+            with self.assertRaisesRegex(ValueError, why):
+                D.read_lc(path)
+
+    def test_tns_is_asked_for_the_bare_number_and_the_cds_is_not_asked(self):
+        asked = []
+
+        def tns(d, endpoint, data, refresh):
+            asked.append(data)
+            return []
+        with mock.patch.object(D, "tns_ready", return_value=True), mock.patch.object(D, "_tns", tns), mock.patch.object(D, "sesame") as cds, \
+                mock.patch.object(D, "rubin_objects", return_value=[dict(oid=int(RUBIN_ID), meanra=36.9, meandec=-5.1, sigmara=0.02, sigmadec=0.02, n_det=10)]):
+            d = D.build(f"LSST-P-DO-{RUBIN_ID}", parts=("name",))
+        self.assertEqual(asked, [{"internal_name": RUBIN_ID}])           # the bare number finds both forms
+        cds.assert_not_called()
+        self.assertEqual((d.get("ra"), d.get("dec"), d.get("name")), (36.9, -5.1, f"LSST-AP-DO-{RUBIN_ID}"))
+        self.assertAlmostEqual(d.get("pos_err_arcsec"), 0.153, delta=0.001)
+
+
+class SurveyNames(Env):
+    def run_name(self, name, hits, cds=None):
+        asked = []
+
+        def tns(d, endpoint, data, refresh):
+            asked.append(data)
+            return hits if endpoint == "get/search" else dict(TNS_OBJ, objname=data["objname"], internal_names=name)
+        with mock.patch.object(D, "tns_ready", return_value=True), mock.patch.object(D, "_tns", tns), \
+                mock.patch.object(D, "sesame", side_effect=lambda n: {"SIMBAD": None, "NED": None, "_failed": []}) as cds:
+            return D.build(name, parts=("name",)), asked, [c.args[0] for c in cds.call_args_list]
+
+    def test_tns_is_asked_for_the_whole_name(self):
+        """TNS alone finds the text anywhere in a name: PS15cy gave the supernova PS15cyi."""
+        d, asked, _ = self.run_name("PS15cy", [])
+        self.assertEqual(asked, [{"internal_name": "PS15cy", "internal_name_exact_match": "1"}])
+        self.assertNotIn("iau_name", d.values)
+
+    def test_a_transient_of_another_kind_in_simbad_keeps_its_position(self):
+        for otype, known in (("ev", True), ("SN*", True), ("gB", True), ("G", False), ("evil", False)):
+            r = dict(ra=242.37, dec=53.67, err_arcsec=0.1, otype=otype, sptype="", oname="PS1-99jh", aliases=[], z=None, z_err=None, z_qual="", z_ref="")
+            with mock.patch.object(D, "sesame", return_value={"SIMBAD": r, "NED": None, "_failed": []}):
+                d = D.build("PS1-99jh", parts=("name",))
+            self.assertEqual(d.get("ra", None) is not None, known, otype)
+
+    def test_a_survey_name_of_any_form_is_searched_on_tns(self):
+        d, asked, cds = self.run_name("GOTO99un", [dict(objname="2099abc", prefix="SN")])
+        self.assertEqual(asked[0], {"internal_name": "GOTO99un", "internal_name_exact_match": "1"})
+        self.assertEqual((d.get("iau_name"), cds), ("SN 2099abc", ["GOTO99un", "SN 2099abc"]))
+        self.assertEqual(self.run_name("SN 11fe", [])[1], [])                 # ambiguous: nobody is asked
+
+
+class GrowingReply(Env):
+    def test_an_old_reply_of_a_live_object_is_asked_again(self):
+        import time, warnings
+        now, calls = time.time() / 86400 + 40587, []
+
+        def ask(url, params=None, check=None, *a, refresh=False, suffix="txt", **k):
+            calls.append(refresh)
+            if refresh and self.down:
+                raise Q.SourceDown("SIMULATED")
+            return self.body if not refresh else json.dumps({"detections": [{"mjd": now}], "new": 1}).encode()
+        path = Path(self.tmp.name) / "api.alerce.online" / (__import__("hashlib").sha1(f"{D.ALERCE}/objects/X/lightcurve".encode()).hexdigest() + ".json")
+        path.parent.mkdir()
+        for last, age, down, fresh in ((now - 12, 10, False, True), (now - 12, 0.1, False, False), (now - 900, 10, False, False), (now - 12, 10, True, False)):
+            self.body, self.down = json.dumps({"detections": [{"mjd": last}]}).encode(), down
+            path.write_bytes(self.body)
+            os.utime(path, (time.time() - age * 86400,) * 2)
+            with mock.patch.object(Q, "fetch", ask), warnings.catch_warnings(record=True) as said:
+                warnings.simplefilter("always")
+                self.assertEqual("new" in D.alerce_lightcurve("X"), fresh, (last, age, down))
+            self.assertEqual(len(said), int(down))
+
+    def test_an_empty_cone_is_asked_again_only_for_a_live_supernova(self):
+        import hashlib, time
+        p = {"ra": "10.000000", "dec": "5.000000", "radius": "2", "page_size": 20}
+        path = Path(self.tmp.name) / "api.alerce.online" / (hashlib.sha1(f"{D.ALERCE}/objects/?{urllib.parse.urlencode(p)}".encode()).hexdigest() + ".json")
+        path.parent.mkdir()
+        path.write_bytes(b'{"items": []}')
+        os.utime(path, (time.time() - 10 * 86400,) * 2)
+        with mock.patch.object(Q, "fetch", return_value=b'{"items": []}') as ask:
+            for live in (False, True):
+                D.alerce_objects(ra=10.0, dec=5.0, live=live)
+                self.assertEqual(ask.call_args.kwargs["refresh"], live)
+
+
 class Names(unittest.TestCase):
     def test_forms(self):
         self.assertEqual(D.parse_name("sn2014j")["iau"], "2014J")
@@ -77,6 +283,8 @@ class Names(unittest.TestCase):
         self.assertEqual(D.parse_name("2021aefx")["name"], "SN 2021aefx")
         self.assertEqual(D.parse_name("ztf18ABCDEFG")["name"], "ZTF18abcdefg")
         self.assertEqual(D.parse_name("ASASSN-14lp")["kind"], "asassn")
+        for typed, name in (("PS1-10jh", "PS1-10jh"), ("ps1 10jh", "PS1-10jh"), ("PS15cyi", "PS15cyi"), ("iptf13bvn", "iPTF13bvn"), ("PTF11kly", "PTF11kly")):
+            self.assertEqual(D.parse_name(typed)["name"], name)          # archives know these names in this form only
         self.assertEqual(D.parse_name("SN 11fe")["kind"], "ambiguous")
         self.assertEqual(D.parse_name("M101")["kind"], "other")
 
@@ -458,7 +666,7 @@ class Spectra(Env):
         import io
         urls = [f"{D.TNS}/synthetic/{i}/spectrum.fits" for i in range(2)]
         with mock.patch.object(D, "tns_ready", return_value=True), mock.patch.object(D, "_tns_agent", return_value="SYNTHETIC"), \
-                mock.patch.object(D, "_tns_wait"), mock.patch.object(D, "_tns_next", [0.0]), \
+                mock.patch.object(D, "_tns_wait"), mock.patch.object(Q, "shared_until"), \
                 mock.patch("urllib.request.urlopen", side_effect=[io.BytesIO(b"SYNTHETIC A"), io.BytesIO(b"SYNTHETIC B")]) as read:
             a, b = [D.tns_file(url) for url in urls]
             self.assertEqual((a[0], b[0]), (b"SYNTHETIC A", b"SYNTHETIC B"))
@@ -469,7 +677,7 @@ class Spectra(Env):
     def test_error_responses_are_not_saved_as_tns_spectra(self):
         import io
         with mock.patch.object(D, "tns_ready", return_value=True), mock.patch.object(D, "_tns_agent", return_value="SYNTHETIC"), \
-                mock.patch.object(D, "_tns_wait"), mock.patch.object(D, "_tns_next", [0.0]), \
+                mock.patch.object(D, "_tns_wait"), mock.patch.object(Q, "shared_until"), \
                 mock.patch("urllib.request.urlopen", side_effect=[io.BytesIO(b""), io.BytesIO(b'{"error":"SYNTHETIC"}')]):
             for _ in range(2):
                 with self.assertRaises(Q.SourceDown):
@@ -855,6 +1063,7 @@ class LightCurve(Env):
     def test_a_cone_cannot_assign_a_light_curve_from_another_event(self):
         items = [dict(oid=f"ZTF99aaaaaa{x}", meanra=10.0 + i / 3600, meandec=5.) for i, x in enumerate("ab")]
         with mock.patch.object(D, "alerce_objects", return_value=items) as cone, mock.patch.object(D, "alerce_lightcurve", return_value={}) as alerts, \
+                mock.patch.object(D, "rubin_objects", return_value=[]), \
                 mock.patch.object(D, "alerce_class", return_value=[]):
             for name in ("SN 2009A", "SN 2099A"):  # SYNTHETIC: before alerts, then two distinct IDs next to one another
                 d = D.Dossier("SYNTHETIC")
@@ -869,10 +1078,20 @@ class LightCurve(Env):
         obj = dict(oid="ZTF99aaaaaaa", meanra=10., meandec=5.)
         for reply, want in ((Q.SourceDown("timeout after 404 ms"), D.FAILED), (Q.SourceDown("HTTP Error 404: Not Found"), D.NONE), ({}, D.NONE)):
             with mock.patch.object(D, "alerce_objects", return_value=[obj]), mock.patch.object(D, "alerce_lightcurve", side_effect=[reply]), \
+                    mock.patch.object(D, "rubin_objects", return_value=[]), \
                     mock.patch.object(D, "alerce_class", return_value=[]):
                 d = D.Dossier("SYNTHETIC")
                 D._lightcurve(d, "", 10., 5., 0.03, 0.05, None, None, ("salt3", None), False)
                 self.assertEqual(d.status("lightcurve"), want)
+
+    def test_a_peak_known_to_no_better_than_half_a_magnitude_is_not_a_peak(self):
+        from sncandler import lcparams as LP
+        p = LP.peak(np.arange(6.), np.arange(6.) + 1, np.ones(6), 0.03, zp=25.0)
+        p.update(reason="nonpositive_draws_at_15", bracketed=True, t_max_mjd=59000.0, t_max_err=10.0, peak_mag=15.3, peak_mag_err=1.9, dm15=np.nan, dm15_err=np.nan)
+        with mock.patch.object(LP, "peak", return_value=p):
+            d, r = self.step(curve())
+        self.assertFalse({"peak_mag_ztfg", "t_max_ztfg"} & set(r))
+        self.assertEqual(r["peak_mag_ztfg_rejected"], 15.3)
 
     def test_a_value_that_is_not_usable_is_not_under_its_own_key(self):
         d, r = self.step(curve())

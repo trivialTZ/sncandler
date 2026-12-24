@@ -73,6 +73,7 @@ import numpy as np
 import pandas as pd
 
 from . import query
+from ._arrays import floats
 
 IBE = "https://irsa.ipac.caltech.edu/ibe"
 HOST = "irsa.ipac.caltech.edu"
@@ -303,7 +304,7 @@ def placed(psf, x, y, shape, order=5):
 
 def robust_sigma(data, min_pix=50):
     """1.4826 x MAD of the finite pixels; nan below min_pix."""
-    v = np.asarray(data, float)
+    v = floats(data)
     v = v[np.isfinite(v)]
     return 1.4826 * float(np.median(np.abs(v - np.median(v)))) if v.size >= min_pix else np.nan
 
@@ -312,7 +313,7 @@ def _noise_values(data, flat=0.2, gap=10.0):
     """The finite pixels without a fill value that holds a large share of them.  The MAD of a cut-out that is half fill is the
     distance between fill and sky, and nothing would look like fill any more.  Two populations: an empty interval wider than
     `gap` spreads between the 2 % and 98 % quantiles, one side flatter than flat x the other's spread: that side is fill."""
-    v = np.asarray(data, float)
+    v = floats(data)
     v = np.sort(v[np.isfinite(v)])
     for _ in range(3):                                          # more than one fill value
         lo, hi = int(0.02 * v.size), int(0.98 * v.size)
@@ -335,6 +336,7 @@ def mask_edges(data, nsig=20.0, grow=2, fill=True, min_fill=4, flat=0.2):
     negative residuals (over-subtracted cores) are kept.  sigma is that of the pixels that are not fill, so a cut-out that is
     mostly fill (a position beside an uncovered area) is masked too."""
     from scipy.ndimage import binary_dilation, label
+    data = floats(data)
     s = robust_sigma(_noise_values(data, flat), min_pix=10)
     if not np.isfinite(s):
         return data
@@ -374,6 +376,7 @@ def fit_psf(data, psf, xy, others_xy=(), sigma=None, gain=None, poisson=True, ps
     chi2dof_max: the same if the PSF model were wrong by PSF_ERR_MAX.  pixel_shift: the largest change of the target's flux when one
     pixel is left out, in flux errors (psf_err at least PSF_ERR).  masked: share of the target PSF's weight on NaN pixels.
     psf_err=0, order=3 give the fluxes and errors of version 0.8.0."""
+    data = floats(data)
     sig = robust_sigma(data) if sigma is None else float(sigma)
     m0 = placed(psf, xy[0], xy[1], data.shape, order)
     if m0 is None or not np.isfinite(sig) or sig <= 0 or (poisson and gain is not None and not 0 < gain < np.inf):
@@ -466,7 +469,7 @@ def psf_flux(data, header, psf, ra, dec, others=(), zp=30.0, sigma=None, gain=No
     out = dict(flux=np.nan, flux_err=np.nan, flux_dn=np.nan, err_dn=np.nan, chi2dof=np.nan, masked=np.nan, x=np.nan, y=np.nan,
                sigma_pix=np.nan, gain=np.nan, magzp=np.nan, zp=zp, quality="", others_flux=[], flux_err_stat=np.nan, usable=False,
                ap_ratio=np.nan, ap_ratio_err=np.nan)
-    d = mask_edges(np.asarray(data, float), fill=fill) if edges else np.asarray(data, float)
+    d = mask_edges(data, fill=fill) if edges else floats(data)
     x, y = pixel(header, ra, dec)
     g = float(header.get("GAIN", 6.2)) if gain is None else float(gain)
     oxy = []
@@ -511,7 +514,7 @@ def centroid(images, ra, dec, half_arcsec=1.6, step_arcsec=0.1, fine_arcsec=0.02
     ims = []
     for im in images:
         D, H, P = (im["data"], im["header"], im["psf"]) if isinstance(im, dict) else im
-        D = mask_edges(np.asarray(D, float))
+        D = mask_edges(D)
         x, y = pixel(H, ra, dec)
         f = fit_psf(D, P, (x, y), poisson=False, psf_err=0.0, order=order)
         if f is None or not f["amp"][0] / np.sqrt(f["cov"][0, 0]) >= min_snr:
@@ -773,9 +776,9 @@ def inject(data, psf, x, y, flux, gain=None, rng=None, order=5):
         raise ValueError("injection footprint leaves the image")
     src = flux * m
     if gain is None or rng is None:
-        return np.asarray(data, float) + src
+        return floats(data) + src
     noise = rng.normal(0, 1, np.shape(data)) * np.sqrt(np.clip(src, 0, None) / gain)
-    return np.asarray(data, float) + src + np.where(m > 0, noise, 0.0)
+    return floats(data) + src + np.where(m > 0, noise, 0.0)
 
 
 def recover(images, sites, fluxes, rng=None, zp=30.0, others=(), keep=("mjd", "band", "filefracday", "field", "ccdid", "qid", "seeing"),
@@ -806,7 +809,7 @@ def recover(images, sites, fluxes, rng=None, zp=30.0, others=(), keep=("mjd", "b
             if m0["quality"] == "off image" or not np.isfinite(k):
                 continue
             for f in np.atleast_1d(fluxes):
-                Dj = inject(mask_edges(np.asarray(D, float)), P, m0["x"], m0["y"], f / k, g, rng, order)
+                Dj = inject(mask_edges(D), P, m0["x"], m0["y"], f / k, g, rng, order)
                 m1 = psf_flux(Dj, H, P, s.ra, s.dec, others=others, zp=zp, edges=False, psf_err=0.0, order=order)
                 rows.append(base | dict(flux_inj=float(f), flux_rec=m1["flux"], flux_err=m1["flux_err"], chi2dof=m1["chi2dof"],
                                         masked=m1["masked"], quality=m1["quality"], usable=m1["usable"],
@@ -849,7 +852,7 @@ def host_light(ref, header, ra, dec, fwhm_arcsec=2.0, sky=None):
     the host fills the cut-out), default the header GLOBMED (median of the whole reference quadrant: reference images keep
     their sky), else 'border'.  No Milky Way extinction correction.
     """
-    R = np.asarray(ref, float)
+    R = floats(ref)
     if sky is None:
         sky = float(header["GLOBMED"]) if "GLOBMED" in header else "border"
     if isinstance(sky, str):
@@ -889,7 +892,7 @@ def blank_sites(ref, header, n=4, avoid=(), min_sep_arcsec=6.0, margin_pix=14, n
     from astropy.wcs import WCS
     from scipy.ndimage import gaussian_filter, maximum_filter
     from .sky import separation
-    R = np.asarray(ref, float)
+    R = floats(ref)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         w = WCS(header).celestial

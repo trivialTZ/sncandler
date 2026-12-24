@@ -57,6 +57,14 @@ class Photometry(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "PSF"):
                 Z.placed(img, 20, 20, (41, 41))
 
+    def test_a_masked_array_is_the_same_as_missing_pixels(self):
+        d = 2000.0 * gpix((41, 41), 20.2, 19.9, 1.1) + np.random.default_rng(4).normal(0, 5, (41, 41))
+        bad = np.zeros(d.shape, bool)
+        bad[22:24, 20:22] = True
+        a, b = (Z.fit_psf(x, stamp(), (20.2, 19.9), gain=6.2) for x in (np.ma.array(np.where(bad, 1e5, d), mask=bad), np.where(bad, np.nan, d)))
+        self.assertEqual((a["amp"][0], a["masked"]), (b["amp"][0], b["masked"]))
+        self.assertLess(abs(a["amp"][0] - 2000.0), 5 * np.sqrt(a["cov"][0, 0]))
+
     def test_flux_unbiased_and_errors_right(self):
         """SYNTHETIC: 400 sources of 2000 DN, sky noise 5 DN, Poisson with gain 6.2, random sub-pixel positions."""
         rng, P, sig, g, F = np.random.default_rng(1), stamp(), 5.0, 6.2, 2000.0

@@ -252,6 +252,18 @@ class LineGaps(unittest.TestCase):
             self.assertTrue(np.isnan(m["log_sfr_ha_ap"]) and np.isnan(m["log_sfr_ha_ap_unclipped"]))
             self.assertTrue(np.isfinite(m["log_n2ha"]))
 
+    def test_a_broad_line_is_named(self):
+        """SYNTHETIC broad-line AGN: Halpha of sigma 2500 km/s under narrow lines.  The fluxes were off by a factor of 2 and more without a word."""
+        t = line_spectrum(dict(Halpha=100.0, NII6584=30.0, Hbeta=30.0, OIII5007=30.0), 0.05, 4500.0, 7600.0, cont=10.0, noise=0.3)
+        quiet = HS.measure([t], z=0.05, z_cmb=0.05, ebv_mw=0.0, method="local", populations=False).iloc[0]
+        self.assertNotIn("line_profile", [f["code"] for f in quiet["flags"]])
+        w = t["wave_vac"].to_numpy(float)
+        mu = float(H.air_to_vac(H.LAM["Halpha"])) * 1.05
+        t["flux"] += 2000.0 * H._gauss_pix(*H._edges(w), mu, mu * 2500.0 / H.C_KMS)
+        m = HS.measure([t], z=0.05, z_cmb=0.05, ebv_mw=0.0, method="local", populations=False).iloc[0]
+        self.assertEqual({f["what"] for f in m["flags"] if f["code"] == "line_profile"}, {"lines", "ew_ha", "log_n2ha", "ebv_balmer"})
+        self.assertIn(m["f_Halpha_flag"], ("check", "bad"))
+
     def test_unusable_or_absent_redshift(self):
         t = line_spectrum({}, 0.03, 4700., 7300.)
         for z, ok in ((None, True), (np.nan, True), ("unknown", True), (0.03, False), (0.03, "False")):

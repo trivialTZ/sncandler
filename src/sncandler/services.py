@@ -1482,13 +1482,13 @@ def tns_object(name, spectra=True, refresh=False, dry_run=False):
 
 
 def tns_search(name=None, ra=None, dec=None, radius=5.0, internal=None, refresh=False, dry_run=False):
-    """TNS get/search by designation, survey name (internal=...) or cone (ra, dec in deg, radius in arcsec) ->
+    """TNS get/search by designation, survey name (internal=..., the whole name: dossier.tns_internal) or cone (ra, dec in deg, radius in arcsec) ->
     DataFrame(objname, prefix, objid).  An empty table means TNS answered 'nothing' at .attrs['asked_utc'], at most a day
     ago; an answer with objects is cached for good (refresh=True asks again).  A failure raises SourceDown."""
     if ra is not None:
         data = {"ra": f"{float(ra):.6f}", "dec": f"{float(dec):+.6f}", "radius": f"{float(radius):g}", "units": "arcsec"}
     elif internal:
-        data = {"internal_name": str(internal).strip()}
+        data = _dossier().tns_internal(internal)
     elif name:
         data = {"objname": _iau(name)}
     else:

@@ -141,6 +141,25 @@ class Body(Env):
         frac = .5 * np.log(10) * np.sqrt(.20**2 - .16**2 + .08**2 + .075**2)
         self.assertAlmostEqual(d.err("v_esc_re") / d.get("v_esc_re"), frac, delta=.005)
 
+    def test_a_photometric_redshift_far_away_moves_sizes_less_than_luminosities(self):
+        """At z 1 the angular scale is nearly flat in z; ln M/R follows D_L^2 / D_A.  Compared with the same quantities at z +- its error."""
+        from sncandler import sky
+        z, e, C = 1.0, 0.06, sky.COSMO
+        d = D.Dossier("SYNTHETIC")
+        d.put("z", z, e, "", "SYNTHETIC")
+        d.put("host_logm", 10.5, .15, "log10 Msun")
+        d.put("host_sep_arcsec", 2., 0.0, "arcsec")
+        lum = np.log(C.luminosity_mpc(z + e) / C.luminosity_mpc(z - e)) / 2
+        size = np.log(C.kpc_per_arcsec(z + e) / C.kpc_per_arcsec(z - e)) / 2
+        d.extra["host_fit"] = dict(dist_dex_in_mass=2 * lum / np.log(10))
+        HC._site(d, found_host(), TRACTOR, None, 10., 20.001, z, z, .0, "standard")
+        self.assertAlmostEqual(d.err("host_sep_kpc") / d.get("host_sep_kpc"), size, delta=.002)          # sigma_z / z would be .060, right is .015
+        rest = np.sqrt((np.log(10) * .15) ** 2 - (2 * lum) ** 2)
+        self.assertAlmostEqual(d.err("v_esc_re") / d.get("v_esc_re"), .5 * np.sqrt(rest ** 2 + (2 * lum - size) ** 2 + (np.log(10) * .075) ** 2), delta=.004)
+        self.assertAlmostEqual(HC._sfr_error(D.Dossier("SYNTHETIC"), 0.0, .01)[0], 2 * .001 / .01 / np.log(10), delta=.002)
+        d.extra.clear()
+        self.assertAlmostEqual(HC._sfr_error(d, 0.0, z)[0], 2 * lum / np.log(10), delta=.001)
+
     def test_input_redshift_uncertainty_reaches_flow_rates_and_sizes(self):
         def one(z_err):
             d = D.Dossier("SYNTHETIC")
@@ -437,7 +456,7 @@ class Spectra(Env):
         self.assertAlmostEqual(sky.COSMO.luminosity_mpc(zdist, .03), 25., places=6)
         self.assertEqual(fib.call_args.args[-1], zdist)
 
-    def run_spectra(self, z=0.030):
+    def run_spectra(self, z=0.030, z_err=0.0002):
         s, m = spec_rows()
         seen = {}
 
@@ -452,8 +471,14 @@ class Spectra(Env):
         with mock.patch.object(HSP, "search", mock.Mock(return_value=s)), mock.patch.object(HSP, "fetch", mock.Mock(return_value=tab)) as fetch, \
                 mock.patch.object(HSP, "measure", mock.Mock(return_value=m)) as meas, mock.patch.object(HSP, "combine", combine), \
                 mock.patch.object(HC, "_fibre", mock.Mock()) as fib:
-            HC.spectra(d, HC.given_host(10.0, 20.0), 10.001, 20.0005, z, z, 0.02, z_err=0.0002)
+            HC.spectra(d, HC.given_host(10.0, 20.0), 10.001, 20.0005, z, z, 0.02, z_err=z_err)
         return d, seen, fetch, meas, fib
+
+    def test_photometric_redshift_keeps_or_refuses_spectra(self):
+        self.assertEqual(self.run_spectra(0.10, z_err=0.03)[1]["used"], ["SDSS"])       # 0.07 away, 2.3 sigma: may be the galaxy
+        d, seen = self.run_spectra(0.12, z_err=0.05)[:2]                             # both 0.03 and 0.21 are possible: neither is taken
+        self.assertNotIn("used", seen)
+        self.assertTrue(any("too uncertain to choose" in n for n in d.notes))
 
     def test_lists_measures_combines(self):
         d, seen, fetch, meas, fib = self.run_spectra()

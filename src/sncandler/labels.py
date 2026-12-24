@@ -3,6 +3,7 @@
     family("SN Ia-91bg-like")  -> '91bg'          family("Computed-Ia") -> None (machine-made: no label)
     merge(["SN Ia", "91bg"], sources=["TNS", "ZTF DR2"], names=["2019abc", "ZTF19aaaaaaa"], sn_names=["SN 2019abc"])
     compare(dr2_labels, tns_labels, names=("ZTF DR2", "TNS"))      # agreement table and the disagreements
+    merge("SN Ia", prob={"ALeRCE": {"SNIa": 0.91, "SNII": 0.09}})  # P(Ia) of a broker beside the spectroscopic type
 
 Families (FAMILIES):
   normal   plain 'SN Ia' (subtype not given) and explicit normals ('norm', 'Ia-norm', 04gs-like)
@@ -21,7 +22,7 @@ REMOVE = the families that leave a clean SN Ia sample (any such label removes th
 stays, flagged).  A label counts for a supernova only through a designation or a documented alias whose year agrees with
 the supernova's (+-1 year), never through position alone: one galaxy hosts several transients, and a catalogue printed
 an IAU-style name TNS gives to another object 0.1 deg away.  Photometric classifications are kept apart and never decide.
-Checked: every TNS (55) and WISeREP (73) type and every ZTF DR2 subtype maps.  Common spellings of papers and telegrams are read too:
+Checked: every TNS (55) and WISeREP (73) type and every ZTF DR2 subtype maps, and the classes of ALeRCE's ZTF and Rubin classifiers (2026-12-24).  Common spellings of papers and telegrams are read too:
 'Type II', 'SN-II', 'SN Type Ib/c', 'CCSN', 'core-collapse', 'non-Ia', 'type Ia supernova'.
 """
 from __future__ import annotations
@@ -36,7 +37,10 @@ REMOVE = frozenset({"91bg", "Iax", "03fg", "CSM", "pec", "non-Ia"})
 IA = frozenset({"normal", "91T", "91bg", "Iax", "03fg", "CSM", "pec"})
 _NONIA = re.compile(r"^(sn ?)?(ii|ib|ic|ie|slsn|tde|cv|agn|nova|galaxy|varstar|qso|m dwarf|impostor|lbv|frb|ilrt|lrn|kilonova|fbot|afterglow|"
                     r"light-echo|light echo|wr|gap|blazar|wd\b|std-spec|other\b|i-faint|i-rapid|sn i-faint|sn i-rapid|"
-                    r"cc\b|ccsn|core[- ]?collapse|non[- ]?(sn ?)?ia\b|not (an? )?(sn ?)?(type )?ia\b|pisn|pair[- ]instability|dwarf nova|seyfert)")
+                    r"cc\b|ccsn|sncc|sesn|core[- ]?collapse|non[- ]?(sn ?)?ia\b|not (an? )?(sn ?)?(type )?ia\b|pisn|pair[- ]instability|dwarf nova|seyfert|"
+                    # classes that alert brokers and the simulated Rubin challenges use
+                    r"kn\b|kn_|yso|lpv|microlens|ulens|asteroid|satellite|bogus|vs\b|rscvn|rs cvn|rr ?l(yrae|ab|c)?\b|cep(heid)?\b|e[ab](/e[bw])?\b|dsct|d-sct|"
+                    r"periodic|mdwarf|m-dwarf|ilot|cart\b|stochastic)")
 _NONE = {"", "nan", "-", "--", "none", "(na)", "na", "n/a", "unclassified", "candidate", "na/unknown", "unknown", "unclear", "null"}
 _UNC = {"sn", "sne", "supernova", "sn i", "i", "sn?", "sn*", "sn ia?", "ia?", "snia?", "sn i?", "ia-?", "sn ia-?", "sn ia*", "ia*"}      # Ia*: 'probable Ia' of some surveys
 _PHOT = re.compile(r"\s*\(?\bphot(?:ometric)?\)?\s*$", re.I)
@@ -95,9 +99,9 @@ def _family(label, plain):
         return "91T"
     if re.search(r"pec|02es|00cx|18byg|19yvq|06gz", t):
         return "pec"
-    if re.search(r"norm|04gs", t):
+    if re.search(r"norm|04gs", t) and not re.search(r"\b(ab|sub[- ]?|non[- ]?|not (an? )?)norm", t):
         return "normal"
-    if re.fullmatch(r"(sn ia|ia|snia|snia-cosmo|snia-cosmo/\w*|snia/\w*)", t):
+    if re.fullmatch(r"(sn ia|ia|snia|snia-cosmo|snia-cosmo/\w*|snia/(?!sn|sl|i|1)\w*|snia-salt\d)", t):
         return plain
     if "?" in t and re.search(r"\bia\b", t):
         return "unknown"
@@ -153,13 +157,47 @@ def _mjd_year(mjd):
     return set() if pd.isna(date) else {date.year}
 
 
-def merge(labels, sources=None, names=None, match=None, kinds=None, mjd=None, sn_names=(), sn_mjd=None, prefer=(), window_days=120.0):
+def p_ia(prob):
+    """P(type Ia) from what a classifier gives: a number, {class: probability}, or {classifier: {class: probability}} with the preferred one first.
+    Returns dict(p_ia, p_ia_max, p_ia_all, p_ia_note).
+
+    p_ia is the sum over the classes that stay in a clean sample (families normal and 91T; 91bg-like, Iax and the others of REMOVE count
+    against it).  A classifier that knows only 'SN' has none (nan): its undivided share is in p_ia_max, the highest value that P(Ia) can have.
+    Several classifiers are not averaged, for they read the same light curve: p_ia is the first one's that has a value, p_ia_all holds each.
+    Nothing is rescaled when the classes listed do not add up to 1 (the note says so), and nobody has calibrated these numbers on your sample."""
+    def number(v):
+        v = float(v) if v is not None and not pd.isna(v) else float("nan")
+        if v == v and not 0 <= v <= 1:
+            raise ValueError(f"a probability must lie between 0 and 1, got {v:g}")
+        return v
+
+    def one(q):
+        if not isinstance(q, dict):
+            return number(q), number(q), ""
+        fam = [(family(k), number(v)) for k, v in q.items()]
+        fam = [(f, v) for f, v in fam if v == v]
+        good, undivided, total = (float(sum(v for f, v in fam if test(f))) for test in (lambda f: f in IA - REMOVE, lambda f: f in (None, "unknown"), lambda f: True))
+        note = [f"the classes listed add up to {total:.2f}"] if fam and abs(total - 1) > 0.02 else []
+        if not any(f in IA for f, _ in fam):
+            return float("nan"), undivided if fam else float("nan"), "; ".join(["no class of type Ia"] + note)
+        return min(good, 1.0), min(good + undivided, 1.0), "; ".join(note)
+
+    many = isinstance(prob, dict) and any(isinstance(v, dict) for v in prob.values())
+    got = {k: one(v) for k, v in prob.items()} if many else {"classifier": one(prob)}
+    value, top, _ = next((v for v in got.values() if v[0] == v[0]), next(iter(got.values())))
+    return dict(p_ia=value, p_ia_max=top, p_ia_all={k: v[0] for k, v in got.items()},
+                p_ia_note="; ".join(f"{k}: {v[2]}" if many else v[2] for k, v in got.items() if v[2]))
+
+
+def merge(labels, sources=None, names=None, match=None, kinds=None, mjd=None, sn_names=(), sn_mjd=None, prefer=(), window_days=120.0, *, prob=None):
     """Labels of one supernova from several sources -> one answer with the reason.
 
     labels   the label strings; sources, names (the record's own designation that matched), match ('name', 'alias' or
              'position'), kinds ('spec' or 'phot') and mjd (the record's date) are lists of the same length or None.
     sn_names every designation of the supernova (IAU name, survey names); sn_mjd its date (peak or discovery).
     prefer   sources whose labels decide when they give one (e.g. a survey's own expert typing); the rest is kept beside.
+    prob     class probabilities of light-curve classifiers (alert brokers), see p_ia().  They add the keys p_ia, p_ia_max, p_ia_all and p_ia_note and
+             change nothing else: a probability never becomes a type, removes no supernova and is not raised to 1 by a spectrum.
     Rules: a 'position' record never gives a label; a name / alias record counts if its year agrees with the supernova's
     within 1 year; where either side has no year, the dates must agree within window_days; with neither, it counts
     (said so).  Photometric labels (kinds='phot' or a phot/photometric suffix) are listed apart.
@@ -230,7 +268,7 @@ def merge(labels, sources=None, names=None, match=None, kinds=None, mjd=None, sn
     why += ["beside, as " + "; ".join(f"{r['source']} says {r['family']}" for r in beside)] if beside else []
     why = "; ".join(why)
     verdict = {None: "no label", "conflict": "conflict between " + " and ".join(sorted(info)), "unknown": "only uncertain labels" if any(r["read"] for r in used) else "label not recognised"}.get(fam, fam)
-    return dict(family=fam, remove=remove, flag_91T="91T" in fams, conflict=fam == "conflict", subtype_given=bool(sub),
+    return (p_ia(prob) if prob is not None else {}) | dict(family=fam, remove=remove, flag_91T="91T" in fams, conflict=fam == "conflict", subtype_given=bool(sub),
                 reason=f"{verdict}{' -> removed' if remove else ''}: {why or 'nothing usable'}", used=used, ignored=ignored, photometric=phot, beside=beside,
                 unread=[r["label"] for r in used + beside + phot + ignored if not r["read"]])
 

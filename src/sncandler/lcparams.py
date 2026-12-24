@@ -175,7 +175,8 @@ def peak(mjd, flux, err, z_hel=0.0, t_ref=None, deltas=(15.0,), window=(-20.0, 5
     diagonal replaces err and its submatrix within the rest-frame window is used in the GP.
     Returns a dict: t_max_mjd, t_max_err (observer days), peak_flux, peak_mag (if zp), dm<d> and dm<d>_err, peak_snr,
     bracketed, ok, reason ('' or ';'-joined: lt3_points_in_window, gp_fit_failed, max_at_window_edge,
-    no_snr5_within_3d_of_tmax, no_point_in_p10_p20, lt3_points_in_m10_p25, nonpositive_flux_at_<d>,
+    no_snr5_within_3d_of_tmax, no_point_in_p10_p20, lt3_points_in_m10_p25, peak_not_constrained (error of the peak above
+    0.5 mag), nonpositive_flux_at_<d>,
     nonpositive_draws_at_<d> when the decline has no finite upper 84th percentile). Values are the
     mean-curve ones; errors are half the 16-84 % range of the draws (each draw has its own maximum within +-10 d).
     """
@@ -234,6 +235,8 @@ def peak(mjd, flux, err, z_hel=0.0, t_ref=None, deltas=(15.0,), window=(-20.0, 5
         if np.isfinite(o[f"dm{dd:g}"]) and not np.isfinite(o[f"dm{dd:g}_err"]):
             why.append(f"nonpositive_draws_at_{dd:g}")
     sd = float(np.std(fp))
+    if fpk > 0 and LN10 * sd / fpk > 0.5:                    # the curve through a gap can swing magnitudes above the points
+        why.append("peak_not_constrained")
     o.update(t_max_mjd=t_ref + tm * (1 + z_hel), t_max_err=_q(tg[rows[0, j]]) * (1 + z_hel), peak_flux=fpk, peak_snr=fpk / sd if sd > 0 else np.inf,
              bracketed=bool(np.any((d >= -10) & (d <= -1)) and np.any((d >= 1) & (d <= 10))), ok=not why, reason=";".join(why))
     if zp is not None and fpk > 0:

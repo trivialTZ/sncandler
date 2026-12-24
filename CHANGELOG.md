@@ -2,6 +2,70 @@
 
 All notable changes to **`sncandler`** (formerly `sniakit`) are documented in this file.
 
+## [0.11.0] - 2026-12-24
+
+For the Rubin and Roman era: photometric redshifts and types, uncertain hosts, near-infrared bands, and what all of it does to w0 and wa. Start with [Rubin and Roman](docs/rubin-roman.md). Every module was also checked again. The first list says which results can change and how to see whether yours are affected.
+
+### Results that can change
+
+- **SALT fits with `salt3-nir`, and rarely `salt3`, could lose all their data.** Where the model error of a SALT3 surface interpolates below zero, sncosmo gives that point an error 1e12 times its flux. The fit then had chi2 = 0 and often `quality` `ok` at arbitrary parameters: 38 to 88 % of SYNTHETIC LSST and Roman curves, 53 of 178 REAL DES curves with `salt3-nir`. Repeat every `salt3-nir` fit. With the default `salt3`, 1,014 of 1,016 REAL ZTF and DES fits are unchanged.
+- **SALT errors with many visits per night.** All visits of a night in one filter share one SALT model error. Errors of x1 came out up to 3 times too small in deep fields. For ZTF DR2 they grow by 5 % in the median. Curves with one visit per night do not change; `night=0` gives the old errors. `few_points`, `min_points` and the coverage rule count nights, not visits.
+- **The date of maximum found without `t0`** no longer comes from a few bad images years away from the supernova.
+- **`fit_tripp(groups=..., c_window=...)`**: beta was 2 to 5 % too large with many surveys of 5 to 10 supernovae and a colour window. Fits without `groups` or without a window do not change.
+- **Hosts of supernovae with a photometric redshift** (error above 0.02). A host spectrum within 3 errors no longer speaks against its galaxy, and the catalogue vote and the review of nearby galaxies allow for the error. Host lists use rules revision 7 and are decided again from the saved replies. The 779 published hosts give the same 752 matches.
+- **Two votes on two galaxies within 5″** and no agreeing spectrum: the galaxy with more light at the supernova is named, not the brighter one.
+- **`hostsed.fit`**: `dust="auto"` frees the ultraviolet slope for every band seen below rest 0.3 µm, not only for GALEX. Of 446 SDSS galaxies 27 change, by −0.02 dex in the median and 24 of them by less than their error; such fits take five to six times as long. Grades above z 0.5 no longer rest on local rules: up to 43 % of good fits were graded `bad` at z 1.2 to 2.4. `young_light` rises with the main sequence. Intergalactic hydrogen dims the bluest bands (LSST u by 15 % at z 2.5).
+- **Masses from optical bands alone are too high above z 0.5**, by 0.24 dex at z 0.95 and 0.46 at 2.2 (REAL COSMOS2020 galaxies). The number does not change. The flag `no_red_band` marks them, and their systematic error is larger.
+- **Local fluxes.** `measure.local_flux` and `imphot.gaussian_kernel` hardly blurred when two bands differed by 2 to 8 % in seeing. Colours in small apertures were off by up to 0.06 mag, more in Roman pixels.
+- **`morph` sizes and fluxes.** The mask of other sources also took noise peaks of the sky. SYNTHETIC galaxies came out 4 % too bright at a signal-to-noise ratio of 50; 40 REAL galaxies change by 0.5 %.
+- **Host spectra beyond 9090 Å**: too much Milky Way dust was removed, 2.6 % at 1.035 µm for E(B−V) = 0.1. **Emission lines at a resolution below about 200** lost up to 73 % of their flux.
+- **`snspec.read_spectrum`** converts fluxes in Jy and reads the errors and vacuum wavelengths of such files (JWST). They were read as flux per ångström.
+- **Position errors from ALeRCE** for objects of the newer ZTF pipeline were read in degrees (62″ instead of 0.04″). 0.15″ of astrometric error is now added.
+- **Survey names on TNS** are searched as whole names. PS15cy returned another supernova, PS15cyi. Check cards made from a short survey name.
+- **Sizes in kpc and Hα star-formation rates with a photometric redshift** have errors from the distance formula. At z = 1 the error of a size was four times too large.
+- **Ids that arrive as floating-point numbers of 2^53 or more are refused** in `samples` and `find_hosts`: neighbouring 64-bit ids had become one supernova. Right ascension written −180 to 180 is read.
+- `measure.load_filter` reads the wavelength unit of the file; files in nm were taken as Å. `hostparams.p_passive_colour` gives nan outside z 0.1–0.45. `imphot.noise_factor` filters with 10 r: errors of small apertures rise by 1 to 10 % where pixels are correlated.
+- `dustlaw.cost_by_refit`: above z of about 0.2 the cost of dust came out too high, 6.3 instead of 4.6 for DES griz at z = 0.6. Pass `modelcov=True`; the default warns above z = 0.1.
+
+### Added: supernovae
+
+- `lightcurves.read_lsst` reads alert packets, ALeRCE and Fink replies, DP1 and DP2 tables, and always returns the difference flux. `dp2_ab` applies the published offsets. `sncandler sn LSST-AP-DO-<18 digits>` finds a Rubin object and its public light curve; Rubin fluxes join the ZTF alerts.
+- `lightcurves.lsst_bands` and `roman_bands` register the official passbands, Roman per detector. `fit_salt` names the curves it used and warns when sncosmo still holds the LSST curves of 2016.
+- `lightcurves.fit_salt_photoz`: the redshift free under a prior, with the covariance of (z, mB, x1, c). `salt_z_response`: d(mB, x1, c)/dz and the redshift the light curve prefers.
+- `lightcurves.template_light`: supernova light in the reference image, and its bias. `fit_salt(faint=True)` and `fit_salt(rest_wave=...)`.
+- `labels.p_ia` and `labels.merge(prob=...)`: a classifier's P(Ia) beside the types. It never becomes a type.
+
+### Added: hosts
+
+- `hosts.decide_many` with `candidates_from_lsst`, `candidates_from_euclid` and `candidates_from_profiles`: hosts of many supernovae from one deep catalogue, without network. `query.euclid` and `--euclid` ask Euclid DR1.
+- `hosts.candidate_table`, `hostcard.candidate_masses` and `hosts.alternatives`: every galaxy that may be the host, with its mass and probability, for `popfit.fit(alt=...)`.
+- `hostsed.fit_pz` for a redshift distribution, `pz_from_quantiles`; LSST, Euclid and Roman bands, `lsst_measurements`, `euclid_measurements`, `add_band`.
+- `hostsed.same_footing`: do the masses of a sample mean the same at every redshift? `measure.local_dilution`: how local is a local measurement?
+- `--photo-z` for `sn` and `host`: without any other redshift the photometric one of a firm host is used, under keys of its own. `--workers` for lists.
+
+### Added: population and cosmology
+
+- `popfit.fit(alt=...)` averages every supernova over several redshifts and hosts. `redshift_alternatives`, `merge_alternatives`.
+- `popfit.fit(host_basis=...)`: a step, a line with bends, a slope that changes with redshift, or your own function; `compare_shapes`. `selection_from_depth`: one magnitude limit per supernova from limits in observed bands.
+- `popfit.photoz_alternatives`: the host mass, and the mass function of the hosts, at every redshift. A mass computed at the photometric redshift otherwise makes a grey step of 0.014 to 0.019 mag from nothing (SYNTHETIC). `popfit` notes when it was left out.
+- `lightcurves.salt_redshift_scan`: how likely a light curve is at every redshift, for `scan=` in both functions. From SYNTHETIC LSST light curves with photometric redshifts, a step of 0.040 comes out as 0.043 ± 0.002 with it, and as −0.008 or 0.014 with one redshift and error per light curve.
+- `popfit.fit(p_ia=...)` or `other=True`: a second population of supernovae that are not type Ia, through the same selection. Every supernova gets a probability. On SYNTHETIC samples with 2 % and 6 % of other types in two kinds of host the grey step is off by 0.001 mag instead of 0.039.
+- `popfit.fit(fit_errors="all")` fits one factor for the stated light-curve errors. `templates=` and `template_prior=` carry calibration errors into all results; `distance_templates` frees the distance scale in redshift.
+- `popfit.fit(n_jobs=...)`: 100,000 supernovae take 80 s on eight cores. An x1 window at 2.1 to 2.5 standard deviations, such as |x1| < 3, no longer makes the fit 25 times slower; the dust amount moves by up to 0.05 of its error in samples of 3,000.
+- `fit_tripp`, `tripp_by_group`, `tripp_leave_one_out` and `compare.cv_eiv` take `x1_window`. With |x1| < 3 and x1 errors of 1.0 the cut left out turned a step of 0.030 into 0.039.
+- New module `hostbias`: the distance error that hosts and dust leave at each redshift, through the survey's own limit. `cosmoshift.forecast_sample`, `requirement` and `photoz_dmu`; the example `how_well_must_we_know_the_host.py`.
+- `cosmoshift.SNSample(err=, modes=)` takes shared systematics without a square matrix: a million supernovae in less than a minute. `read_snana_hd` reads SNANA's covariance, also in its factorized form.
+- `snana` reads the public LSST and Roman inputs, warns about simulated host dust in `truth_residuals`, and recognises the end of a run.
+- `frames.sigma_mu`: peculiar velocities and lensing in one distance error. `frames.mw_extinction` knows LSST, Roman and Euclid.
+
+### Smaller repairs
+
+- Masked numpy arrays count as missing pixels everywhere. `morph.fit_sersic` flags undersampled PSFs and gives nan for a band without data. `imphot.fill_masked(q=, theta=)` follows an inclined galaxy. `bigphot.measure` flags a star on the nucleus.
+- `hostspectra.measure` flags lines around Hα that are not one narrow profile. `lcparams.peak` says when the peak is not constrained.
+- Light curves of supernovae that are still observed are asked again after a day, and an empty reply does not replace a stored one.
+- `closeout.pack` stops at a named pipe instead of waiting for it.
+- The dataset registry has Rubin alerts, DP2, Euclid DR1, Roman and three simulated sets, and there are 15 new pitfalls.
+
 ## [0.10.0] - 2026-12-24
 
 Results can change. Refit affected light curves and host measurements before combining runs. Host lists use association rules revision 5. Keep the original inputs, archive replies and per-service failure records when comparing versions.

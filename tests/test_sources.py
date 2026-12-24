@@ -41,6 +41,13 @@ class Registry(unittest.TestCase):
         with mock.patch.dict(os.environ, SNCANDLER_PRIVATE="/nonexistent"):
             t = sources.find(publishable=True); self.assertNotIn("data-rights holders", set(t.policy)); self.assertGreater(len(t), 60)
 
+    def test_new_surveys_and_who_may_use_them(self):
+        with mock.patch.dict(os.environ, SNCANDLER_PRIVATE="/nonexistent"):
+            t = sources.table().set_index("key"); free = set(sources.find(publishable=True).key)
+            self.assertIn("CC BY-NC", t.loc["euclid_q1_dr1", "policy"]); self.assertNotIn("rubin_dp1_dp2", free)      # previews: data-rights holders only
+            self.assertLessEqual({"rubin_alerts", "roman_wfi", "euclid_q1_dr1"}, free)
+            for k in ("roman_hourglass_sim", "openuniverse2024", "elasticc"): self.assertTrue(t.loc[k, "what"].startswith("SYNTHETIC"))
+
     def test_a_row_added_is_the_row_read(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, SNCANDLER_PRIVATE=d):
             f = Path(d, "sources.tsv"); say = ['"open quote', '"twins" sample, 24" telescope', "it's 5\" off", "plain"]

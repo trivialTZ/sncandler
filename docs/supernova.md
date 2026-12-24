@@ -13,9 +13,11 @@ The command asks the public archives, measures what can be measured, and prints 
 | Name, position, redshift | Every name; the adopted position and redshift, and how far the other sources are from them |
 | Dust and CMB redshift | Milky Way E(B−V) on both common scales; heliocentric redshift moved to the CMB frame |
 | Host | Which galaxy, how sure, its distance, mass, star formation, age and size, and where the supernova sits in it ([more](host-galaxy.md)) |
-| Light curve | ZTF alert photometry (2018 onwards) or your own file, a SALT fit with its covariance, peak and Δm15 |
+| Light curve | ZTF alert photometry (2018 onwards), Rubin alert photometry (November 2025 onwards) or your own file, a SALT fit with its covariance, peak and Δm15 |
 | Supernova spectra | What is public, and the Si II λ6355 velocity from the best one near maximum |
 | Host spectrum | Every public spectrum at the host centre, measured in one way |
+
+A name can be an IAU name (`SN 2019ein`), a survey name that the Transient Name Server knows (`ZTF19aatlmbo`, `GOTO26un`) or a Rubin object (`LSST-AP-DO-` and the 18-digit id, or the id alone). An object without an IAU name is looked up by its position. In a table keep Rubin ids as text: a floating-point number loses the last digits.
 
 Each value comes with its unit and source, and with its error where one exists. A missing piece says why: `not_found` (the archive answered: nothing there), `service_failed` (the archive did not answer: try again later) or `not_asked`.
 
@@ -36,7 +38,7 @@ The first run of a supernova takes two to six minutes, almost all of it waiting 
 |---|---|
 | `--out DIR` | Writes the card as `<name>.json` and a one-row `<name>.csv`, and the summary picture `<name>.png`. `--theme dark` draws a dark one |
 | `--spectra` | Downloads public spectra near maximum and measures Si II λ6355 |
-| `--lc FILE` | Uses your light curve (SNANA, ZTF DR2, IPAC or ATLAS forced photometry, or plain CSV) in place of ZTF alerts |
+| `--lc FILE` | Uses your light curve (SNANA, ZTF DR2, IPAC or ATLAS forced photometry, a CSV of Rubin forced sources, or plain CSV) in place of the alerts |
 | `--salt salt2-T21` | Chooses the model and version. The default is `salt3`. Verify the release's phase limits, calibration and dust law separately |
 | `--band-map g=ztfg,r=ztfr` | Renames only the listed bands. Use the actual filter response of your survey |
 | `--ra RA --dec DEC --z Z` | Your own position and heliocentric redshift |
@@ -57,7 +59,8 @@ Inspect `salt_n` and `salt_n_eligible`, the first and last rest-frame phases (`s
 | Word | Meaning | The numbers |
 |---|---|---|
 | `poor_fit` | The model misses the points by far more than their errors | doubtful |
-| `few_points` | Fewer than 7 points for 4 parameters | doubtful |
+| `few_points` | Fewer than 7 nights, summed over the bands, for 4 parameters | doubtful |
+| `template_light` | The reference image was taken while the supernova shone, and more than 1 % of its peak was subtracted | doubtful; `lightcurves.template_light` gives the bias |
 | `no_point_near_maximum` | Nothing was observed from 10 days before to 5 days after maximum | doubtful; the error of the date is 1.8 times too small |
 | `at_bound` | A parameter ran to the end of its allowed range | not usable |
 | `t0_ambiguous` | The date of maximum is not known; `t0_other` gives dates that fit as well | not usable |

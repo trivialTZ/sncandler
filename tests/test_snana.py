@@ -1,6 +1,6 @@
 """Offline tests of sncandler.snana on small SYNTHETIC fixtures (no SNANA needed: a stand-in executable plays snlc_fit).
 Run: python -m pytest -q tests/test_snana.py"""
-import os, stat, subprocess, sys, tempfile, unittest
+import os, stat, subprocess, sys, tempfile, unittest, warnings
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np, pandas as pd
@@ -320,6 +320,12 @@ open(pre + ".FITRES.TEXT", "w").write("VARNAMES: CID x1 c\n" + "".join(f"SN: {ci
             self.assertEqual(subprocess.run(["bash", p], capture_output=True).returncode, 0); self.assertEqual(S.read_log(Path(self.d) / "jobs/sim.LOG")["rc"], 0)
         finally: os.chdir(was)
 
+    def test_the_log_of_a_finished_simulation_is_graceful(self):
+        f = Path(self.d, "sim.LOG")                                              # the last lines snlc_sim v12_02i writes, then the job's own
+        f.write_text(" WR_SNFITSIO_END: wrote 381 events and 0 spectra to FITS format\n\n DONE with snlc_sim.\nSNCANDLER_CHUNK sim rc=0 sec=8\n")
+        lg = S.read_log(f)
+        self.assertEqual((lg["rc"], lg["graceful"], lg["fatal"]), (0, True, False))
+
 
 class Tables(unittest.TestCase):
     def test_fitres_outliers_use_finite_pairs_and_positive_uncertainties(self):
@@ -487,6 +493,60 @@ class Simulation(unittest.TestCase):
             S.edit_sim_input(SIM, {"CUTWIN_SNRMAX": 5})
         self.assertEqual(S.sim_command("in.input", {"GENVERSION": "V", "GENRANGE_REDSHIFT": [0.01, 0.1]}),
                          ["snlc_sim.exe", "in.input", "GENVERSION", "V", "GENRANGE_REDSHIFT", "0.01", "0.1"])
+
+    def test_included_files_and_newer_key_names(self):
+        # SYNTHETIC inputs in the layout of the public LSST and Roman examples of SNANA: the survey in one included file, the
+        # model in another, CALIB_FILE for KCOR_FILE, a rate per redshift range, "!" comments and a list below SIMGEN_DUMP
+        with tempfile.TemporaryDirectory() as d:
+            model, survey = Path(d, "MODEL.INPUT"), Path(d, "SURVEY+HOST.INPUT")
+            model.write_text("GENMODEL: $SNDATA_ROOT/models/SALT3/SALT3.P22-NIR\nDNDZ: POWERLAW2 2.6E-5 1.5 0.0 1.0\nDNDZ: POWERLAW2 7.4E-5 0.0 1.0 3.0\n")
+            survey.write_text("SIMLIB_FILE: $SNDATA_ROOT/simlib/ROMAN/A.SIMLIB\nCALIB_FILE: $SNDATA_ROOT/kcor/ROMAN/calib_ROMAN.fits\nGENFILTERS: RZYJHF ! no K\n"
+                              "GENRANGE_PEAKMJD: 54980 55750\nFORMAT_MASK: 32  ! 2=TEXT  32=FITS\nTAKE_SPECTRUM(WIDE/10): TREST(-5:5)\n"
+                              "SIMGEN_DUMP: 4\n  CID ZCMB  # redshift\n  MU PEAKMJD\nRANSEED: 5\n")
+            main = f"GENVERSION: ROMAN+HOST_TEST\nNGENTOT_LC: 50\nGENRANGE_REDSHIFT: 0.1 2.95\nINPUT_INCLUDE_FILE: {d}/MODEL.INPUT\nINPUT_INCLUDE_FILE: $HERE/SURVEY+HOST.INPUT\n"
+            env = {"SNDATA_ROOT": "/x", "HERE": d}
+            self.assertEqual(S.check_sim_input(main, env=env), [])
+            self.assertEqual(S.check_sim_input(main + "RANSEED: 7\n", env=env), ["RANSEED given 2 times"])
+            self.assertIn("missing SIMLIB_FILE (perhaps in the included file that was not read)", S.check_sim_input(main, env={**env, "HERE": "/none"}))
+            survey.write_text(survey.read_text().replace("CALIB_FILE", "OTHER_FILE"))
+            self.assertEqual(S.check_sim_input(main, env=env), ["missing KCOR_FILE / CALIB_FILE"])
+            kv = {k: v for k, v, _ in S.read_sim_input(survey)}
+            self.assertEqual((kv["FORMAT_MASK"], kv["GENFILTERS"], kv["TAKE_SPECTRUM(WIDE/10)"]), ("32", "RZYJHF", "TREST(-5:5)"))
+            self.assertEqual(kv["SIMGEN_DUMP"].split(), ["4", "CID", "ZCMB", "MU", "PEAKMJD"])
+            t = S.edit_sim_input(survey, {"SIMGEN_DUMP": (2, "CID", "MU"), "TAKE_SPECTRUM(WIDE/10)": "TREST(0:1)"})
+            self.assertFalse(any(ln.split()[:1] in (["CID"], ["MU"]) for ln in t.split("\n")))      # no name of the old list left behind
+            self.assertEqual({k: v for k, v, _ in S.read_sim_input(t)}["SIMGEN_DUMP"], "2 CID MU")
+        t = S.edit_sim_input("DNDZ: POWERLAW 1E-5 1.5\nDNDZ: POWERLAW2 7E-5 0 1 2\n", {"DNDZ": ["POWERLAW 3E-5 1.7"]})
+        self.assertEqual([v for k, v, _ in S.read_sim_input(t)], ["POWERLAW 3E-5 1.7"])
+
+    def test_dust_in_the_simulation_is_not_an_error_of_the_fit(self):
+        # SYNTHETIC: SNANA's SIM_c is the intrinsic colour; the fitted colour holds the host dust as well
+        n = 400
+        r = np.random.default_rng(1)
+        av, rv = r.exponential(.2, n), np.full(n, 2.5)
+        t = pd.DataFrame({"CID": np.arange(n).astype(str), "SIM_c": r.normal(-.05, .04, n), "SIM_AV": av, "SIM_RV": rv, "cERR": .02})
+        t["c"] = t.SIM_c + av / rv + r.normal(0, .02, n)
+        with self.assertWarnsRegex(UserWarning, "400 of 400 events have simulated host dust"):
+            rows, s = S.truth_residuals(t)
+        self.assertEqual(rows.attrs["n_dusty"], n)
+        self.assertGreater(s["c"]["median"], .04)
+        self.assertLess(abs(np.median(rows.d_c - rows.SIM_EBV)), .005)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")                                       # no dust, no warning
+            rows, s = S.truth_residuals(t.assign(SIM_AV=0., c=t.SIM_c))
+        self.assertEqual((rows.attrs["n_dusty"], s["c"]["median"], "SIM_EBV" in rows), (0, 0., False))
+
+    def test_a_dump_with_a_blank_field_is_not_an_empty_truth_table(self):
+        # SYNTHETIC rows in the layout SNANA writes for a simulation without fields: nothing stands under FIELD
+        rows = ["VARNAMES:  CID FIELD ZCMB MU", "SN:  1  2.6 46.6", "SN:  2  2.4 46.5"]
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d, "TEST.DUMP")
+            f.write_text("\n".join(rows) + "\n")
+            with self.assertRaisesRegex(ValueError, "2 of 2 rows.*FIELD"):
+                S.read_sim_truth(f)
+            f.write_text("\n".join(rows + ["SN:  3 DEEP 1.1 44.3"]) + "\n")
+            with self.assertWarnsRegex(UserWarning, "2 of 3 rows"):
+                self.assertEqual(S.read_sim_truth(f).CID.tolist(), ["3"])
 
     def test_indented_keys_are_keys(self):
         t = SIM.replace("GENVERSION:   TEST", "  GENVERSION:   TEST"); self.assertEqual(S.check_sim_input(t, env={"SNDATA_ROOT": "/x"}), [])

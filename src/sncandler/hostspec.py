@@ -246,9 +246,11 @@ def read_slit(path, frame, error="unknown", wave_unit=None, fwhm=np.nan, flux_un
 
 def deredden_mw(table, ebv, rv=3.1):
     """Remove Milky Way dust with CCM89 (R_V 3.1) at the observed wavelength.  Pass E(B-V) on the scale your law
-    assumes (SF11 = 0.86 SFD).  MPA-JHU used O'Donnell (1994), which differs from CCM89 by < 1 % for line ratios."""
+    assumes (SF11 = 0.86 SFD).  MPA-JHU used O'Donnell (1994), which differs from CCM89 by < 1 % for line ratios.
+    The ultraviolet and infrared parts of the law apply below 3030 A and above 9090 A.  Outside 1000 A to 3.3 micron,
+    where the law is not defined, its value at the nearest end is used."""
     t = table.copy()
-    fac = 10 ** (0.4 * k_lambda(np.clip(vac_to_air(t["wave_vac"].to_numpy(float)), 3030, 9090), "ccm89", rv) * ebv)
+    fac = 10 ** (0.4 * k_lambda(np.clip(vac_to_air(t["wave_vac"].to_numpy(float)), 1000.0, 33000.0), "ccm89", rv) * ebv)
     t["flux"], t["ivar"] = t["flux"] * fac, t["ivar"] / fac ** 2
     return t
 
@@ -332,6 +334,8 @@ def fit_complex(lam, flux, var, lines, window, dv=(-600.0, 600.0), sig=(30.0, 60
     # different line centres then biases their shared velocity derivative and flux covariance.
     r = least_squares(res, p0, jac="3-point", bounds=(lb, ub), x_scale="jac", method="trf", max_nfev=400)
     p, chi2nu = r.x, float(np.sum(r.fun ** 2) / max(1, x.size - r.x.size))
+    # light the model leaves over, beyond the noise, as a share of the light in the lines
+    left = float((np.sum(np.abs(r.fun) / sw * (hi - lo)) - np.sqrt(2 / np.pi) * np.sum((hi - lo) / sw)) / max(np.sum(np.abs(p[2:2 + nl])), 1e-300))
     free = np.ones(p.size, bool)
     for k in (-2, -1):                                  # a kinematic parameter at its bound is held fixed for the errors
         if min(abs(p[k] - lb[k]), abs(p[k] - ub[k])) < 1e-6 * max(1.0, abs(lb[k]), abs(ub[k])):
@@ -343,14 +347,14 @@ def fit_complex(lam, flux, var, lines, window, dv=(-600.0, 600.0), sig=(30.0, 60
         out["flags"].append("singular_covariance")
     g = np.array([[1.0, (c * (1 + p[-2] / C_KMS) - np.mean(window)) / 100.0] for c in cen])
     return out | dict(ok=True, flux=p[2:2 + nl], cov=cov[2:2 + nl, 2:2 + nl], cont=g @ p[:2], econt=np.sqrt(np.einsum("ij,jk,ik->i", g, cov[:2, :2], g)),
-                      cov_cont=np.einsum("ij,ji->i", g, cov[:2, 2:2 + nl]), dv=float(p[-2]), sig=float(p[-1]), chi2nu=chi2nu, npix=int(x.size))
+                      cov_cont=np.einsum("ij,ji->i", g, cov[:2, 2:2 + nl]), dv=float(p[-2]), sig=float(p[-1]), chi2nu=chi2nu, left_over=left, npix=int(x.size))
 
 
 def fit_lines(table, z, complexes=("red", "blue", "sii"), trough_ew=2.0, trough_sigma=10.0, continuum=None, snr=3.0,
               det_free=5.0, sig_default=60.0, limit_conf=0.95):
     """Emission lines of one spectrum at heliocentric z.  Returns (lines, cov): one row per line with flux (table flux unit x A),
     err, snr, snr_raw (without assumed troughs), det, ew, ew_err (rest A, emission positive), cont, upper, dv,
-    sigma_kms, chi2nu, flags; and the flux
+    sigma_kms, chi2nu, left_over (light the narrow profile leaves over, as a share of the lines), flags; and the flux
     covariance (block diagonal over complexes).  A line outside the data has flux nan, det False and the flag no_coverage.
 
     Kinematics are free only where a complex's combined S/N (hypot over its lines) reaches det_free; otherwise they are
@@ -360,6 +364,9 @@ def fit_lines(table, z, complexes=("red", "blue", "sii"), trough_ew=2.0, trough_
     carried over as an INTRINSIC width: its instrumental part (the table's fwhm) is replaced by that at the other lines,
     1.35 times larger in km/s at Hbeta where the FWHM is constant in A (MUSE, CALIFA, slits); carried over unchanged it cost a
     weak Hbeta 10-16 % of its flux there.
+    The total width may reach 600 km/s, or 1.5 times the instrument's where the table's fwhm makes that larger (R below about 320:
+    prisms, SEDm).  Below R of about 160 such a wide line also follows the stellar spectrum: give continuum, else Halpha of weak lines comes
+    out up to 2.2 times too high (flag needs_continuum).  A fwhm column that is nan keeps the limit at 600: a line of such a spectrum then loses flux (flag sig_at_bound).
     trough_ew: fixed stellar Balmer absorption (rest A EW, Gaussian sigma trough_sigma A) under Halpha and Hbeta; the
       emission fluxes are corrected for it.  det is decided on the fit WITHOUT troughs, so the assumption cannot create a
       line.  Use 0 when `continuum` (a stellar model on the table grid, e.g. stellar_continuum) is subtracted first.
@@ -393,11 +400,15 @@ def fit_lines(table, z, complexes=("red", "blue", "sii"), trough_ew=2.0, trough_
         for name in complexes:
             win, lines = COMPLEXES[name]
             ab = tuple((LAM[n], tr, trough_sigma) for n in lines if n in ("Halpha", "Hbeta")) if tr > 0 else ()
-            d, s, kin = 0.0, float(np.hypot(sig_default, inst(name))), {}        # sig_default with the instrument in quadrature
+            d, s = 0.0, float(np.hypot(sig_default, inst(name)))       # sig_default with the instrument in quadrature
+            top = max(600.0, 1.5 * inst(name))                  # below R of about 320 the instrument alone comes near 600 km/s
+            kin = dict(sig=(30.0, top)) if top > 600 else {}
             if red is not None:
                 d, s = red[0], sig_tied(red[1], name)
-                kin = dict(dv=(max(-600, d - 100), min(600, d + 100)), sig=(min(max(30, s / 1.5), 400), min(600, s * 1.5)))
+                kin = dict(dv=(max(-600, d - 100), min(600, d + 100)), sig=(min(max(30, s / 1.5), top / 1.5), min(top, s * 1.5)))
             r = fit_complex(lam, f, var, list(lines.values()), win, troughs=ab, **kin)
+            if continuum is None and top > 1200:
+                r["flags"].append("needs_continuum")
             if r.get("ok") and not np.hypot.reduce(r["flux"] / np.sqrt(np.diag(r["cov"]))) >= det_free:
                 # weak complexes get fixed kinematics
                 r = fit_complex(lam, f, var, list(lines.values()), win, dv=(d, d), sig=(s, s), troughs=ab, n_sig=1)
@@ -423,10 +434,10 @@ def fit_lines(table, z, complexes=("red", "blue", "sii"), trough_ew=2.0, trough_
             C = C if C > 0 else np.nan                    # no equivalent width against a continuum lost in noise or sky
             ew_err = np.sqrt(e ** 2 + (F / C * r["econt"][i]) ** 2 - 2 * F / C * r["cov_cont"][i]) / C
             rows.append(dict(line=n, complex=name, flux=F, err=e, snr=F / e, snr_raw=s0, det=bool(s0 >= snr), ew=F / C, ew_err=ew_err, cont=C,
-                             upper=max(F, 0.0) + z1 * e, dv=r["dv"], sigma_kms=r["sig"], chi2nu=r["chi2nu"], flags=";".join(r["flags"])))
+                             upper=max(F, 0.0) + z1 * e, dv=r["dv"], sigma_kms=r["sig"], chi2nu=r["chi2nu"], left_over=r.get("left_over", np.nan), flags=";".join(r["flags"])))
         blocks.append(fits[name]["cov"] if r.get("ok") else np.full((len(names), len(names)), np.nan))
     L = pd.DataFrame(rows, columns=["line", "complex", "flux", "err", "snr", "snr_raw", "det", "ew", "ew_err", "cont", "upper", "dv", "sigma_kms",
-                                    "chi2nu", "flags"]).set_index("line")       # every column, also when nothing is covered
+                                    "chi2nu", "left_over", "flags"]).set_index("line")       # every column, also when nothing is covered
     n = [len(b) for b in blocks]
     cov = np.full((sum(n), sum(n)), 0.0)
     for k, b in enumerate(blocks):

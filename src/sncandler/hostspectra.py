@@ -697,6 +697,11 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
     out["ew_ha"], out["ew_ha_err"] = (L.at["Halpha", "ew"], L.at["Halpha", "ew_err"]) if has_ha else (np.nan, np.nan)
     if not has_ha:
         F.append(flag("lines", "no_halpha_coverage", "Halpha not covered (or not fitted)", "note"))
+    # chi2 alone grows with the signal-to-noise ratio: a normal line with a wing reaches 15 at S/N 50 per pixel while its flux is right to 1 %
+    if has_ha and L.at["Halpha", "chi2nu"] > 3 and (L.at["Halpha", "left_over"] > 0.2 or "sig_at_bound" in L.at["Halpha", "flags"]):
+        for q in ("lines", "ew_ha", "log_n2ha", "ebv_balmer"):
+            F.append(flag(q, "line_profile", f"the lines around Halpha are not one narrow profile (chi2 per degree of freedom {L.at['Halpha', 'chi2nu']:.0f}, "
+                          f"{100 * L.at['Halpha', 'left_over']:.0f} % of the light left over): a broad-line AGN, strong wings or a second galaxy. Fluxes and ratios can be off by factors", "check"))
     if has_ha and H._detected(L, ("Halpha",), 5):               # redshift check
         out["dv_gas_kms"] = float(L.at["Halpha", "dv"])
     v_star = info.get("v_star", info.get("v_star_kms", np.nan))

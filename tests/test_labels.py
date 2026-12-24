@@ -27,6 +27,10 @@ TABLE = {
     "core-collapse": "non-Ia", "Core collapse SN": "non-Ia", "non-Ia": "non-Ia", "SN non-Ia": "non-Ia", "not a type Ia": "non-Ia", "PISN": "non-Ia",
     "Seyfert 2": "non-Ia", "dwarf nova": "non-Ia", "Supernova Type Ib/c": "non-Ia",
     "Type Ia": "normal", "SN-Ia": "normal", "type Ia supernova": "normal", "SN Type Ia-91bg": "91bg", "Type Iax": "Iax", "SN-Ia-CSM": "CSM", "type Ia pec": "pec",
+    # classes of alert brokers and simulated challenges
+    "SESN": "non-Ia", "SNcc-II": "non-Ia", "KN": "non-Ia", "KN_K17": "non-Ia", "VS": "non-Ia", "YSO": "non-Ia", "LPV": "non-Ia", "EB/EW": "non-Ia", "RRLab": "non-Ia",
+    "CEP": "non-Ia", "DSCT": "non-Ia", "Microlensing": "non-Ia", "asteroid": "non-Ia", "SNIa-SALT3": "normal", "SNIa-91bg": "91bg", "SNIax": "Iax",
+    "abnormal Ia": "unknown", "SNIa/SNIb": "unknown", "Transient": "unknown", "notSNoffnuclear": "unknown",
     # a text that the map cannot read is not an empty label
     "Ia/Ic": "unknown", "typ la": "unknown", "E2": "unknown",
     "": None, "unclassified": None, "Computed-Ia": None, "Computed-IIP": None, "Gal-E": None, "Gal-Sc": None, None: None, float("nan"): None,
@@ -161,6 +165,31 @@ class Compare(unittest.TestCase):
         self.assertEqual((by.loc["normal", "agree"], by.loc["normal", "consistent"]), (0.0, 0.5))
         self.assertEqual(sorted(r["disagreements"].index), ["s4", "s5"])
         self.assertEqual(r["table"].loc["normal", "Ia (no subtype)"], 1)
+
+
+class Probabilities(unittest.TestCase):
+    def test_what_counts(self):
+        nan = float("nan")
+        for prob, want, top in ((0.93, 0.93, 0.93), ({"SNIa": 0.91, "SNII": 0.05, "SNIbc": 0.04}, 0.91, 0.91), ({"SN": 0.67, "AGN": 0.33}, nan, 0.67),
+                                ({"SNIa-norm": 0.6, "SN Ia-91T": 0.1, "SNIa-91bg": 0.2, "SNIax": 0.1}, 0.7, 0.7), ({"SNIa": 0.5, "SN": 0.2, "SNII": 0.3}, 0.5, 0.7),
+                                ({"stamp": {"SN": 0.7, "AGN": 0.3}, "curve": {"SNIa": 0.6, "SNII": 0.4}}, 0.6, 0.6), (None, nan, nan), ({}, nan, nan),
+                                ({"SNIa": nan, "SNII": 1.0}, nan, 0.0), ({"some broker": 0.9}, nan, 0.9)):
+            r = L.p_ia(prob)
+            self.assertEqual([str(round(r["p_ia"], 9)), str(round(r["p_ia_max"], 9))], [str(want), str(float(top))], prob)
+        self.assertIn("0.40", L.p_ia({"SNIa": 0.4})["p_ia_note"])
+        self.assertEqual(L.p_ia({"a": {"SNIa": 0.8, "SNII": 0.2}, "b": {"SNIa": 0.3, "SNII": 0.7}})["p_ia_all"], {"a": 0.8, "b": 0.3})
+        for bad in (1.2, -0.1, {"SNIa": 5}):
+            with self.assertRaises(ValueError):
+                L.p_ia(bad)
+
+    def test_a_probability_is_never_a_type(self):
+        plain = L.merge(["SN II"], sources=["TNS"])
+        self.assertNotIn("p_ia", plain)
+        both = L.merge(["SN II"], sources=["TNS"], prob={"SNIa": 0.99, "SNII": 0.01})
+        self.assertEqual({k: both[k] for k in plain}, plain)                    # nothing else changes
+        self.assertEqual(both["p_ia"], 0.99)                                    # and the spectrum does not touch the probability
+        r = L.merge([], prob=0.999)
+        self.assertEqual((r["family"], r["remove"], r["p_ia"]), (None, False, 0.999))
 
 
 if __name__ == "__main__":

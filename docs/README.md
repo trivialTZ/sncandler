@@ -9,6 +9,7 @@
 
 **Build your own**
 - [Python recipes](python.md), among them: is a host step grey or dust?
+- [Rubin and Roman](rubin-roman.md): photometric redshifts and types, uncertain hosts, and what they do to dark energy
 - [Examples](../examples/README.md): the scripts behind the pictures
 - [Modules](modules.md): every tool and where it lives
 

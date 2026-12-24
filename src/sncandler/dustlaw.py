@@ -223,25 +223,42 @@ def rv_from_cost(cost, scale):
     return np.interp(cost, y, x, left=np.nan, right=np.nan)
 
 
-def cost_by_refit(r_v, law="ccm89", bands=("ztfg", "ztfr", "ztfi"), z=0.05, ebv=0.10, c_int=0.0, x1=0.0, model="salt3"):
+def cost_by_refit(r_v, law="ccm89", bands=("ztfg", "ztfr", "ztfi"), z=0.05, ebv=0.10, c_int=0.0, x1=0.0, model="salt3", modelcov=False):
     """The recipe behind the salt3_* scales, for your own bands: redden a SALT3 supernova in the rest frame, make noiseless photometry
-    every 2 d from -10 to +40 d, refit SALT3 (t0, x0, x1, c), return dict(cost, dc_per_ebv, dmB_per_ebv) at that E(B-V).  Reproduces the 16
-    tabulated values to 5e-5.  Needs sncosmo."""
+    every 2 d from -10 to +40 d, refit SALT3 (t0, x0, x1, c), return dict(cost, dc_per_ebv, dmB_per_ebv, chi2) at that E(B-V); chi2 per point of the
+    reddened refit with errors of 0.5 % says how well the model can copy the dust.  Reproduces the 16
+    tabulated values to 5e-5.  Needs sncosmo.
+
+    modelcov  True weights the fit with the model's own errors, as SNANA and most SALT fits do.  Use it above z about 0.1: without
+              it the rest ultraviolet, where the model is least certain, sets the colour.  For DES griz at z = 0.6 with F99 and
+              R_V 3.1 the cost is 6.30 without and 4.59 with it; the SNANA scale snana_f99_des_z_ge_0p5 gives 4.77.  At z = 0.2:
+              3.92, 4.09 and 4.06.  False, the default, is how the salt3_* tables at z = 0.02 and 0.05 were made; above
+              z = 0.1 it warns.
+    With model='salt3-nir' and Roman bands the cost is no single number: at z = 1 and R_V 3.1 it runs from 5.0 (x1 = 0) to 8.4 (x1 = -1.5),
+    and the reddened refits are poor.  salt3 changes by 2 % over the same range."""
+    import warnings
+
     import sncosmo
     from astropy.table import Table
+
+    from .lightcurves import _salt_source
+    if z > 0.1 and not modelcov:
+        warnings.warn(f"cost_by_refit at z = {z} without the model's errors: the rest ultraviolet dominates and the cost comes out too high. Use modelcov=True", stacklevel=2)
     dust = {"ccm89": sncosmo.CCM89Dust, "od94": sncosmo.OD94Dust, "f99": lambda: sncosmo.F99Dust(r_v=r_v)}[law]()
     ph, fit = np.arange(-10.0, 40.01, 2.0) * (1 + z), []
     for e in (0.0, ebv):
-        m = sncosmo.Model(source=model, effects=[dust], effect_names=["host"], effect_frames=["rest"])
+        m = sncosmo.Model(source=_salt_source(model), effects=[dust], effect_names=["host"], effect_frames=["rest"])
         m.set(z=z, t0=0.0, x0=1e-4, x1=x1, c=c_int, hostebv=e, **({"hostr_v": r_v} if "hostr_v" in m.param_names else {}))
         rows = [(t, b, f, max(abs(f) * 0.005, 1e-3), 27.5, "ab") for b in bands for t, f in zip(ph, m.bandflux(b, ph, zp=27.5, zpsys="ab"))]
-        f = sncosmo.Model(source=model)
+        f = sncosmo.Model(source=_salt_source(model))
         f.set(z=z)
-        _, f = sncosmo.fit_lc(Table(rows=rows, names=("time", "band", "flux", "fluxerr", "zp", "zpsys")), f, ["t0", "x0", "x1", "c"],
-                              bounds={"c": (-0.5, 1.0), "x1": (-4, 4)}, guess_amplitude=True)
-        fit.append((f["c"], -2.5 * np.log10(f["x0"])))
+        res, f = sncosmo.fit_lc(Table(rows=rows, names=("time", "band", "flux", "fluxerr", "zp", "zpsys")), f, ["t0", "x0", "x1", "c"],
+                              bounds={"c": (-0.5, 1.0), "x1": (-4, 4)}, guess_amplitude=True, modelcov=modelcov)
+        if not res.success or "successfully" not in res.message:
+            raise ValueError(f"the refit at z = {z} with {', '.join(bands)} did not converge ({res.message.split('.')[0]}): leave out bands at the edge of the model")
+        fit.append((f["c"], -2.5 * np.log10(f["x0"]), res.chisq / len(rows)))
     dc, dm = fit[1][0] - fit[0][0], fit[1][1] - fit[0][1]
-    return dict(cost=dm / dc, dc_per_ebv=dc / ebv, dmB_per_ebv=dm / ebv)
+    return dict(cost=dm / dc, dc_per_ebv=dc / ebv, dmB_per_ebv=dm / ebv, chi2=float(fit[1][2]))
 
 
 # ------------------------------------------------------------------ Gaussian core + exponential dust tail

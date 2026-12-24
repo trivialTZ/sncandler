@@ -116,3 +116,55 @@ def test_missing_single_host_inputs_do_not_launch_a_fit(monkeypatch):
         assert out["bands"] == "rz" and np.isnan(out["logm"])
         out = M.stellar_mass(dict(g=1., r=1., z=1.), dict(g=.01, r=.01, z=.01), missing)
         assert np.isnan(out["logm"])
+
+
+def test_local_colour_with_nearly_equal_seeing():
+    """SYNTHETIC star in two bands with a seeing of 0.60 and 0.63 arcsec, pixels of 0.2: the matched fluxes agree."""
+    from scipy.special import ndtr
+    e = np.arange(-20, 22) - .5
+    f = []
+    for fwhm in (.60, .63):
+        g = np.diff(ndtr(e / (fwhm / .2 / 2.354820045)))
+        f.append(M.local_flux(np.outer(g, g), np.ones((41, 41)), 20, 20, .315, .2, fwhm, .63)[0])
+    assert abs(2.5 * np.log10(f[0] / f[1])) < .008          # .033 when the narrow kernel was sampled as it stands
+
+
+def test_local_dilution_limits():
+    d = lambda **k: M.local_dilution(**{**dict(z=0.05, kpc=1.5, fwhm_target=0.8, r_kpc=4.0, re_kpc=4.0, q=0.7), **k})  # noqa: E731
+    sharp = d(fwhm_target=0.0)
+    assert sharp["dilution"] == pytest.approx(1.0, abs=0.02) and sharp["patch_kept"] == pytest.approx(1.0) and sharp["resolved"]       # no blur, no loss
+    assert d(kpc=60.0, r_kpc=0.0)["dilution"] == pytest.approx(1.0, abs=0.02)                                          # the whole galaxy
+    z = np.array([0.05, 0.1, 0.2, 0.4])
+    out = d(z=z)
+    assert (np.diff(out["dilution"]) < 0).all() and out["resolved"].tolist() == [True, True, True, False]
+    assert out["dilution"][2] < 0.4                                                                                    # "resolved" is not "local"
+    r = np.array([M.local_radius(1.5, x, 0.8) for x in z])
+    np.testing.assert_allclose(out["r_ap_arcsec"], r[:, 0])                                                            # the aperture local_flux is given
+    # Far out in a steep galaxy the blurred nucleus fills the aperture; wide wings make it worse.
+    assert d(z=0.3, n=4.0, r_kpc=10.0)["dilution"] < d(z=0.3, n=4.0, r_kpc=10.0, beta=None)["dilution"] < d(z=0.3, r_kpc=2.0)["dilution"]
+    bad = d(z=[0.0, np.nan, 0.1, 0.1], re_kpc=[4.0, 4.0, 0.0, 4.0], q=[0.7, 0.7, 0.7, 1.2])
+    assert np.isnan(bad["dilution"]).all() and not bad["resolved"].any()
+    with pytest.raises(ValueError):
+        d(beta=1.0)
+
+
+def test_local_dilution_against_a_blurred_image():
+    """SYNTHETIC disc on a fine pixel grid, blurred with a Moffat kernel: the share of the aperture's light that starts in the patch."""
+    from scipy.signal import fftconvolve
+    from sncandler.sky import COSMO
+    z, fwhm, g = 0.2, 0.8, 0.1                                                    # g: kpc per pixel
+    o = np.arange(-160, 161) * g
+    x, y = np.meshgrid(o, o)
+    x0, y0 = 3.0 * np.cos(np.radians(30.0)), 3.0 * np.sin(np.radians(30.0))
+    galaxy = np.exp(-1.67835 * np.hypot(x + x0, (y + y0) / 0.6) / 3.0)            # centred on the transient
+    w = fwhm * float(COSMO.kpc_per_arcsec(z))
+    kernel = (1 + (2 * np.hypot(x, y) / w) ** 2 * (2 ** (1 / 3.5) - 1)) ** -3.5
+    kernel *= g ** 2 * 2.5 * (2 ** (1 / 3.5) - 1) / (np.pi * (w / 2) ** 2)
+    disc = lambda r: M.aperture_weights(r / g, 0.0)  # noqa: E731
+    def placed(r):
+        a, h = disc(r)
+        return np.pad(a, 160 - h)
+    seen = fftconvolve(placed(max(1.5, w / 2)), kernel, mode="same")
+    share = np.sum(galaxy * placed(1.5) * seen) / np.sum(galaxy * seen)
+    out = M.local_dilution(z, 1.5, fwhm, 3.0, 3.0, 1.0, 0.6, 30.0)
+    assert out["dilution"] == pytest.approx(share, abs=0.004) and 0.2 < share < 0.5 and out["fwhm_kpc"] == pytest.approx(w)

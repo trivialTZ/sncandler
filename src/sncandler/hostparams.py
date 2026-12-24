@@ -98,16 +98,18 @@ def host_class(p, lo=1 / 3, hi=2 / 3):
 # labels = SED class (15.5 % passive), median z 0.20 / 0.29; 10-fold CV agreement 0.891, AUC 0.906 (all star-forming:
 # 0.844); 84 % agreement with the released SDSS sSFR class.
 COLOUR_RULE = np.array([-13.339276757316972, 9.612486444195046, 20.623894184663023, -60.23111893720653, -1.0581187841481878, 0.8228954154934094])
+COLOUR_RULE_Z = (0.1, 0.45)                  # beyond these redshifts the rule gives nan
 
 
 def p_passive_colour(g_r, z, north=False):
     """P(passive) for a MASSIVE host (log M >= 10) from observed g - r and redshift.  Its training redshifts had medians
     0.20 (SDSS) and 0.29 (PS1).  Weak: in cross-validation it agrees with the spectral class for 0.89 of 211 hosts, where
-    calling every host star-forming gives 0.84.  Below z 0.1 it fails: it called none of 19 massive hosts passive, GSWLC
-    called 53 % passive."""
+    calling every host star-forming gives 0.84.  Outside z 0.1 to 0.45 (COLOUR_RULE_Z) it gives nan, because it calls every galaxy
+    star-forming there.  Below: it called none of 19 massive hosts passive, GSWLC called 53 % passive.  Above: the z^2 term of the
+    rule runs away (a SYNTHETIC passive galaxy: 0.93 at z 0.4, 0.23 at 0.5, 0.002 at 0.6)."""
     g, z, north = np.broadcast_arrays(column(g_r), column(z), column(north))
     g = np.where(np.isfinite(g), g, np.nan)
-    z = np.where((z > Z_MIN) & np.isfinite(z), z, np.nan)
+    z = np.where((z >= COLOUR_RULE_Z[0]) & (z <= COLOUR_RULE_Z[1]), z, np.nan)
     F = np.stack([np.ones_like(g), g, z, z ** 2, g * z, north], -1)
     return expit(F @ COLOUR_RULE)
 
@@ -334,7 +336,7 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
     n = np.where(t == "DEV", 4.0, np.where(np.isin(t, ["EXP", "REX", "PSF"]) | ~(s > 0), 1.0, s))     # = measure.sersic_index
     kpa = COSMO.kpc_per_arcsec(z)
 
-    def one(dx, dy, r, a1, a2):
+    def one(dx, dy, r, a1, a2, t=t):
         q, pa, meas = tractor_ellipse(t, r, a1, a2)[1:]
         good = np.isfinite(r) & (r > 0) & np.isin(t, ["EXP", "DEV", "SER", "REX"])
         arc = np.where(good, ellipse_radius(dx, dy, 1.0, q, pa), np.nan)       # semi-major axis of the ellipse through the SN, arcsec
@@ -353,12 +355,24 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
         if logm is not None:
             out["v_sn"], out["v_re"], out["dv"] = escape_terms(logm, re, n, d)
     if n_mc > 0:
-        _mc_errors(out, rng=np.random.default_rng(seed), one=one, dx=dx, dy=dy, r=r, a1=a1, a2=a2, kpa=kpa, n=n, logm=logm,
-                   sp=sigma_pos_arcsec, sr=sigma_logre, se=sigma_e, n_mc=n_mc)
+        rng, logm = np.random.default_rng(seed), None if logm is None else np.broadcast_to(logm, shape)
+        errors = []
+        for k in range(0, max(shape[0], 1), MC_BLOCK):                          # 26 kB per supernova at n_mc 200
+            b = slice(k, k + MC_BLOCK)
+            errors.append(_mc_errors(out.iloc[b], rng=rng, one=lambda *v, b=b: one(*v, t=t[b]), dx=dx[b], dy=dy[b], r=r[b], a1=a1[b], a2=a2[b],
+                                     kpa=kpa[b], n=n[b], logm=None if logm is None else logm[b],
+                                     sp=sigma_pos_arcsec, sr=sigma_logre, se=sigma_e, n_mc=n_mc))
+        for k in errors[0]:
+            out[k] = np.concatenate([e[k] for e in errors])
     return out
 
 
+MC_BLOCK = 20_000        # supernovae drawn together in sn_position
+
+
 def _mc_errors(out, rng, one, dx, dy, r, a1, a2, kpa, n, logm, sp, sr, se, n_mc):
+    """dict <column>_err: the SD of each quantity over n_mc draws."""
+    result = {}
     with np.errstate(all="ignore"):
         sh = (n_mc,) + dx.shape
         # An ellipse aligned with an axis has a zero *measured* component, not a zero error.
@@ -375,4 +389,5 @@ def _mc_errors(out, rng, one, dx, dy, r, a1, a2, kpa, n, logm, sp, sr, se, n_mc)
             err = np.full(len(out), np.nan)
             draws = v[:, keep]
             err[keep] = np.nanstd(np.where(np.isfinite(draws), draws, np.nan), axis=0)
-            out[k + "_err"] = err
+            result[k + "_err"] = err
+    return result

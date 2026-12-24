@@ -48,6 +48,16 @@ class HostRedshiftReview(unittest.TestCase):
                 if state == "ambiguous":
                     self.assertNotIn("host_zspec", card.values)
 
+    def test_photometric_transient_redshift(self):
+        """A spectrum 0.10 from a redshift known to 0.10 says little; one 0.35 away belongs to another galaxy."""
+        for z, state, klass in ((.6, "uncertain", "firm"), (.85, "inconsistent", "doubtful")):
+            hd = dict(klass="firm", decision=scene([]), zspec=None)
+            rows = pd.DataFrame([dict(z=z, sep=.1)])
+            with patch.object(Q, "sdss_redshifts", return_value=rows), patch.object(Q, "desi_redshifts", return_value=pd.DataFrame()):
+                D._host_centre_z(D.Dossier("SYNTHETIC"), hd, .5, .1)
+            self.assertEqual((hd["state"], hd["klass"]), (state, klass))
+            self.assertAlmostEqual(hd["zspec"], z)
+
     def test_different_surveys(self):
         ls = pd.DataFrame([dict(ra=150., dec=0., type="SER", shape_r=2., shape_e1=0., shape_e2=0., flux_r=100.)])
         rows = pd.DataFrame([dict(ra=150., dec=0., z=.05, sep=.1)])

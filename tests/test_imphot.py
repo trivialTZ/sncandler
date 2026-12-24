@@ -114,6 +114,21 @@ class Apertures(unittest.TestCase):
         self.assertGreater(np.std(pulls), 1.5)                                # ivar alone under-states the error
         self.assertAlmostEqual(np.std(pulls) / e, 1.0, delta=0.12)
 
+    def test_noise_factor_keeps_nearly_all_correlated_noise(self):
+        """SYNTHETIC noise blurred by one pixel: 9-16 % of the factor was lost with a filter of 6 r, 0-5 % is with 10 r."""
+        r, e, truth = 3.5, [], []
+        W = I.ellipse_weights((25, 25), 12, 12, r)
+        for k in range(12):
+            rng = np.random.default_rng(k)
+            raw = gaussian_filter(rng.normal(0, 1, (201, 201)), 1.0, mode="wrap")
+            raw /= raw.std()
+            e.append(I.noise_factor(raw, np.ones_like(raw), r, seed=k)[0])
+            truth += [np.sum(W * raw[y - 12:y + 13, x - 12:x + 13]) for x, y in rng.integers(12, 188, (200, 2))]
+        self.assertAlmostEqual(np.mean(e) / (np.std(truth) / np.sqrt(np.sum(W ** 2))), 0.98, delta=0.06)
+        # An image narrower than 20 r takes a narrower filter, down to 6 r; a smaller one gives no factor.
+        self.assertTrue(np.isfinite(I.noise_factor(raw[:60, :60], np.ones((60, 60)), r)[0]))
+        self.assertTrue(np.isnan(I.noise_factor(raw[:40, :40], np.ones((40, 40)), r)[0]))
+
     def test_grow(self):
         img = sersic((301, 301), 150.0, 150.0, 1000.0, 6.0, 1.0, 0.8, 0.0)
         A, flag = I.grow(img, 150.0, 150.0, 6.0, 0.8, 0.0, floor_a=24.0)
@@ -154,6 +169,32 @@ class Apertures(unittest.TestCase):
         self.assertAlmostEqual(np.sum(w * f) / np.sum(w * img), 1.0, 2)
 
 
+    def test_fill_masked_follows_an_inclined_galaxy(self):
+        """SYNTHETIC inclined disc with a star mask on its major or minor axis: the fill along ellipses keeps the total, round
+        rings lose or add several per cent."""
+        img = sersic((121, 121), 60, 60, 1000.0, 12.0, 1.0, 0.5, 0.7)
+        w = I.ellipse_weights(img.shape, 60, 60, 45.0, 0.5, 0.7)
+        for turn in (0.0, np.pi / 2):
+            x, y = 60 + 12 * np.cos(0.7 + turn), 60 + 12 * np.sin(0.7 + turn)
+            bad = I.disc_mask(img.shape, [x], [y], 7.0)
+            hole = np.where(bad, np.nan, img)
+            err = [np.sum(w * I.fill_masked(hole, bad, 60, 60, *shape)) / np.sum(w * img) - 1 for shape in ((), (0.5, 0.7))]
+            self.assertGreater(abs(err[0]), 0.03)
+            self.assertLess(abs(err[1]), 0.01)
+
+    def test_a_masked_array_is_the_same_as_missing_pixels(self):
+        """SYNTHETIC: a hot spot hidden by a numpy mask.  Its value must not enter, and its place must count as missing."""
+        img = sersic((81, 81), 40, 40, 1000.0, 5.0, 1.0) + np.random.default_rng(2).normal(0, 1, (81, 81))
+        bad = I.disc_mask(img.shape, [46.0], [41.0], 2.5)
+        hidden, hole = np.ma.array(np.where(bad, 1e5, img), mask=bad), np.where(bad, np.nan, img)
+        iv, w, none = np.ones_like(img), I.ellipse_weights(img.shape, 40, 40, 20.0), np.zeros_like(bad)
+        for f in (lambda x: list(I.aperture_flux(x, iv, w).values()), lambda x: I.curve_of_growth(x, 40, 40, 20.0, 1.0, 0.0, [5.0, 20.0]),
+                  lambda x: I.fill_masked(x, none, 40, 40), lambda x: I.local_background(x, 40, 40, 0.0),
+                  lambda x: I.noise_factor(x, iv, 2.0), lambda x: I.empty_aperture_ratio(x, iv, ~none, 40, 40, 20, 38, 2.0)):
+            np.testing.assert_array_equal(f(hidden), f(hole))
+        self.assertGreater(I.aperture_flux(hidden, iv, w)["frac_nodata"], 0.01)
+        self.assertTrue(np.isnan(I.aperture_flux(hidden, iv, w)["flux"]))
+
 class PSF(unittest.TestCase):
     def test_colour_of_a_star_after_matching(self):
         """Moffat PSFs: the Gaussian kernel leaves a colour error at 1.5"; the Fourier kernel from the true PSFs removes it."""
@@ -168,6 +209,25 @@ class PSF(unittest.TestCase):
         self.assertLess(abs(frac["fourier"]), 0.005)
         self.assertGreater(abs(frac["gauss"]), abs(frac["fourier"]))
         self.assertFalse(I.gaussian_kernel(2.1, 2.0, ps)[2])                   # already broader than the target
+
+    def test_a_kernel_narrower_than_a_pixel_still_blurs(self):
+        """SYNTHETIC Gaussian stars, seeing 5 % apart at 2.5-3.5 pixels FWHM.  The kernel is 0.34-0.48 pixels wide: sampled as it
+        stands it left the flux inside half a FWHM 0.02-0.06 mag too bright."""
+        from scipy.special import erf
+
+        def star(s, x=30.3, y=29.6, n=61):
+            i = np.arange(n)[:, None]
+            f = [np.diff(erf((np.r_[i[:, 0] - 0.5, n - 0.5] - c) / (np.sqrt(2) * s))) / 2 for c in (y, x)]
+            return np.outer(*f)
+        for fwhm in (2.5, 3.0, 3.5):
+            for ratio in (1.02, 1.05, 1.08):
+                k, sk, ok = I.gaussian_kernel(fwhm, ratio * fwhm, 1.0)
+                h = k.shape[0] // 2
+                self.assertTrue(ok)
+                self.assertAlmostEqual(np.sqrt((k.sum(0) * np.arange(-h, h + 1) ** 2).sum()), sk, 5)
+                w = I.ellipse_weights((61, 61), 30.3, 29.6, fwhm / 2, sub=11)
+                sharp, soft = star(fwhm / 2.354820045), star(ratio * fwhm / 2.354820045)
+                self.assertLess(abs(2.5 * np.log10((w * I.psf_match(sharp, k)).sum() / (w * soft).sum())), 0.009)
 
     def test_matched_error_weights(self):
         """The error through W = A * K matches the scatter of the convolved-image sum."""
