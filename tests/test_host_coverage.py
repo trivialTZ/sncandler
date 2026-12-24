@@ -72,6 +72,15 @@ def test_a_failed_fetch_of_a_big_galaxys_centre_is_reported_and_not_trusted(arch
     assert abs(again.sep_arcsec - 70) < 1 and again.host_class == good.host_class
 
 
+def test_a_failed_main_cone_also_leaves_the_big_galaxy_centre_unchecked(archives):
+    field = ls_table(src(70, 0, 2e4, 36, 2))
+    atlas = pd.DataFrame([big("BIG", 70, 80.0, .035)])
+    archives(field, atlas, ps=pd.DataFrame([ps1(0, 0, 18.)]), fail=(0,))
+    d, bad, _ = Q.find_host(RA, DEC, .035)
+    assert "ls" in bad and "centre_not_fetched" in d.review_flags
+    assert d.klass == "doubtful" and np.isnan(d.p_host)
+
+
 def test_the_centre_of_a_second_big_galaxy_is_fetched_too(archives):
     # EAST is nearer in its own radii and comes first; its rows at 300" say nothing about the sky 240" to the west
     field = ls_table(src(8, 5, 20, 2, 1), src(300, 0, 2e5, 60, 2, "SER"), src(-240, 0, 1.5e5, 50, 3, "SER"))
@@ -139,6 +148,83 @@ def test_csv_check_takes_real_headers():
     check = Q._csv_check("ra")
     assert check(b"ra,dec,z\n1,2,3\n") == "" and check(b'\n"RA","DEC"\n') == ""
     assert check(b"mean_fiber_ra,dec\n") != "" and check(b"") != ""
+
+
+def test_an_sdss_error_table_is_neither_cached_nor_reported_empty(monkeypatch, tmp_path):
+    monkeypatch.setattr(Q, "cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(Q, "_turn", lambda h: None)
+    monkeypatch.setattr(Q.time, "sleep", lambda s: None)
+    monkeypatch.setattr(Q, "_down", {})
+    monkeypatch.setattr(Q, "_read", lambda *args: b"#Table1\nError\nSYNTHETIC service failure\n")
+    with pytest.raises(Q.SourceDown):
+        Q.sdss_redshifts(RA, DEC)
+    assert not list(tmp_path.glob("*/*.csv"))
+    monkeypatch.setattr(Q, "_read", lambda *args: b"#Table1\nra,dec,z,z_err,class\n")
+    assert Q.sdss_redshifts(RA, DEC).empty
+
+
+def test_vizier_error_inside_a_table_block_is_an_outage(monkeypatch, tmp_path):
+    monkeypatch.setattr(Q, "cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(Q, "_turn", lambda h: None)
+    monkeypatch.setattr(Q.time, "sleep", lambda s: None)
+    monkeypatch.setattr(Q, "_down", {})
+    failed = b"# VizieR\n#Table SYNTHETIC\n#ERROR: database not currently reachable\n"
+    monkeypatch.setattr(Q, "_read", lambda *args: failed)
+    with pytest.raises(Q.SourceDown):
+        Q.vizier("SYNTHETIC", RA, DEC, 60.)
+    assert not list(tmp_path.glob("*/*.tsv"))
+
+
+def test_a_redshift_table_without_redshifts_is_an_outage(monkeypatch, tmp_path):
+    monkeypatch.setattr(Q, "cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(Q, "_turn", lambda h: None)
+    monkeypatch.setattr(Q.time, "sleep", lambda s: None)
+    monkeypatch.setattr(Q, "_down", {})
+    monkeypatch.setattr(Q, "_read", lambda *args: b"ra,dec\n150,0\n")
+    with pytest.raises(Q.SourceDown):
+        Q.desi_redshifts(RA, DEC)
+    assert not list(tmp_path.glob("*/*.csv"))
+
+
+def test_replaying_an_archive_outage_never_creates_an_empty_sky(archives):
+    archives(ls_table(src(80, 0, 1., 1., 1)), fail=(0,))
+    t, bad = Q.gather(RA, DEC, .05)
+    assert "ls" in bad
+    for d in (Q.decide_tables(RA, DEC, .05, t, z_err=.001), Q.decide_tables(RA, DEC, .05, t, bad)):
+        assert d.status == d.klass == "incomplete" and np.isnan(d.p_none)
+        assert "ls" in d.row()["reasons"]
+
+
+def test_replay_preserves_the_transients_redshift_precision(archives, monkeypatch):
+    archives(ls_table(src(0, 0, 100., 2., 1)))
+    monkeypatch.setattr(Q, "desi_redshifts", lambda *a: pd.DataFrame([dict(ra=RA, dec=DEC, z=.064)]))
+    d, bad, t = Q.find_host(RA, DEC, .054, z_err=.0001)
+    assert not bad and d.host.zspec_state == "inconsistent"
+    for replay in (Q.decide_tables(RA, DEC, .054, t), Q.decide_tables(RA, DEC, .054, t, bad)):
+        assert replay.host.zspec_state == d.host.zspec_state and replay.klass == d.klass
+    assert Q.decide_tables(RA, DEC, .054, t, z_err=.005).host.zspec_state == "consistent"
+
+
+def test_ps1_object_identifiers_remain_exact_with_missing_rows(monkeypatch):
+    raw = (b"objID,raStack,decStack,primaryDetection,rKronMag,rKronRad,rPSFMag\n"
+           b"101234567890123457,150,0,1,18,4,19\n,150.001,0,1,20,4,21\n")
+    monkeypatch.setattr(Q, "fetch", lambda *a, **kw: raw)
+    t = Q.panstarrs(150., 0.)
+    d = Q.decide_tables(150., 0., .04, {"ps1": t})
+    assert str(d.row()["host_source_id"]) == "101234567890123457"
+    with pytest.raises(ValueError, match="objID"):
+        H.candidates_from_ps1(t.assign(objID=t.objID.astype(float)))
+
+
+def test_invalid_position_does_not_query_or_claim_a_missing_host(archives, tmp_path):
+    asked = archives(ls_table(src(4, 0, 100., 2., 1)))
+    table = [dict(name="SYNTHETIC", ra=RA, dec=91., z=.05)]
+    t = Q.find_hosts(table, tmp_path / "bad.csv", verbose=False)
+    assert t.status.iat[0] == "error" and "dec" in t.problems.iat[0] and not asked
+    with pytest.raises(ValueError, match="dec"):
+        Q.decide_tables(RA, 91., .05, {})
+    with pytest.raises(ValueError, match="ra"):
+        H.decide(np.nan, 0., .05, [])
 
 
 # ---- nothing is cut off without a word
@@ -216,6 +302,16 @@ def test_atlas_redshift_is_read_from_vizier(monkeypatch):
     t = Q.galaxy_atlas(RA, DEC, 60.0)
     assert t.z.iat[0] == .0373 and np.isnan(t.z.iat[1])
     assert t.a_arcsec.tolist() == [30.0, 15.0]
+
+
+def test_negative_isophotal_sizes_cannot_create_a_host(monkeypatch):
+    raw = pd.DataFrame(dict(ra=[RA, RA+A], dec=DEC, D26=-1., D25=[-1., .5]))
+    monkeypatch.setattr(Q, "vizier", lambda *a, **k: raw)
+    t = Q.galaxy_atlas(RA, DEC, 60.)
+    assert np.isnan(t.a_arcsec.iat[0]) and t.a_arcsec.iat[1] == 15.
+    table = pd.DataFrame([big("SYNTHETIC", 1, -30., .01)])
+    assert H.isophote_vote(RA, DEC, table) is None
+    assert H.decide_nearby(RA, DEC, .01, [], big=table).host is None
 
 
 # ---- gaps of the Legacy Surveys

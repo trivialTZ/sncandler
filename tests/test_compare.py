@@ -26,6 +26,22 @@ def world(n=600, effect=0.08, seed=0, noise=0.12, host_sd=0.03, pair=0.1):
 
 
 class Gain(unittest.TestCase):
+    def test_single_host_per_stratum_has_no_bootstrap_error(self):
+        n = 24
+        i = np.arange(n)
+        with self.assertRaisesRegex(ValueError, "strat"):
+            C.cv_gain(np.sin(i), np.ones(n), None, i, i, n_folds=3, groups=i, n_boot=6)
+        r = C.cv_gain(np.sin(i), np.ones(n), None, i, i, n_folds=3, groups=i, n_boot=0)
+        self.assertTrue(np.isfinite(r["table"].gain[0]) and np.isnan(r["table"].se[0]))
+
+    def test_repeated_identical_draws_do_not_imply_perfect_precision(self):
+        n = 24
+        i = np.arange(n)
+        r = C.cv_gain(np.sin(i), np.ones(n), None, i, i, n_folds=3, weights=np.ones((8, n)))
+        self.assertTrue(np.isfinite(r["table"].gain[0]))
+        self.assertTrue(np.isnan(r["table"].se[0]) and np.isnan(r["table"].se_fixed[0]))
+        self.assertIn("weights", r["table"].bootstrap_reason[0])
+
     def test_identical_models_give_zero(self):
         w = world(300, seed=1)
         r = C.cv_gain(w["y"], w["base"], w["step"], 2.0 * w["step"], w["host"], w["survey"], n_boot=20)
@@ -71,17 +87,111 @@ class Gain(unittest.TestCase):
     def test_shuffle_among_hosts_keeps_blocks(self):
         w = world(300, seed=7)
         s = C.shuffle_among_hosts(w["v"], w["host"], 0, w["survey"])
-        self.assertTrue(np.allclose(np.sort(np.unique(s)), np.sort(np.unique(s))))
+        np.testing.assert_allclose(np.sort(np.unique(s)), np.sort(np.unique(w["v"])))
         for h in np.unique(w["host"]):
             k = w["host"] == h
             self.assertEqual(len(np.unique(s[k])), 1)
         self.assertFalse(np.allclose(s, w["v"]))
+
+    def test_cross_survey_hosts_retain_membership_in_draws_and_shuffles(self):
+        # Both surveys saw hosts a and b. The row order for a also runs backwards.
+        h, g = np.array(list("abcdebafgh")), np.repeat(["A", "B"], 5)
+        order = [6, 1, 2, 3, 4, 5, 0, 7, 8, 9]
+        h, g = h[order], g[order]
+        W = C.host_weights(h, 20, 0, g)
+        for s in ("A", "B"):
+            np.testing.assert_array_equal(W[:, g == s].sum(1), 5.)
+        for host in ("a", "b"):
+            np.testing.assert_array_equal(*W[:, h == host].T)
+        moved = False
+        for seed in range(8):
+            donor, survey = C.shuffle_among_hosts(np.column_stack([h, g]), h, seed, g).T
+            np.testing.assert_array_equal(survey, g)
+            for host in ("a", "b"):
+                self.assertEqual(len(np.unique(donor[h == host])), 1)
+            moved |= donor[0] != h[0]
+        self.assertTrue(moved)
+
+    def test_masked_values_cannot_be_assigned_to_another_host(self):
+        v = np.ma.array([1., 1., 100.], mask=[0, 0, 1])
+        with self.assertRaisesRegex(ValueError, "masked"):
+            C.shuffle_among_hosts(v, np.arange(3))
 
     def test_split_host_refused(self):
         w = world(200, seed=8)
         f = np.arange(len(w["y"])) % 5
         with self.assertRaises(ValueError):
             C.cv_gain(w["y"], w["base"], w["step"], w["v"], w["host"], folds=f, n_boot=5)
+
+    def test_missing_and_single_folds_are_not_predictions(self):
+        n = 60
+        y, f = np.linspace(.05, .15, n), np.arange(n) % 3
+        masked = np.ma.masked_where(np.arange(n) == 1, f)
+        for folds in (np.zeros(n), np.r_[np.nan, f[1:]], masked, f[:-1]):
+            with self.assertRaisesRegex(ValueError, "fold"):
+                C.cv_gain(y, np.ones(n), None, f, np.arange(n), folds=folds, n_boot=3)
+            with self.assertRaisesRegex(ValueError, "fold"):
+                C.cv_residuals(y, np.ones(n), None, f, folds)
+
+    def test_second_target_cannot_leak_into_the_predictors(self):
+        w = world(120, seed=17)
+        y = w["y"]
+        # A repeated response used to become a predictor, giving near-zero held-out RMSE.
+        with self.assertRaisesRegex(ValueError, "y.*shape"):
+            C.cv_gain(np.c_[y, y], w["base"], None, w["v"], w["host"], n_boot=0)
+
+    def test_sigma_fit_refuses_invalid_errors_and_weights(self):
+        w = world(120, seed=17)
+        with self.assertRaisesRegex(ValueError, "negative measurement error"):
+            C.fit_sigma_int(w["y"], w["base"], -.1)
+        with self.assertRaisesRegex(ValueError, "weight"):
+            C.fit_sigma_int(w["y"], w["base"], .1, w=np.zeros(120))
+
+    def test_sigma_fit_can_include_zero_scatter(self):
+        y, X = np.zeros(20), np.ones(20)
+        with self.assertRaisesRegex(ValueError, "unbounded"):
+            C.fit_sigma_int(y, X, 0.)
+        c, s, ll = C.fit_sigma_int(y, X, .1, bounds=(0., .2))
+        self.assertEqual((c[0], s), (0., 0.))
+        self.assertAlmostEqual(ll, -10 * np.log(2 * np.pi * .1 ** 2))
+
+    def test_zero_predictive_variance_leaves_rmse_but_no_log_score(self):
+        i = np.arange(20)
+        with np.errstate(divide="raise", invalid="raise"):
+            t = C.cv_gain(.001*np.sin(i), np.ones(20), None, i, i, groups=i % 2, folds=i % 2,
+                          n_boot=0, err=.1*(i % 2))["table"].set_index("group")
+        self.assertTrue(np.isfinite(t.gain).all())
+        self.assertTrue(np.isnan(t.lpd_gain["pooled"]) and np.isnan(t.lpd_gain["0"]))
+        self.assertIn("zero predictive variance", t.lpd_reason["pooled"])
+        self.assertTrue(np.isfinite(t.lpd_gain["1"]))
+
+    def test_unbounded_likelihood_only_loses_that_bootstrap_draw(self):
+        i, W = np.arange(12), np.ones((10, 12))
+        W[0] = 0.
+        W[0, :2] = 6.
+        r = C.cv_gain(np.sin(i), np.ones(12), None, i, i, folds=i % 2, weights=W, err=0.)
+        self.assertEqual(r["table"].n_lost[0], 1)
+        self.assertEqual(r["table"].n_lpd_lost[0], 1)
+        self.assertTrue(np.isfinite(r["table"].lpd_gain[0]))
+
+    def test_supplied_draws_also_keep_hosts_whole(self):
+        n = 60
+        y, h = np.linspace(.05, .15, n), np.arange(n) // 2
+        W = C.host_weights(h, 6)
+        W[0, 1] += 1
+        with self.assertRaisesRegex(ValueError, "host"):
+            C.cv_gain(y, np.ones(n), None, h % 2, h, weights=W)
+
+    def test_bootstrap_without_training_rows_is_a_lost_draw(self):
+        n = 20
+        x, folds = np.arange(n), np.arange(n) % 2
+        W = C.host_weights(x, 8)
+        W[0] = 2 * folds
+        for err in (None, .1):
+            r = C.cv_gain(.05 * x, np.ones(n), None, x, x, folds=folds, weights=W, err=err)
+            self.assertTrue(np.isnan(r["draws"]["gain"][0]))
+            self.assertEqual(r["table"].n_lost[0], 1)
+            self.assertTrue(np.isfinite(r["table"].se[0]))
 
     def test_weighted_with_sigma_int(self):
         w = world(300, effect=0.12, seed=9)
@@ -136,6 +246,33 @@ class Gain(unittest.TestCase):
 
 
 class Transfer(unittest.TestCase):
+    def test_surveys_with_too_few_test_hosts_are_reported(self):
+        i = np.arange(24)
+        g = np.repeat(["A", "B", "tiny"], [11, 11, 2])
+        t = C.leave_one_group_out(np.sin(i), np.ones(24), None, i, g, i, n_boot=6).set_index("left_out")
+        self.assertIn("tiny", t.index)
+        self.assertEqual((t.n["tiny"], t.n_train["tiny"], t.n_host["tiny"]), (2, 22, 2))
+        self.assertTrue(np.isnan(t.gain["tiny"]) and "host" in t.reason["tiny"])
+        self.assertTrue(0 <= t.n_lost["A"] <= 6)
+
+    def test_collinear_host_coefficients_are_unidentified(self):
+        w = world(300, seed=18)
+        x = w["v"]
+        t = C.leave_one_group_out(w["y"], w["base"], None, np.c_[x, x], w["survey"], w["host"], n_boot=0)
+        self.assertTrue(np.isnan(t[["b_coef_out", "b_coef_in"]].to_numpy()).all())
+
+    def test_hosts_in_two_surveys_never_enter_the_outer_fit(self):
+        n = 30
+        g, h = np.repeat(["A", "B"], n), np.r_[np.arange(n), np.arange(n - 1, 2*n - 1)]
+        x = np.tile(np.arange(n) % 2, 2)
+        y = .05*x + 1.5*(np.arange(2*n) == n)                  # shared host would reverse the slope trained on B
+        t = C.leave_one_group_out(y, np.ones(2*n), None, x, g, h, n_boot=6)
+        np.testing.assert_allclose(t.b_coef_out, [.05, .05])
+        self.assertEqual(list(t.n_train), [n - 1, n - 1])
+        t = C.leave_one_group_out(y, np.ones(2*n), None, x, g, np.tile(np.arange(n), 2), n_boot=6)
+        self.assertTrue(np.isnan(t[["b_coef_out", "gain", "se"]].to_numpy()).all())
+        self.assertTrue(t.reason.str.contains("train").all())
+
     def test_no_coefficient_from_one_kind_of_host(self):
         w = world(400, seed=15)
         low = np.where(w["survey"] == "2", w["step"], 1.0)              # only survey 2 has both kinds
@@ -152,6 +289,55 @@ class Transfer(unittest.TestCase):
 
 
 class Information(unittest.TestCase):
+    def test_age_in_gyr_or_seconds_preserves_predictions_and_rank(self):
+        x, t = np.tile([0., 1.], 50), np.linspace(1, 12, 100)
+        y = .3 + .05*x + .002*t + .01*np.random.default_rng(1).normal(size=100)
+        out = []
+        for u in (1., 3.15576e16):
+            base = np.c_[np.ones(100), t*u]
+            i = C.information(y, base, None, x, host=np.arange(100))
+            self.assertTrue(i["nested"])
+            r = C.cv_gain(y, base, None, x, np.arange(100), n_folds=5, n_boot=0)
+            out.append([i["lr"], i["wald_robust"], r["table"].gain[0]])
+        np.testing.assert_allclose(*out, rtol=1e-10)
+
+    def test_heteroscedastic_profile_chooses_higher_likelihood_peak(self):
+        err = np.repeat([.005, .1], [4, 6])
+        y = np.tile([-1., 1.], 5) * err * np.sqrt(np.repeat([3., 7.], [4, 6]))
+        x = np.random.default_rng(4).normal(size=10)
+        # At every sigma the intercept is exactly zero by symmetry. The profile has two peaks.
+        s = np.linspace(0., .3, 30001)
+        v = err**2 + s[:, None]**2
+        ll = -.5 * np.sum(np.log(2*np.pi*v) + y**2/v, axis=1)
+        r = C.information(y, np.ones(10), None, x, err)
+        self.assertAlmostEqual(r["scatter_a"], s[np.argmax(ll)], delta=1e-5)
+        self.assertAlmostEqual(r["lnL_a"], ll.max(), places=7)
+        self.assertAlmostEqual(r["p_lr"], .05806945, places=6)
+
+    def test_perfect_fit_cannot_give_a_wald_detection(self):
+        r = np.random.default_rng(5)
+        x, one = r.normal(size=80), np.ones(80)
+        with self.assertRaisesRegex(ValueError, "unbounded"):
+            C.information(one, one, None, x, host=np.arange(80))
+        i = C.information(one, one, None, x, err=.1, host=np.arange(80))
+        self.assertAlmostEqual(i["lr"], 0.)
+        self.assertTrue(np.isnan(i["wald_robust"]))
+
+    def test_no_shared_columns(self):
+        w = world(150, seed=19)
+        i = C.information(w["y"], None, None, w["v"], host=w["host"])
+        self.assertEqual((i["k_a"], i["k_b"], i["df"]), (1, 2, 1))
+        self.assertTrue(np.isfinite([i["p_lr"], i["p_wald_robust"]]).all())
+
+    def test_zero_nuisance_columns_do_not_change_the_wald_test(self):
+        r = np.random.default_rng(0)
+        x, y = r.normal(size=(2, 100))
+        y += .8 * x
+        for err in (None, r.uniform(.03, .3, 100)):
+            q = [C.information(y, np.c_[np.ones(100), np.zeros((100, k))], None, x, err=err, host=np.arange(100))
+                 for k in (0, 12)]
+            self.assertAlmostEqual(q[0]["wald_robust"], q[1]["wald_robust"], places=6)
+
     def test_nested_lr_against_chi2(self):
         r = np.random.default_rng(11)
         X = np.column_stack([np.ones(2000), r.normal(size=2000)])
@@ -172,6 +358,25 @@ class Information(unittest.TestCase):
 
 
 class ErrorsInVariables(unittest.TestCase):
+    def test_constant_labels_still_need_one_entry_per_supernova(self):
+        n = 120
+        s = st.synthetic_sample(n=n, seed=17, step=.05)
+        for v in (np.zeros(n - 1), np.zeros((n, 2))):
+            with self.assertRaisesRegex(ValueError, "lb"):
+                C.cv_eiv(s["mB"], s["x1"], s["c"], s["cov"], s["mu"], None, v, np.arange(n), n_folds=2)
+
+    def test_held_out_brightness_does_not_set_fold_initial_values(self):
+        n = 120
+        s = st.synthetic_sample(n=n, seed=17, step=.05)
+        host, folds = np.arange(n), np.arange(n) % 3
+        k = folds == 0
+        pred = []
+        for change in (0., .1):
+            y = s["mB"] + change*k*s["low"]
+            r = C.cv_eiv(y, s["x1"], s["c"], s["cov"], s["mu"], None, s["low"], host, folds=folds, n_boot=6)
+            pred.append([y[k] - r["residuals"][q][k] for q in ("a", "b", "nostep")])
+        np.testing.assert_allclose(*pred, atol=1e-12, rtol=0.)
+
     def test_conditional_density_is_joint_minus_marginal(self):
         s = st.synthetic_sample(n=300, step=0.05, seed=3)
         f = st.fit_tripp(s["mB"], s["x1"], s["c"], s["cov"], s["mu"], s["low"])

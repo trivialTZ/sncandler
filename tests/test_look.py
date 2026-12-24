@@ -48,3 +48,30 @@ def test_the_key_tells_an_outage_from_no_coverage(tmp_path):
         look.montage(row, tmp_path / "m", fetch=f)
         key = pd.read_csv(tmp_path / "m_key.csv")
         assert key.image_status[0] == status and not np.bool_(key.image[0])
+
+
+def test_montage_preflights_all_positions_and_supports_many_candidates(tmp_path):
+    calls = []
+
+    def fetch(*a):
+        calls.append(a)
+        return b"bad JPG, SYNTHETIC corrupt image"
+
+    row = dict(id="SN", ra=150., dec=2., candidates={f"C{i}": (150. + i/3600., 2.) for i in range(27)})
+    out = tmp_path / "review" / "page"
+    for bad in (dict(row, ra=np.nan), dict(row, candidates={"C": (0, -999)})):
+        with pytest.raises(ValueError, match="position"):
+            look.montage([row, bad], out, fetch=fetch)
+    for options in (dict(per_page=0), dict(ncol=-1)):
+        with pytest.raises(ValueError, match="positive"):
+            look.montage([row], out, fetch=fetch, **options)
+    assert not calls
+    files = look.montage([row], out, fetch=fetch)
+    assert len(files) == 1 and files[0].is_file()
+    key = pd.read_csv(tmp_path / "review" / "page_key.csv")
+    assert key.image_status[0] == "down"
+    labels = json.loads(key.letters[0])
+    assert len(labels) == 27 and "AA" in labels and set(labels.values()) == set(row["candidates"])
+    with pytest.raises(ValueError, match="row"):
+        look.montage([], out, fetch=fetch)
+    pd.testing.assert_frame_equal(key, pd.read_csv(tmp_path / "review" / "page_key.csv"))

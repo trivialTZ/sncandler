@@ -29,7 +29,6 @@ from __future__ import annotations
 import re
 import time
 
-import numpy as np
 import pandas as pd
 
 FAMILIES = ("normal", "91T", "91bg", "Iax", "03fg", "CSM", "pec", "non-Ia", "unknown")
@@ -40,12 +39,13 @@ _NONIA = re.compile(r"^(sn ?)?(ii|ib|ic|ie|slsn|tde|cv|agn|nova|galaxy|varstar|q
                     r"cc\b|ccsn|core[- ]?collapse|non[- ]?(sn ?)?ia\b|not (an? )?(sn ?)?(type )?ia\b|pisn|pair[- ]instability|dwarf nova|seyfert)")
 _NONE = {"", "nan", "-", "--", "none", "(na)", "na", "n/a", "unclassified", "candidate", "na/unknown", "unknown", "unclear", "null"}
 _UNC = {"sn", "sne", "supernova", "sn i", "i", "sn?", "sn*", "sn ia?", "ia?", "snia?", "sn i?", "ia-?", "sn ia-?", "sn ia*", "ia*"}      # Ia*: 'probable Ia' of some surveys
+_PHOT = re.compile(r"\s*\(?\bphot(?:ometric)?\)?\s*$", re.I)
 
 
 def _text(label):
     """Lower case, single spaces, no '(phot)', and one spelling for 'SN-Ia', 'Type Ia', 'SN Type Ia' and 'type Ia supernova'."""
     t = re.sub(r"\s+", " ", str(label).strip().lower())
-    t = re.sub(r"\s*\(?\bphot(ometric)?\)?\s*$", "", t)
+    t = _PHOT.sub("", t)
     t = re.sub(r"^(supernova|sn)[-_ ]+", "sn ", t)
     t = re.sub(r"^(sn )?type[- ]?(?=i)", r"\1", t)
     return re.sub(r"(?<=\S)[-_ ]+(supernovae?|sne?)$", "", t)
@@ -54,7 +54,7 @@ def _text(label):
 def family(label, plain="normal"):
     """One label -> its family (see FAMILIES) or None.  Case and spacing do not matter.  plain: what a bare 'SN Ia'
     (no subtype stated) returns; compare() passes 'Ia' to keep those apart from explicit normals.
-    A label with 'phot' in it ('SN Ia (phot)') gets its family; merge() keeps photometric labels apart by their kind.
+    A label with a photometric suffix ('SN Ia (phot)') gets its family here. merge() keeps those labels apart.
     A text that is not empty and cannot be read gives 'unknown', never None: None says that there is no label."""
     return _read(label, plain)[0]
 
@@ -109,7 +109,7 @@ def _century(yy, pivot):
     return int(("20" if int(yy) <= pivot else "19") + yy)
 
 
-_YRX = [(re.compile(r"^(?:sn|at)?[-_]?((?:18|19|20)\d\d)[a-z]{1,4}$"), 4),
+_YRX = [(re.compile(r"^(?:sn|at)?[-_]?((?:18|19|20)\d\d)[a-z]{1,5}$"), 4),
         (re.compile(r"^ztf(\d\d)[a-z]"), 2), (re.compile(r"^ps1-(\d\d)[a-z]"), 2), (re.compile(r"^ps(\d\d)[a-z]"), 2),
         (re.compile(r"^asassn-?(\d\d)[a-z]"), 2), (re.compile(r"^atlas(\d\d)[a-z]"), 2), (re.compile(r"^gaia(\d\d)[a-z]"), 2),
         (re.compile(r"^i?ptf(\d\d)[a-z]"), 2), (re.compile(r"^lsq(\d\d)[a-z]"), 2), (re.compile(r"^des(\d\d)[a-z]"), 2),
@@ -140,7 +140,17 @@ def year_test(record_years, sn_years, tol=1):
 
 
 def _col(x, n):
-    return list(x) if x is not None and not isinstance(x, str) else [x] * n
+    vals = [x] * n if pd.api.types.is_scalar(x) else list(x)
+    if len(vals) != n:
+        raise ValueError("sources, names, match, kinds and mjd must have one entry per label")
+    return [None if pd.isna(v) else v for v in vals]
+
+
+def _mjd_year(mjd):
+    if mjd is None or pd.isna(mjd):
+        return set()
+    date = pd.to_datetime(float(mjd) - 40587, unit="D", errors="coerce")
+    return set() if pd.isna(date) else {date.year}
 
 
 def merge(labels, sources=None, names=None, match=None, kinds=None, mjd=None, sn_names=(), sn_mjd=None, prefer=(), window_days=120.0):
@@ -152,13 +162,16 @@ def merge(labels, sources=None, names=None, match=None, kinds=None, mjd=None, sn
     prefer   sources whose labels decide when they give one (e.g. a survey's own expert typing); the rest is kept beside.
     Rules: a 'position' record never gives a label; a name / alias record counts if its year agrees with the supernova's
     within 1 year; where either side has no year, the dates must agree within window_days; with neither, it counts
-    (said so).  Photometric labels are listed apart.  None-family labels (Computed-*, empty) give nothing.
+    (said so).  Photometric labels (kinds='phot' or a phot/photometric suffix) are listed apart.
+    None-family labels (Computed-*, empty) give nothing.
     Returns dict(family, remove, flag_91T, conflict, subtype_given, reason, used, ignored, photometric, beside, unread).
     family is one of FAMILIES, 'conflict' (two families that cannot both hold) or None (no label); a plain 'SN Ia'
     agrees with any Ia subtype.  remove: any counted label in REMOVE removes the supernova.  unread: labels that are neither
     empty nor understood; they count as 'unknown' and the reason says 'label not recognised'.  Look at them before calling a sample clean.
     """
-    labels = list(labels)
+    labels = [labels] if isinstance(labels, str) else list(labels)
+    sn_names = [sn_names] if isinstance(sn_names, str) else sn_names
+    prefer = [prefer] if isinstance(prefer, str) else prefer
     n = len(labels)
     src, nm, mt, kd, dt = _col(sources, n), _col(names, n), _col(match, n), _col(kinds, n), _col(mjd, n)
     src = [s if s is not None else f"source {i + 1}" for i, s in enumerate(src)]
@@ -170,25 +183,30 @@ def merge(labels, sources=None, names=None, match=None, kinds=None, mjd=None, sn
         if f is None:
             ignored.append({**rec, "why": "no label (empty, Computed-* or template)"})
             continue
-        if str(kd[i] or "spec").lower().startswith("phot"):
+        if str(kd[i] or "spec").strip().lower().startswith("phot") or _PHOT.search(str(lab)):
             phot.append(rec)
             continue
-        how = (mt[i] or ("name" if nm[i] else "")).lower()
+        how = str(mt[i] or ("name" if nm[i] else "")).strip().lower()
         if how == "position":
             ignored.append({**rec, "why": "matched by position only"})
             continue
-        if nm[i]:
-            ry = years_of(nm[i]) | ({int(pd.Timestamp(dt[i] + 2400000.5 - 2440587.5, unit="D").year)} if dt[i] is not None and np.isfinite(dt[i]) else set())
-            yt = year_test(ry, sny)
-            if yt == "mismatch":
-                ignored.append({**rec, "why": f"record {nm[i]} years {sorted(ry)} against the supernova's {sorted(sny)}"})
+        # A record date cannot override a conflicting designation. If either year is missing,
+        # compare the two dates directly before falling back to a calendar-year check.
+        ry = years_of(nm[i]) if nm[i] else set()
+        yt = year_test(ry, sny)
+        if yt not in ("ok", "mismatch") and dt[i] is not None and pd.notna(sn_mjd):
+            gap = abs(float(dt[i]) - float(sn_mjd))
+            if gap > window_days:
+                ignored.append({**rec, "why": f"{yt}; dates {gap:.0f} d apart"})
                 continue
-            if yt != "ok" and dt[i] is not None and sn_mjd is not None and np.isfinite(dt[i]) and abs(dt[i] - sn_mjd) > window_days:
-                ignored.append({**rec, "why": f"{yt}; dates {abs(dt[i] - sn_mjd):.0f} d apart"})
-                continue
-            rec["test"] = "year agrees" if yt == "ok" else f"{yt}: kept" + (" (dates agree)" if dt[i] is not None and sn_mjd is not None else "")
+            rec["test"] = f"{yt}: kept (dates agree)"
         else:
-            rec["test"] = "no record name: year not tested"
+            years, target = ry or _mjd_year(dt[i]), sny or _mjd_year(sn_mjd)
+            yt = year_test(years, target)
+            if yt == "mismatch":
+                ignored.append({**rec, "why": f"record {nm[i]} years {sorted(years)} against the supernova's {sorted(target)}"})
+                continue
+            rec["test"] = "year agrees" if yt == "ok" else f"{yt}: kept"
         used.append(rec)
     beside = []
     for s in prefer:
@@ -219,13 +237,20 @@ def merge(labels, sources=None, names=None, match=None, kinds=None, mjd=None, sn
 
 def compare(a, b, names=("a", "b")):
     """Agreement of two label sources on the same supernovae.  a, b: Series (or dicts) of label strings indexed by one
-    shared supernova id (match the names first; see years_of for the year test).
+    shared unique supernova id (match the names first; see years_of for the year test).
     Each pair is 'same' (equal family; a plain 'SN Ia' equals a plain one), 'plain_vs_subtype' (one source gives only
     'SN Ia', the other an Ia subtype), 'no_label' (either side None or unknown) or 'differ'.
     Returns dict(n, table (families of a by families of b, plain 'SN Ia' shown as 'Ia (no subtype)'), by_family (per
     family of a: n, same, plain_vs_subtype, differ, no_label, agree = same / (same + differ), consistent = (same +
     plain_vs_subtype) / (same + plain_vs_subtype + differ): b does not contradict a), disagreements, rows)."""
     a, b = pd.Series(a, dtype=object), pd.Series(b, dtype=object)
+    if not a.index.is_unique or not b.index.is_unique:
+        raise ValueError("duplicate supernova IDs: merge labels for each object before comparing catalogues")
+    for index in (a.index, b.index):
+        for i in range(index.nlevels):
+            keys = index.get_level_values(i)
+            if keys.hasnans or (keys.astype(str).str.strip() == "").any():
+                raise ValueError("missing supernova IDs cannot establish a match")
     ix = a.index.intersection(b.index)
     t = pd.DataFrame({"label_a": a[ix], "label_b": b[ix]})
     t["fam_a"] = [family(x, plain="Ia") for x in t.label_a]

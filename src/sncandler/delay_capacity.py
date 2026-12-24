@@ -7,9 +7,11 @@ the latent bin within each stratum. This module does not infer K.
 from __future__ import annotations
 import numpy as np
 from types import SimpleNamespace
+from ._covariance import check_covariance, gram_scales, gram_inverse
+from .samples import floats, row_labels
 
 def _probabilities(K,n):
-    k=np.asarray(K,float)
+    k=floats(K)
     if k.ndim!=2 or k.shape[0]!=n or not k.shape[1]:
         raise ValueError('Need a matrix of row probabilities')
     if not np.isfinite(k).all() or k.min()<-1.e-12 or np.max(abs(k.sum(1)-1.))>1.e-6:
@@ -17,33 +19,31 @@ def _probabilities(K,n):
     k=np.maximum(k,0.)
     return k/k.sum(axis=1,keepdims=True)
 
-def _inv(q):
-    return np.linalg.pinv(q,hermitian=True,rcond=1.e-10)
 def prepare(f,exposure,multiplicity=None):
     """Residualize and normalize x under each vector of multiplicities.
 
     Returns a reusable workspace. Use chunks, e.g. 24-64 bootstrap draws
     at a time. Include an intercept in f.
     """
-    x=np.asarray(exposure,float)
-    F=np.asarray(f,float)
+    x=floats(exposure)
+    F=floats(f)
     n=len(x)
     if x.shape!=(n,) or F.ndim!=2 or F.shape[0]!=n or not n or not F.shape[1]:
         raise ValueError('Check lengths and control columns')
-    m=np.ones((1,n)) if multiplicity is None else np.atleast_2d(np.asarray(multiplicity,float))
-    if m.ndim!=2 or m.shape[1]!=n or (m<0).any() or (m.sum(1)<=0).any():
+    m=np.ones((1,n)) if multiplicity is None else np.atleast_2d(floats(multiplicity))
+    if m.ndim!=2 or not len(m) or m.shape[1]!=n or (m<0).any() or (m.sum(1)<=0).any():
         raise ValueError('Empty or invalid counts')
     if not all(np.isfinite(a).all() for a in [x,F,m]):raise ValueError('Nonfinite data')
     p=m/m.sum(1,keepdims=True)
     h=p[:,None,:]*F.T
     A=h@F
-    inv=_inv(A)
+    inv=gram_inverse(A)
     z=x-((inv@(h@x)[:,:,None])[:,:,0]@F.T)
     sd=np.sqrt((z*z*p).sum(1))
-    if (sd<1.e-9).any():raise ValueError('Exposure not identified')
+    if (sd<=1.e-9*np.sqrt(p@(x*x))).any():raise ValueError('Exposure not identified')
     r=z/sd[:,None]
     pr=p*r
-    if max(abs(pr@F).max(),abs(pr.sum(1)).max())>1.e-7:
+    if max(abs((pr@F)/gram_scales(A)).max(),abs(pr.sum(1)).max())>1.e-7:
         raise ValueError('Check the control span and intercept')
     scale=abs(pr).sum(1)/2.
     return SimpleNamespace(p=p,F=F,x=x,h=h,A=A,inv=inv,sd=sd,r=r,pr=pr,scale=scale)
@@ -58,8 +58,7 @@ def project(a,kernel,strata=None,return_terms=False):
     """
     n=len(a.x)
     K=_probabilities(kernel,n)
-    lab=np.zeros(n,int) if strata is None else np.asarray(strata)
-    if lab.shape!=(n,):raise ValueError('One stratum per row')
+    lab=np.zeros(n,int) if strata is None else row_labels(strata,n,'stratum')
     names,ix=np.unique(lab,return_inverse=True)
     ix=ix.ravel()
     b=len(a.p);d=a.F.shape[1]
@@ -80,13 +79,7 @@ def project(a,kernel,strata=None,return_terms=False):
         rhs-=(c@s[:,:,None])[:,:,0]
         lhs-=(c*inv[:,None,:])@c.swapaxes(1,2)
         if return_terms:terms.append((s,c,inv))
-    # Use the full-design Gram norm as the tolerance reference. Residual
-    # Gram matrices can vanish if the latent class reveals every control.
-    ev,U=np.linalg.eigh((lhs+lhs.swapaxes(1,2))/2.)
-    eps=1.e-10*np.max(np.abs(a.A),axis=(1,2))[:,None]
-    if (ev < -100.*eps).any():raise ArithmeticError('Inconsistent residual gram')
-    b0=(U.swapaxes(1,2)@rhs[:,:,None])[:,:,0]
-    beta=(U@np.divide(b0,ev,out=np.zeros_like(b0),where=ev>eps)[:,:,None])[:,:,0]
+    beta=(gram_inverse(lhs,a.A)@rhs[:,:,None])[:,:,0]
     g=base+np.sum(rhs*beta,axis=1)
     if (g>1.+1.e-7).any():raise ArithmeticError('Projection exceeds unit norm')
     out=SimpleNamespace(g=np.clip(g,0.,1.),simple=base,tv=tv/(2.*a.scale))
@@ -98,24 +91,36 @@ def project(a,kernel,strata=None,return_terms=False):
 
 def response(a,y):
     """Covariances and second moments. Columns of y set reference origins."""
-    Y=np.asarray(y,float)
+    Y=floats(y)
     if Y.ndim==1:Y=Y[:,None]
     if Y.ndim!=2 or Y.shape[0]!=len(a.x) or not np.isfinite(Y).all():
         raise ValueError('Use one or more finite outcome columns')
     g=a.h@Y
     coef=a.inv@g
     var=a.p@(Y*Y)
-    residual=var-np.sum(g*coef,axis=1)
-    return SimpleNamespace(cov=a.pr@Y,v=var,residual=np.maximum(residual,0.))
+    # Subtract the predictions before squaring. Subtracting two raw second
+    # moments can erase the entire residual at a large reference origin.
+    error=Y-a.F@coef
+    residual=np.einsum('bi,bij,bij->bj',a.p,error,error)
+    return SimpleNamespace(cov=a.pr@Y,v=var,residual=residual)
+
+def _draws(*values):
+    """Match a length-B vector to the draw axis of a (B, outcomes) result."""
+    arrays=list(map(floats,values))
+    n=next((len(x) for x in arrays if x.ndim==2 and len(x)>1),None)
+    return np.broadcast_arrays(*(x[:,None] if x.shape==(n,) else x for x in arrays))
 
 def slack(cov,second,g):
     """Measures in one outcome's units. Use unit-norm exposure covariance.
 
     The signed gap is positive for a negative outcome response beyond
     the ceiling. Report uncensored values and infer before truncation.
+    For arrays (draws, outcomes), vectors of length draws are paired by
+    draw. Use g[None,:] for a separate projection length per outcome.
     """
-    c,v,h=np.broadcast_arrays(*(np.asarray(x,float) for x in [cov,second,g]))
-    if (v<=0).any() or np.any(c*c>v+1.e-7) or (h<0).any() or (h>1).any():
+    c,v,h=_draws(cov,second,g)
+    if (not all(np.isfinite(x).all() for x in (c,v,h)) or (v<=0).any()
+            or np.any(c*c>v*(1.+1.e-7)) or (h<0).any() or (h>1).any()):
         raise ValueError('Check second moments and projection length')
     rho=np.abs(c)/np.sqrt(v)
     lim=np.sqrt(v*h)
@@ -131,8 +136,10 @@ def min_reweight_ratio(rho,g):
     Here q = K_new / K_ref on the same support. The host distribution
     and conditional-mean hypothesis must be fixed. A value below one
     implies no requirement, and an infinite value excludes finite tilts.
+    Vectors are paired by draw as in slack.
     """
-    t,sq=np.broadcast_arrays(np.abs(np.asarray(rho,float)),np.asarray(g,float))
+    t,sq=_draws(rho,g)
+    t=np.abs(t)
     if (not np.isfinite(t).all() or not np.isfinite(sq).all() or
         np.max(t)>1.+1.e-9 or np.min(sq)<0. or np.max(sq)>1.):
         raise ValueError('Invalid absolute correlation or squared length')
@@ -149,14 +156,13 @@ def latent_moments(a,weights,kernel,strata=None):
     different response laws. The joint object by class table is implicit.
     """
     n=len(a.x)
-    w=np.asarray(weights,float)
+    w=floats(weights)
     if w.ndim!=3 or w.shape[0]!=len(a.p) or w.shape[2]!=n:
         raise ValueError('Expected batch by contrasts by object')
     if not np.isfinite(w).all() or np.any((a.p[:,None,:]==0.)&(w!=0.)):
         raise ValueError('Weights must vanish on omitted objects')
     K=_probabilities(kernel,n)
-    lab=np.zeros(n,int) if strata is None else np.asarray(strata)
-    if lab.shape!=(n,):raise ValueError('Invalid strata')
+    lab=np.zeros(n,int) if strata is None else row_labels(strata,n,'stratum')
     names,ix=np.unique(lab,return_inverse=True)
     ix=ix.ravel()
     arr=np.concatenate([a.h,w],axis=1)
@@ -179,7 +185,7 @@ def combine_latent(moments,table=None,linear=False):
     """
     base=np.zeros_like(moments.full)
     if table is not None:
-        x=np.asarray(table,float)
+        x=floats(table)
         if x.ndim!=2 or x.shape[0]!=moments.terms[0][0].shape[-1] or not np.isfinite(x).all():
             raise ValueError('One row per latent state')
         if not linear and (not np.allclose(x.sum(1),1.) or not ((x==0.)|(x==1.)).all()):
@@ -189,7 +195,7 @@ def combine_latent(moments,table=None,linear=False):
         if linear:
             u=arr@x
             gram=(mass[:,None,:]*x.T)@x
-            base+=u@_inv(gram)@u.swapaxes(1,2)
+            base+=u@gram_inverse(gram)@u.swapaxes(1,2)
         else:
             y,w=(mass,arr) if table is None else (mass@x,arr@x)
             base+=np.divide(w,y[:,None,:],out=np.zeros_like(w),where=y[:,None,:]>0.)@w.swapaxes(1,2)
@@ -205,12 +211,7 @@ def gram_from_projection(moments,projected,add=0):
     left=moments.full-projected
     x=left[:,:d,:d]
     y=left[:,:d,d:]
-    U=(x+x.swapaxes(1,2))*.5
-    e,v=np.linalg.eigh(U)
-    tol=1.e-10*np.max(np.abs(moments.full[:,:d,:d]),axis=(1,2))[:,None]
-    if np.any(e < -100.*tol):raise ArithmeticError('Inconsistent latent Gram')
-    t=v.swapaxes(1,2)@y
-    gram=projected[:,d:,d:]+t.swapaxes(1,2)@np.divide(t,e[:,:,None],out=np.zeros_like(t),where=(e>tol)[:,:,None])
+    gram=projected[:,d:,d:]+y.swapaxes(1,2)@gram_inverse(x,moments.full[:,:d,:d])@y
     return (gram+gram.swapaxes(1,2))*.5
 
 
@@ -223,15 +224,14 @@ def cone_length(gram,cov,tol=1.e-7):
     """
     from scipy.linalg import solve_triangular
     from scipy.optimize import nnls
-    a=np.asarray(gram,float)
-    c=np.atleast_2d(np.asarray(cov,float))
+    a=floats(gram)
+    c=np.atleast_2d(floats(cov))
     if a.ndim!=2 or c.ndim!=2 or a.shape!=(c.shape[1],c.shape[1]) or not np.isfinite(c).all():
         raise ValueError('Check objective and matrix dimensions')
     if a.size==0:
         z=np.zeros(len(c))
         return SimpleNamespace(lower=z,upper=z,weights=np.zeros_like(c))
-    if not np.allclose(a,a.T,rtol=1.e-8,atol=1.e-11) or not np.isfinite(a).all():
-        raise ValueError('Expected a symmetric matrix')
+    check_covariance(a,'Gram matrix')
     scale=np.sqrt(np.diag(a))
     if (scale<=0.).any():raise ValueError('Nonpositive diagonal')
     mat=.5*(a+a.T)/scale[:,None]/scale
@@ -258,19 +258,19 @@ def ordered_length(moments,selector,table,add=0):
     each tested contrast must be orthogonal to those controls. This
     function does not impose equal thresholds or slopes across strata.
     """
-    Z=np.asarray(table,float)
+    Z=floats(table)
     if Z.ndim!=2 or not ((Z==0.)|(Z==1.)).all() or not np.allclose(Z.sum(1),1.):
         raise ValueError('Use a hard class mapping')
     step=np.cumsum(Z[:,::-1],axis=1)[:,::-1]
     d=moments.d+add
     F=moments.full[:,:d,:d]
-    inv=_inv(F)
+    inv=gram_inverse(F)
     batch=len(F)
-    which=np.asarray(selector,float)
+    which=floats(selector)
     n=moments.full.shape[1]-d
-    if which.ndim!=3 or which.shape[0]!=batch or which.shape[2]!=n:
+    if which.ndim!=3 or which.shape[0]!=batch or which.shape[2]!=n or not np.isfinite(which).all():
         raise ValueError('Provide selectors per batch and contrast')
-    if np.max(abs(which@moments.full[:,d:,:d]))>1.e-6:
+    if np.max(abs((which@moments.full[:,d:,:d])/gram_scales(F)[:,None,:]))>1.e-6:
         raise ValueError('The contrasts must balance controls')
     cum=[(p@step,h@step) for p,h in moments.terms]
     upper=[];lower=[]

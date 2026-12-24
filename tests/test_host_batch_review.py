@@ -64,6 +64,37 @@ class BatchReview(unittest.TestCase):
                 self.assertEqual(t.status.tolist(), ["no_host"] * 3)
                 self.assertEqual(list(t.columns[:5]), ["name", "ra", "dec", "z", "z_err"])
 
+    def test_pass_through_nullable_ids_remain_exact_in_memory_and_csv(self):
+        data = pd.DataFrame(dict(name=["001", "002"], ra=[150., 151.], dec=0.,
+                                 HOST_OBJID=pd.array([2**53 + 1, None], dtype="Int64")), index=[9, 8])
+        with TemporaryDirectory() as tmp, patch.object(Q, "gather", return_value=({}, {})):
+            out = Path(tmp) / "SYNTHETIC.csv"
+            for _ in range(2):
+                t = Q.find_hosts(data, out, verbose=False)
+                self.assertEqual(str(t.HOST_OBJID.iat[0]), "9007199254740993")
+                self.assertTrue(pd.isna(t.HOST_OBJID.iat[1]))
+                self.assertIn("9007199254740993", out.read_text())
+
+    def test_distance_frame_is_explicit_and_part_of_each_cache_key(self):
+        ls = pd.DataFrame([dict(ra=150.+1/3600, dec=0., type="EXP", shape_r=1., shape_e1=0., shape_e2=0.,
+                                flux_r=100., flux_g=80.)])
+        data = pd.DataFrame(dict(name="SYNTHETIC", ra=150., dec=0., z=.01, z_cmb=[.009, .011]))
+        with TemporaryDirectory() as tmp, patch.object(Q, "gather", return_value=({"ls": ls}, {})) as gather:
+            out = Path(tmp) / "out.csv"
+            default = Q.find_hosts(data, out, verbose=False)
+            self.assertEqual(default.sep_kpc.nunique(), 1)
+            gather.reset_mock()
+            for _ in range(2):
+                result = Q.find_hosts(data, out, z_cmb_column="z_cmb", verbose=False)
+                self.assertEqual(result.z_cmb.tolist(), [.009, .011])
+                self.assertLess(result.sep_kpc.iat[0], result.sep_kpc.iat[1])
+                self.assertLess(result.logm_proxy.iat[0], result.logm_proxy.iat[1])
+                self.assertEqual(gather.call_count, 2)
+            data.loc[0, "z_cmb"] = np.nan
+            result = Q.find_hosts(data, out, z_cmb_column="z_cmb", verbose=False)
+            self.assertTrue(pd.isna(result.sep_kpc.iat[0]))
+            self.assertEqual(gather.call_count, 3)
+
     def test_no_input_column_replaces_another(self):
         t = pd.DataFrame(dict(name=["A"], ra=[150.], dec=[0.], in_status=["mine"], status=["x"]))
         with TemporaryDirectory() as tmp, patch.object(Q, "gather", return_value=({}, {})):

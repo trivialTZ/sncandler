@@ -10,6 +10,13 @@ from sncandler.gaussian_moments import weighted_monomials
 
 
 class Moments(unittest.TestCase):
+    def test_impossible_noise(self):
+        # A correlation above one can mimic an intrinsic cross moment.
+        with self.assertRaises(ValueError):
+            weighted_monomials([[1., 2.]], [[[1., .2], [.2, .01]]], (), lambda _: 1.)
+        with self.assertRaises(ValueError):
+            weighted_monomials(np.ma.array([[1.]], mask=True), [[[.1]]], (), lambda _: 1.)
+
     def test_joint_tilted_moments(self):
         # Gauss-Hermite integration for coupled errors and a nonseparable tilt.
         x, w = np.polynomial.hermite.hermgauss(24)

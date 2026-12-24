@@ -51,6 +51,12 @@ class Photometry(unittest.TestCase):
         self.assertAlmostEqual((m * yy).sum(), 19.6, 2)
         self.assertIsNone(Z.placed(P, 5.0, 20.0, (41, 41)))
 
+    def test_bad_wcs_coordinates_are_off_image_and_bad_psfs_fail_clearly(self):
+        self.assertIsNone(Z.placed(stamp(), np.nan, 20, (41, 41)))
+        for img in (np.zeros((15, 15)), np.ones((12, 12)), np.full((15, 15), np.nan)):
+            with self.assertRaisesRegex(ValueError, "PSF"):
+                Z.placed(img, 20, 20, (41, 41))
+
     def test_flux_unbiased_and_errors_right(self):
         """SYNTHETIC: 400 sources of 2000 DN, sky noise 5 DN, Poisson with gain 6.2, random sub-pixel positions."""
         rng, P, sig, g, F = np.random.default_rng(1), stamp(), 5.0, 6.2, 2000.0
@@ -151,6 +157,12 @@ class Photometry(unittest.TestCase):
         self.assertLess(abs(j["amp"][1] - 9000), 4 * np.sqrt(j["cov"][1, 1]))
         self.assertGreater(s["amp"][0] / 3000, 1.2)                         # a single fit takes the neighbour's light
 
+    def test_joint_fit_without_enough_independent_pixels(self):
+        data = np.full((41, 41), np.nan)
+        data[20, 20] = 100.0
+        result = Z.fit_psf(data, stamp(), (20, 20), others_xy=[(21, 20)], sigma=1.0)
+        self.assertFalse(np.isfinite(result["amp"]).any())
+
     def test_psf_flux_zero_point_quality(self):
         rng, P = np.random.default_rng(3), stamp()
         h = header(magzp=26.0)
@@ -192,6 +204,19 @@ class Photometry(unittest.TestCase):
         m = Z.psf_flux(d + 1000 * gpix(d.shape, 30.5, 30.5, 1.1), header(62), stamp(), RA0, DEC0)
         self.assertTrue("masked" in m["quality"] and not m["usable"])
 
+    def test_no_growing_masks_only_the_fill(self):
+        d = np.random.default_rng(20).normal(0, 5, (41, 41))
+        d[:, :3] = -1e4
+        np.testing.assert_array_equal(np.isnan(Z.mask_edges(d, grow=0)), d == -1e4)
+
+    def test_bad_noise_estimate_is_not_a_detection(self):
+        """SYNTHETIC: a zero-filled cutout has no sky noise from which to assign a weight."""
+        d = np.zeros((41, 41))
+        d[8:33, 8:33] = 1000 * stamp()
+        m = Z.psf_flux(d, header(), stamp(), RA0, DEC0)
+        self.assertFalse(m["usable"])
+        self.assertIn("noise", m["quality"])
+
     def test_centroid_finds_offset(self):
         """SYNTHETIC: the source sits 0.5" east and 0.3" south of the given position on 6 images."""
         rng, P, h = np.random.default_rng(5), stamp(1.2), header()
@@ -205,6 +230,18 @@ class Photometry(unittest.TestCase):
 
 
 class Injection(unittest.TestCase):
+    def test_null_injection_keeps_a_pull_without_dividing_by_zero(self):
+        rng = np.random.default_rng(18)
+        ims = [dict(data=rng.normal(0, 5, (41, 41)), header=header(), psf=stamp())]
+        sites = pd.DataFrame(dict(ra=[RA0], dec=[DEC0]))
+        with np.errstate(divide="raise", invalid="raise"):
+            r = Z.recover(ims, sites, [0.0, 2e5], rng=rng)
+            b = Z.bias_table(r)
+        self.assertTrue(np.isfinite(r.pull.iloc[0]))
+        self.assertTrue(np.isnan(r.ratio.iloc[0]) and np.isnan(r.ratio_raw.iloc[0]))
+        self.assertTrue(np.isnan(b.flux0_over_inj.iloc[0]))
+        self.assertTrue(np.isfinite(b.ratio_mean.iloc[1]))
+
     def test_recover_blank_and_bias_table(self):
         rng, P = np.random.default_rng(6), stamp()
         ims = [dict(data=rng.normal(0, 5, (41, 41)), header=header(magzp=26.0 + 0.1 * k), psf=P, epoch=dict(mjd=59000.0 + k, band="ztfr"))
@@ -255,6 +292,24 @@ class Injection(unittest.TestCase):
         x, y = WCS(h).all_world2pix(b.ra, b.dec, 0)
         self.assertTrue(np.all(np.hypot(x - 60, y - 60) > 3))
         self.assertTrue(np.all((np.abs(x - 40) > 10) | (np.abs(y - 40) > 10)))
+
+    def test_blanks_need_coverage_and_a_flat_sky_is_not_missing(self):
+        ref = np.full((81, 81), 42.0)
+        ref[30:51, 30:51] += 10.0
+        m = Z.host_light(ref, header(81), RA0, DEC0, sky="border")
+        self.assertEqual(m["sky"], 42.0)
+        self.assertAlmostEqual(m["sb"], 26.0 - 2.5 * np.log10(10.0 / PS ** 2))
+        ref[:] = np.nan
+        self.assertTrue(Z.blank_sites(ref, header(81)).empty)
+        ref[0:25] = np.random.default_rng(12).normal(0, 1, (25, 81))
+        b = Z.blank_sites(ref, header(81))
+        self.assertGreater(len(b), 0)
+        self.assertTrue(all(Z.pixel(header(81), r, d)[1] < 23 for r, d in zip(b.ra, b.dec)))
+
+    def test_blank_sites_avoid_across_ra_zero(self):
+        h = header(81, ra=0.0001)
+        b = Z.blank_sites(np.zeros((81, 81)), h, avoid=[(359.9999, DEC0)])
+        self.assertTrue(all(np.hypot(x - 40, y - 40) > 5 for x, y in (Z.pixel(h, r, d) for r, d in zip(b.ra, b.dec))))
 
 
 class Requests(unittest.TestCase):
@@ -311,6 +366,14 @@ class Requests(unittest.TestCase):
         with self.assertRaises(Z.NoImage):
             Z.cutout(dict(e, filefracday=20190101123456, field=1, filtercode="zg", ccdid=1, qid=1), 10.3, 1.0)
 
+    def test_newly_available_file_beats_an_old_absence(self):
+        url = "https://irsa.ipac.caltech.edu/synthetic"
+        d, key = Z._key(url)
+        d.mkdir(parents=True)
+        (d / "NOIMAGE.txt").write_text(f"{key} 403 2026-01-01T00:00:00Z\n")
+        (d / f"{key}.fits").write_bytes(b"SIMPLE  SYNTHETIC")       # successful refresh after the release
+        self.assertEqual(Z._get(url), b"SIMPLE  SYNTHETIC")
+
     def test_epochs_parse_and_quality(self):
         csv = ("in_row_id,in_ra,in_dec," + Z.EPOCH_COLUMNS + "\n"
                "1,1,1,500,3,2,10,zg,20190101123456,2458484.623456,2.1,20.4,0,2023-01-01 00:00:00+00,1,30,1.1,1,1,1,1,1,1,1,1\n"
@@ -330,6 +393,17 @@ class Requests(unittest.TestCase):
         self.assertAlmostEqual(t.mjd.iloc[0], 58484.123456, 6)
         self.assertIn("obsjd>=2458480.5", seen["WHERE"])
         self.assertIn("'zg','zr'", seen["WHERE"])
+
+        Q.fetch = lambda *a, **kw: csv.replace("2.1,20.4", ",").encode()
+        self.assertEqual(Z.epochs(1.0, 1.0).quality.iloc[0], "maglimit;seeing")
+        Q.fetch = lambda *a, **kw: csv.replace("2458484.623456", "").replace(",zg,20190101", ",zx,20190101").encode()
+        self.assertEqual(Z.epochs(1.0, 1.0).quality.iloc[-1], "obsjd;filtercode")
+
+    def test_empty_metadata_table_preserves_the_mask_columns(self):
+        Q.fetch = lambda *a, **kw: (Z.EPOCH_COLUMNS + "\n").encode()
+        t = Z.light_curve(RA0, DEC0, (58480, 58600), verbose=False)
+        self.assertIn("flux", t[t.usable & ~t.is_baseline])
+        self.assertEqual(len(t), 0)
 
 
 class LightCurve(unittest.TestCase):
@@ -394,6 +468,28 @@ class LightCurve(unittest.TestCase):
             self.assertEqual(sorted(x.mjd), want)
         t3 = Z.light_curve(RA0, DEC0, (58480, 58600), n_baseline=4, pick="spread", max_files=1000, verbose=False)
         self.assertGreater(t3[t3.is_baseline].mjd.max() - t3[t3.is_baseline].mjd.min(), 400)
+
+    def test_baseline_never_reuses_a_measured_epoch(self):
+        """SYNTHETIC: the requested light curve extends into the pre-SN years."""
+        t = Z.light_curve(RA0, DEC0, (58480, 58600), start=58300, max_files=1000, verbose=False)
+        self.assertFalse(t.filefracday.duplicated().any())
+        self.assertTrue((t.loc[t.is_baseline, "mjd"] > 58600).all())
+        self.assertEqual(len(t), len(self.E))
+        self.assertEqual((~t.is_baseline).sum(), 42)
+
+    def test_epoch_budget_with_two_bands(self):
+        for n in (0, 1, 3, 5):
+            t = Z.light_curve(RA0, DEC0, (58480, 58600), max_epochs=n, n_baseline=4, verbose=False)
+            self.assertEqual((~t.is_baseline).sum(), n)
+            self.assertEqual(t.band.nunique(), min(n, 2))
+        with self.assertRaisesRegex(ValueError, "integers"):
+            Z.light_curve(RA0, DEC0, (58480, 58600), max_epochs=1.5, verbose=False)
+
+    def test_unknown_reference_dates_do_not_certify_a_clean_reference(self):
+        prev = Z.references
+        Z.references = lambda *a, **k: prev(*a, **k).assign(start_mjd=np.nan)
+        t = Z.light_curve(RA0, DEC0, (58480, 58600), max_epochs=2, n_baseline=4, verbose=False)
+        self.assertTrue(all(g["ref_holds_sn"] is None for g in t.attrs["report"]["groups"]))
 
     def test_seeing_dependent_psf_error_is_reported(self):
         """SYNTHETIC bright source (S/N about 400): below 1.8" it is 4 % narrower than the stamp.  The table shows it and a warning says it;

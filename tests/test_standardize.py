@@ -1,5 +1,6 @@
 """Offline tests of sncandler.standardize on SYNTHETIC samples.  Run: python -m pytest -q tests/test_standardize.py"""
 import sys, unittest, warnings
+from unittest.mock import patch
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
@@ -16,7 +17,81 @@ def rows(d, k):
     return {a: v[k] for a, v in d.items()}
 
 
+class Diagnostics(unittest.TestCase):
+    def test_weights_have_the_same_support_and_no_cross_product(self):
+        w = np.ma.array([1.e250, 1.e250, 1.e300], mask=[0, 0, 1])
+        self.assertEqual(S.effective_n(w), 2.)
+        self.assertEqual(S.weighted_quantile([[1.], [3.], [100.]], w, .5), 2.)
+        self.assertTrue(np.isnan(S.weighted_quantile([1.], [0.], [.2, .8])).all())
+        with self.assertRaises(ValueError):
+            S.effective_n([1., -1.])
+        with self.assertRaises(ValueError):
+            S.weighted_quantile([1., 2.], [1., 1., 1.], .5)
+
+    def test_probability_one_and_missing_data(self):
+        tab = S.reliability([[0.], [.75], [1.], [np.nan]], [0, 1, 1, 1], [0., .5, 1.])
+        self.assertEqual(tab.n.tolist(), [1, 2])
+        np.testing.assert_allclose(tab.stated, [0., .875])
+        for p, t in [([1.1], [1]), ([.2], [-1])]:
+            with self.assertRaises(ValueError):
+                S.reliability(p, t)
+        for n in (0, 1):
+            tab = S.binned(np.arange(6)[:, None], np.arange(6), [0., 5.], n_boot=n)
+            self.assertEqual(tab.n.tolist(), [6])
+            self.assertTrue(tab.err.isna().all())
+        with self.assertRaises(ValueError):
+            S.binned([1., 2.], [3., 4.], [0., 2., 1.])
+
+    def test_unknown_or_negative_width_error_cannot_suppress_warning(self):
+        for e in ([0., np.nan], [-.01, .02]):
+            with self.assertRaisesRegex(ValueError, "width_err"):
+                S.design(["s", "s"], width=[-1., 1.], width_err=e)
+
+
 class LeastSquares(unittest.TestCase):
+    def test_nuisance_age_units_do_not_change_a_step_or_its_draws(self):
+        x, t = np.tile([0., 1.], 50), np.linspace(1, 12, 100)
+        y = .3 + .05*x + .002*t + .01*np.random.default_rng(1).normal(size=100)
+        # Gyr and years describe identical fits, including when few hosts carry the step.
+        for label in (x, x * (t < 2)):
+            out = []
+            for u in (1, 1e9):
+                N = np.c_[np.ones(100), t*u]
+                e = S.effect(y, label, N, n_boot=20)
+                out.append(np.r_[e["value"], e["se"], e["se_sandwich"], e["draws"], S.ols(np.c_[label, N], y)[0]])
+            np.testing.assert_allclose(*out, atol=1e-12)
+
+    def test_redshift_column_vector_preserves_survey_trends(self):
+        z, g = np.tile(np.linspace(.01, .11, 30), 2), np.repeat([0, 1], 30)
+        y = (1 - 2*g) * (z - .06)
+        X = S.design(g, z=z[:, None])
+        np.testing.assert_array_equal(X, S.design(g, z=z))
+        self.assertAlmostEqual(S.effect(y, y > 0, X, n_boot=0)["value"], 0.)
+        with self.assertRaisesRegex(ValueError, "z.*shape"):
+            S.design(g, z=np.c_[z, z])
+
+    def test_residual_has_one_value_per_row(self):
+        x = np.arange(10.)
+        np.testing.assert_allclose(S.residual(x[:, None], x, x, x, .15, 3.), (.15 - 3.) * x)
+        with self.assertRaisesRegex(ValueError, "mB.*shape"):
+            S.residual(np.c_[x, x], x, x, x, .15, 3.)
+
+    def test_units_do_not_change_the_sandwich_error(self):
+        r = np.random.default_rng(126)
+        x = r.normal(500, 50, 200)
+        y = .0002 * x + r.normal(0, .1, len(x))
+        out = [S.effect(y, x * u, np.ones(len(y)), n_boot=0) for u in (1, 1e6)]
+        self.assertAlmostEqual(out[0]["se_sandwich"], out[1]["se_sandwich"] * 1e6, places=12)
+
+    def test_saturated_model_has_no_scatter_estimate(self):
+        e = S.effect([.1, .2], [1., 0.], np.ones(2), n_boot=20)
+        self.assertAlmostEqual(e["value"], -.1)
+        self.assertTrue(np.isnan(e["se"]) and "degrees of freedom" in e["reason"])
+
+    def test_cluster_error_needs_independent_hosts(self):
+        y = np.random.default_rng(0).normal(0, .1, 20)
+        self.assertTrue(np.isnan(S.sandwich(np.ones((20, 1)), y, ["one"] * 20)).all())
+
     def test_one_kind_of_host_has_no_step(self):
         r = np.random.default_rng(0)
         g, x = np.repeat(["A", "B", "C"], 200), r.integers(0, 2, 600).astype(float)
@@ -57,6 +132,8 @@ class LeastSquares(unittest.TestCase):
             self.assertGreater(np.mean(abs(v) < 1.96 * q), .88)
         one = S.effect(r.normal(size=60), r.random(60), np.ones((60, 1)), ["the same host"] * 60, n_boot=10)
         self.assertGreater(one["se"], .2)                    # it was 0
+        self.assertTrue(np.isnan(one["se_boot"]))
+        self.assertIn("one host", one["reason"])
 
     def test_supernova_without_host_id_is_its_own_host(self):
         r = np.random.default_rng(2)
@@ -91,6 +168,60 @@ class LeastSquares(unittest.TestCase):
 
 
 class Tripp(unittest.TestCase):
+    def test_one_host_is_not_a_bootstrap_population(self):
+        d = sample(150, seed=17)
+        fit = S.fit_tripp(**d)
+        with self.assertRaisesRegex(ValueError, "two.*host"):
+            S.bootstrap_tripp(fit, ["only"] * 150, n_boot=6)
+        with self.assertRaisesRegex(ValueError, "n_boot"):
+            S.bootstrap_tripp(fit, np.arange(150), n_boot=-1)
+        rows = S.tripp_by_group(**d, groups=["one"] * 150, cluster=["only"] * 150, n_boot=6)
+        self.assertIn("host", rows.reason.iloc[0])
+        self.assertTrue(np.isnan(rows.se.iloc[0]))
+
+    def test_solver_success_with_invalid_curvature_is_flagged(self):
+        d = sample(150, seed=17)
+        cov = S.eiv.covariance
+
+        def flat(*a, **kw):
+            names, matrix = cov(*a, **kw)
+            return names, np.full_like(matrix, np.nan)
+
+        with patch.object(S.eiv, "covariance", flat), self.assertWarnsRegex(UserWarning, "minimum"):
+            f = S.fit_tripp(**d)
+        self.assertFalse(f["converged"])
+        self.assertTrue(np.isnan(f["step"]))
+
+    def test_distances_and_groups_are_checked(self):
+        d = sample(100, seed=5)
+        with self.assertRaisesRegex(ValueError, "negative.*sigma_mu.*rows 8"):
+            S.fit_tripp(**d, sigma_mu=np.where(np.arange(100) == 8, -.2, .03))
+        for g in (np.ma.masked_where(np.arange(100) == 8, np.arange(100) % 2),
+                  np.where(np.arange(100) == 8, np.nan, np.arange(100) % 2)):
+            with self.assertRaisesRegex(ValueError, "survey.*rows 8"):
+                S.fit_tripp(**d, groups=g)
+            with self.assertRaisesRegex(ValueError, "survey.*rows 8"):
+                S.tripp_by_group(**d, groups=g, n_boot=1)
+
+    def test_masked_photometry_is_not_a_residual(self):
+        x = np.ma.masked_array([18., 999.], mask=[False, True])
+        y = S.residual(x, [0., 0.], [0., 0.], [37., 37.], .15, 3., -19.)
+        self.assertTrue(y[0] == 0 and np.isnan(y[1]))
+
+    def test_nonconvergence_cannot_pass_as_a_fit_or_draw(self):
+        d = sample(120, seed=5)
+        f = S.fit_tripp(**d)
+        stopped = dict(S.eiv.fit(f["_data"], maxiter=2))
+        self.assertFalse(stopped["failed"] or stopped["converged"])
+        with patch.object(S.eiv, "fit", return_value=stopped):
+            with self.assertWarnsRegex(UserWarning, "converge"):
+                bad = S.fit_tripp(**d)
+            self.assertTrue(np.isnan(bad["step"]) and np.isnan(bad["cov"].to_numpy()).all())
+            with self.assertWarnsRegex(UserWarning, "6 of 6"):
+                boot = S.bootstrap_tripp(f, np.arange(120), n_boot=6)
+            self.assertEqual(boot["n_lost"], 6)
+            self.assertTrue(np.isnan(boot["step"]))
+
     def test_no_step_without_two_kinds_of_host(self):
         d = sample(400, step=.06, seed=3)
         k = d["p_low"] == 0

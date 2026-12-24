@@ -6,7 +6,8 @@ from __future__ import annotations
 import numpy as np
 from scipy import sparse
 from scipy.spatial.distance import cdist
-from .lightcurve_bounds import survey_blocks, augmented, cost_bound
+from .lightcurve_bounds import _design, survey_blocks, augmented, cost_bound
+from .samples import floats
 
 
 def rect_edges(u,group):
@@ -17,7 +18,7 @@ def rect_edges(u,group):
     The intervening point splits the pair into two shorter index intervals.
     Induction applies even with ties and duplicate (x,y) coordinates.
     """
-    u=np.asarray(u,float)
+    u=floats(u)
     if u.shape!=(len(group),2) or not np.isfinite(u).all():
         raise ValueError('Expected two finite coordinates for each group member')
     ids=[]; js=[]
@@ -43,12 +44,11 @@ def optimal_weights(xy,exposure,control,group,scale,radius,*,tol=2.e-7):
     Estimate the actual cluster variance separately after response read.
     """
     import clarabel as cb
+    xy,z,scale=_design(xy,exposure,scale)
     n=len(xy)
-    xy=np.asarray(xy,float)
-    z=np.asarray(exposure,float)
-    if radius<=0 or not np.isfinite(radius) or z.shape!=(n,) or np.any(np.asarray(scale)<=0):
+    if radius<=0 or not np.isfinite(radius) or np.any(scale<=0) or not 0<tol<np.inf:
         raise ValueError('Specify positive radius and coordinate scales, and an exposure per row')
-    u=xy*np.asarray(scale,float)
+    u=xy*scale
     f=augmented(control,xy,group)
     t=z-f@(f.T@z)
     sn=np.linalg.norm(t)

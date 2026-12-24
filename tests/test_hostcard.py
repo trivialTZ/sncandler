@@ -9,8 +9,10 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np, pandas as pd
-from sncandler import cli, dossier as D, hostcard as HC, hostsed, hostspectra as HSP, query as Q
+from sncandler import cli, dossier as D, hostcard as HC, hostsed, hostspectra as HSP, query as Q, sedgrids
 from test_dossier import fake_fetch
+
+requires_colour_grid = unittest.skipUnless(sedgrids.find("eazy"), "colour templates unavailable: sncandler data --sed --get")
 
 
 def phot(method="catalogue", bad=False, flags=(), bands=("galex_nuv", "decam_g", "decam_r", "decam_z", "wise_w1"), host=None):
@@ -64,6 +66,93 @@ class Env(unittest.TestCase):
 
 
 class Body(Env):
+    def test_missing_templates_leave_independent_measurements(self):
+        from sncandler import measure
+        for have_sed in (False, True):
+            d = D.Dossier("SYNTHETIC")
+            with mock.patch.object(measure, "mass_from_tractor", side_effect=Q.SourceDown("SYNTHETIC colour grid down")), \
+                    mock.patch.object(hostsed, "assemble", return_value=phot()), \
+                    mock.patch.object(hostsed, "fit", return_value=fit(), side_effect=None if have_sed else sedgrids.Missing("SYNTHETIC SSP grid missing")):
+                HC.body(d, found_host(), 10., 20.001, .03, .031, .3)
+            self.assertIn("host_re_kpc", d.values)
+            self.assertIn("sn_d_dlr", d.values)
+            self.assertEqual("host_logm" in d.values, have_sed)
+            self.assertEqual(sum(a["status"] == D.FAILED for a in d.asked), 1 if have_sed else 2)
+
+    def test_no_distance_does_not_revert_to_heliocentric_redshift(self):
+        d = D.Dossier("SYNTHETIC")
+        with mock.patch.object(hostsed, "assemble", return_value=phot()), mock.patch.object(hostsed, "fit", return_value=fit()) as sed:
+            HC.body(d, HC.given_host(10., 20.), None, None, .001, -.0001, .3)
+        sed.assert_not_called()
+        self.assertNotIn("host_logm", d.values)
+
+    def test_no_unusable_size_or_rate_on_the_card(self):
+        """A SYNTHETIC point source and a failed SED do not measure a radius or a UV+IR rate."""
+        p = phot(host=dict(TRACTOR, type="PSF", shape_r=0.0))
+        d, _ = self.body(p, fit())
+        self.assertNotIn("host_re_arcsec", d.values)
+        self.assertNotIn("host_re_kpc", d.values)
+        ir = phot(bands=("galex_fuv", "decam_g", "decam_r", "decam_z", "wise_w1", "wise_w3", "wise_w4"))
+        flags = [dict(code="agn_w1w2", level="bad", text="AGN light contaminates the rates")]
+        d, _ = self.body(ir, fit(grades=("ok", "bad", "ok"), flags=flags), uvir=0.8)
+        self.assertNotIn("host_log_sfr", d.values)
+        self.assertNotIn("host_log_sfr_uvir", d.values)
+        self.assertIn("AGN", d.values["host_log_sfr_grade"]["note"])
+
+    def test_sed_without_a_fit_is_not_found(self):
+        o = dict(n_bands=2, flags=[dict(code="too_few_bands", level="bad", text="2 bands")],
+                 grade={k: "bad" for k in hostsed.GRADE_KEYS}, **{"grade_" + k: "bad" for k in hostsed.GRADE_KEYS})
+        d, _ = self.body(phot(bands=("decam_g", "decam_r")), o)
+        self.assertEqual(next(a["status"] for a in d.asked if a["service"] == "SED fit"), D.NONE)
+        self.assertNotIn("host_logm", d.values)
+
+    def test_position_without_a_distance_still_has_angular_information(self):
+        d = D.Dossier("SYNTHETIC")
+        HC.body(d, found_host(), 10., 20. + 4 / 3600, None, None, 0.0, "quick")
+        self.assertAlmostEqual(d.get("sn_d_dlr"), 1.0, places=3)
+        self.assertAlmostEqual(d.get("sn_light_inside"), 0.5, places=3)
+        self.assertAlmostEqual(d.get("host_q"), 2/3, places=4)
+        for key in ("host_re_kpc", "sn_r_kpc", "v_esc_sn", "host_logm"):
+            self.assertNotIn(key, d.values)
+
+    def test_stale_separation_updated_even_without_a_size(self):
+        """A revised distance must replace the one used for the original match."""
+        from sncandler import sky
+        d = D.Dossier("SYNTHETIC")
+        d.put("host_sep_arcsec", 8., 0.3, "arcsec")
+        d.put("host_sep_kpc", 1.0, None, "kpc", "find_host")
+        with mock.patch.object(hostsed, "assemble", side_effect=Q.SourceDown("SIMULATED")):
+            HC.body(d, HC.given_host(10., 20.), 10., 20. + 8 / 3600, .03, .031, .3)
+        self.assertAlmostEqual(d.get("host_sep_kpc"), 8 * sky.COSMO.kpc_per_arcsec(.031), delta=.01)
+        self.assertGreater(d.err("host_sep_kpc"), 0.)
+
+    def test_full_at_host_fits_size_even_when_no_tractor_profile(self):
+        d = D.Dossier("SYNTHETIC")
+        with mock.patch.object(hostsed, "assemble", side_effect=Q.SourceDown("SIMULATED")), mock.patch.object(HC, "_sersic") as image_fit:
+            HC.body(d, HC.given_host(10., 20.), None, None, .03, .031, None, mode="full")
+        image_fit.assert_called_once_with(d, 10., 20., .031)
+
+    def test_escape_velocity_propagates_radius_and_shared_distance(self):
+        """SYNTHETIC: M scales as D^2 while R scales as D. The distance enters v as sqrt(D)."""
+        d = D.Dossier("SYNTHETIC")
+        d.put("host_logm", 10., .20, "log10 Msun")
+        d.extra["host_fit"] = dict(dist_dex_in_mass=.16)
+        HC._site(d, found_host(), TRACTOR, None, 10., 20.001, .01, .011, .2, "standard")
+        frac = .5 * np.log(10) * np.sqrt(.20**2 - .16**2 + .08**2 + .075**2)
+        self.assertAlmostEqual(d.err("v_esc_re") / d.get("v_esc_re"), frac, delta=.005)
+
+    def test_input_redshift_uncertainty_reaches_flow_rates_and_sizes(self):
+        def one(z_err):
+            d = D.Dossier("SYNTHETIC")
+            d.put("z", .02, z_err)
+            with mock.patch.object(hostsed, "assemble", return_value=phot(host=dict(TRACTOR))), mock.patch.object(hostsed, "fit", return_value=fit()):
+                HC.body(d, HC.given_host(10., 20.), 10., 20.001, .02, .021, .1)
+            return d
+        a, b = one(.00001), one(.003)
+        for k in ("host_logm", "host_log_sfr", "host_re_kpc", "sn_r_kpc"):
+            self.assertGreater(b.err(k), a.err(k), k)
+            self.assertAlmostEqual(b.get(k), a.get(k), delta=.01)
+
     def test_good_fit_gives_values_with_total_errors(self):
         d, _ = self.body(phot(), fit())
         self.assertAlmostEqual(d.get("host_logm"), 10.4)
@@ -181,6 +270,7 @@ class Body(Env):
         self.assertEqual(d.get("host_size_source"), "images")
         self.assertIn("sn_d_dlr", d.values)
 
+    @requires_colour_grid
     def test_archives_down_falls_back_to_the_catalogue_row(self):
         d, _ = self.body(Q.SourceDown("SIMULATED outage"), fit(), hd=found_host())
         self.assertTrue(any(a["status"] == D.FAILED and a["service"] == "host photometry" for a in d.asked))
@@ -190,6 +280,7 @@ class Body(Env):
         self.assertEqual(d.row()["host_logm_scale"], "taylor11")         # 0.16 dex from the other: a table that mixes them must show it
         self.assertAlmostEqual(d.get("host_re_arcsec"), 4.0)             # size from the catalogue row all the same
 
+    @requires_colour_grid
     def test_quick_mode_asks_no_photometry_archive(self):
         d, ass = self.body(phot(), fit(), hd=found_host(), mode="quick")
         ass.assert_not_called()
@@ -197,6 +288,7 @@ class Body(Env):
         self.assertIn("host_logm_colour", d.values)
         self.assertIn("sn_d_dlr", d.values)
 
+    @requires_colour_grid
     def test_quick_mode_at_the_galaxys_own_position_reads_its_row(self):
         """No host search has brought the row there: the card used to say that the galaxy has none."""
         t = pd.DataFrame([TRACTOR | dict(sep=0.1)])
@@ -214,6 +306,7 @@ class Body(Env):
         for k in ("sn_d_dlr", "sn_r_kpc", "v_esc_sn"):
             self.assertNotIn(k, d.values)
 
+    @requires_colour_grid
     def test_colour_mass_far_from_the_fit_is_said(self):
         d, _ = self.body(phot(), fit(logm=11.6), hd=found_host())
         self.assertTrue(any("differ by more than 0.5 dex" in n for n in d.notes))
@@ -236,6 +329,114 @@ def spec_rows():
 
 
 class Spectra(Env):
+    def test_agn_halpha_upper_bound_has_no_detection_confidence(self):
+        s, m = spec_rows()
+        m = m.iloc[:1].assign(log_sfr_ha_ap=np.nan, log_sfr_ha_ap_err=np.nan, log_sfr_ha_ap_upper=-1.88,
+                              log_sfr_ha_ap_limit_kind="agn_halpha", log_sfr_ha_ap_flag="check", **{"class": "AGN"})
+        d = D.Dossier("SYNTHETIC")
+        with mock.patch.object(HSP, "search", return_value=s), mock.patch.object(HSP, "fetch", return_value=pd.DataFrame()), \
+                mock.patch.object(HSP, "measure", return_value=m), mock.patch.object(HC, "_fibre"):
+            HC.spectra(d, HC.given_host(10., 20.), None, None, .03, .031, .02)
+        self.assertNotIn("hostspec_log_sfr_ha_ap", d.values)
+        limit = d.values["hostspec_log_sfr_ha_ap_upper"]
+        self.assertEqual(limit["value"], -1.88)
+        self.assertIn("AGN", limit["note"])
+        self.assertNotIn("95 %", limit["note"])
+        self.assertEqual(d.get("hostspec_ew_halpha"), 25.)
+
+    def test_hostspec_does_not_retry_disabled_dust_query(self):
+        s, m = spec_rows()
+        with mock.patch.object(HSP, "search", return_value=s), mock.patch.object(HSP, "fetch", return_value=pd.DataFrame()), \
+                mock.patch.object(HSP, "measure", return_value=m) as meas, mock.patch.object(HC, "_fibre"):
+            D.build("SYNTHETIC", 10., 20., .03, at_host=True, parts=("hostspec",))
+        self.assertIsNone(meas.call_args.kwargs["ebv_mw"])
+        self.assertIsNotNone(meas.call_args.kwargs["z_cmb"])
+
+    def test_bad_limit_and_foreground_sfr_are_not_usable(self):
+        s, m = spec_rows()
+        m = m.assign(log_sfr_ha_ap=[np.nan, 0.2], log_sfr_ha_ap_err=[np.nan, .1], log_sfr_ha_ap_lower=[-1., np.nan],
+                     log_sfr_ha_ap_flag=["bad", "note"])
+        d = D.Dossier("SYNTHETIC")
+        with mock.patch.object(HSP, "search", return_value=s), mock.patch.object(HSP, "fetch", return_value=pd.DataFrame()), \
+                mock.patch.object(HSP, "measure", return_value=m), mock.patch.object(HC, "_fibre"):
+            rows = HC.spectra(d, HC.given_host(10., 20.), None, None, .03, .031, .02)
+        self.assertNotIn("hostspec_log_sfr_ha_ap_lower", d.values)
+        self.assertEqual(rows.iloc[1]["log_sfr_ha_ap_flag"], "bad")
+
+    def test_repeated_spectra_share_the_sed_distance_error(self):
+        s, m = spec_rows()
+        m = m.assign(z=.03, aperture_arcsec=1.5, log_sfr_ha_ap=0., log_sfr_ha_ap_err=.1)
+        d = D.Dossier("SYNTHETIC")
+        d.extra["host_fit"] = dict(dist_dex_in_mass=.2, z_cmb_equiv=.01567)
+        with mock.patch.object(HSP, "search", return_value=s), mock.patch.object(HSP, "fetch", return_value=pd.DataFrame()), \
+                mock.patch.object(HSP, "measure", return_value=m) as meas, mock.patch.object(HC, "_fibre"):
+            HC.spectra(d, HC.given_host(10., 20.), None, None, .03, .031, .02)
+        self.assertEqual(meas.call_args.kwargs["z_cmb"], .01567)
+        self.assertAlmostEqual(d.err("hostspec_log_sfr_ha_ap"), np.hypot(.2, .1/np.sqrt(2)), delta=.005)
+        details = next(x for x in d.get("hostspec_by_aperture") if x["quantity"] == "log_sfr_ha_ap")
+        self.assertAlmostEqual(details["err"], np.hypot(.2, .1/np.sqrt(2)))
+
+    def test_discordant_spectra_without_target_redshift_do_not_mix(self):
+        d, seen, *_ = self.run_spectra(z=None)
+        self.assertNotIn("used", seen)
+        self.assertNotIn("hostspec_class", d.values)
+        self.assertTrue(any("redshifts disagree" in n for n in d.notes))
+        self.assertEqual(len(d.get("hostspec_list")), 2)
+
+    def test_order_prefers_good_redshifts_then_calibration_and_snr(self):
+        s, _ = spec_rows()
+        s = s.assign(z_ok=[True, True, False], flux_calibrated=[True, True, True], snr=[10., 50., 100.])
+        self.assertEqual(HC._order(s).survey.tolist(), ["DESI", "SDSS", "MaNGA"])
+        s = s.assign(z_ok=["1", "True", "False"], flux_calibrated=["1", "False", "True"])
+        self.assertEqual(HC._order(s).survey.tolist(), ["SDSS", "DESI", "MaNGA"])
+
+    def test_real_combiner_keeps_aperture_measurements_separate(self):
+        """SYNTHETIC measured rows through the actual hostspectra.combine interface."""
+        s, m = spec_rows()
+        m = m.assign(z=[.0301, .03], snr_per_A=[10., 30.], ew_ha=[25., 7.],
+                     log_sfr_ha_ap=[0.2, -1.0], log_sfr_ha_ap_err=[0.1, 0.2])
+        d = D.Dossier("SYNTHETIC")
+        with mock.patch.object(HSP, "search", return_value=s), mock.patch.object(HSP, "fetch", return_value=pd.DataFrame()), \
+                mock.patch.object(HSP, "measure", return_value=m) as meas, mock.patch.object(HC, "_fibre"):
+            HC.spectra(d, HC.given_host(10., 20.), None, None, .03, .031, .02)
+        self.assertEqual(meas.call_args.kwargs["z_cmb"], .031)
+        self.assertIsNone(meas.call_args.kwargs["z"])     # preserve each spectrum's wavelength redshift
+        self.assertEqual(d.get("hostspec_ew_halpha"), 7.)
+        self.assertEqual(d.get("hostspec_log_sfr_ha_ap"), -1.)
+        self.assertIn("0.75", d.values["hostspec_ew_halpha"]["note"])
+        detail = d.get("hostspec_by_aperture")
+        self.assertEqual({r["value"] for r in detail if r["quantity"] == "ew_ha"}, {25., 7.})
+        np.testing.assert_allclose(sorted(r["value"] for r in detail if r["quantity"] == "log_sfr_ha_ap"), [-1., .2])
+
+    def test_spectrum_without_redshift_is_listed_and_explained(self):
+        s, m = spec_rows()
+        empty = pd.DataFrame([dict(survey="SDSS", id="spec-1", kind="fibre",
+                                   flags=[HSP.flag("all", "no_redshift", "no redshift given or in the archive", "bad")])])
+        for rows in (empty, pd.concat([empty, m.iloc[1:].assign(z=.03)], ignore_index=True)):
+            d = D.Dossier("SYNTHETIC")
+            with mock.patch.object(HSP, "search", return_value=s), mock.patch.object(HSP, "fetch", return_value=pd.DataFrame()), \
+                    mock.patch.object(HSP, "measure", return_value=rows):
+                retained = HC.spectra(d, HC.given_host(10., 20.), None, None, .03, .031, .02)
+            self.assertEqual(len(retained), len(rows))
+            self.assertEqual(len(d.get("hostspec_list")), 2)
+            self.assertTrue(any("no redshift" in msg for msg in d.get("hostspec_flags")))
+            self.assertEqual("hostspec_class" in d.values, len(rows) > 1)
+            if len(rows) > 1:
+                self.assertEqual(d.get("hostspec_class"), "passive")
+                self.assertIn("best of 1 measured", d.values["hostspec_file"]["note"])
+
+    def test_spectrum_uses_measured_luminosity_distance(self):
+        from sncandler import sky
+        s, m = spec_rows()
+        d = D.Dossier("SYNTHETIC")
+        d.put("host_distance_mpc", 25., 1.0, "Mpc")
+        with mock.patch.object(HSP, "search", return_value=s), mock.patch.object(HSP, "fetch", return_value=pd.DataFrame()), \
+                mock.patch.object(HSP, "measure", return_value=m) as meas, mock.patch.object(HC, "_fibre") as fib:
+            HC.spectra(d, HC.given_host(10., 20.), None, None, .03, .031, .02)
+        zdist = meas.call_args.kwargs["z_cmb"]
+        self.assertAlmostEqual(sky.COSMO.luminosity_mpc(zdist, .03), 25., places=6)
+        self.assertEqual(fib.call_args.args[-1], zdist)
+
     def run_spectra(self, z=0.030):
         s, m = spec_rows()
         seen = {}

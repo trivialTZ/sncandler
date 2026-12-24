@@ -11,6 +11,37 @@ A = 1 / 3600.0
 
 
 class Classes(unittest.TestCase):
+    def test_one_posterior_per_host_with_masks_and_column_redshifts(self):
+        uv = np.ma.array([True, True], mask=[0, 1])
+        d = np.ma.array([[-12., -10.], [-11., -10.]], mask=[[0, 1], [1, 1]])
+        p, flag = H.p_passive(d, [[.03], [.05]], uv_detected=uv[:, None])
+        np.testing.assert_allclose(p, [1., np.nan])
+        self.assertEqual(flag.tolist(), ["ok", "prior_limited"])
+        self.assertEqual(H.nuv_r_class([6., 6.], uv, 5.8).tolist(), ["passive_like", "nodata"])
+        self.assertEqual(H.nuv_r_class(6., ["False", "?", ""], 5.8).tolist(), ["passive_like_limit", "nodata", "nodata"])
+        self.assertEqual(H.host_class(uv).tolist(), ["passive", ""])
+        with self.assertRaises(ValueError):
+            H.p_passive(d, [.01, .02, .03])
+
+    def test_rates_and_sizes_keep_masks(self):
+        x = np.ma.array([1., 1.], mask=[0, 1])
+        for val in (H.sfr_fuv(x, .1), H.sfr_halpha(12., .1, x), H.sfr_w3(5., .1, x),
+                    H.size_kpc(x, .1), H.sigma1(10., x, 1., 1.), H.light_fraction(1., x),
+                    H.p_passive_colour(x, .2), H.density(10., x)["X"]):
+            self.assertTrue(np.isfinite(val[0]) and np.isnan(val[1]))
+        self.assertTrue(np.isnan(H.age_universe_gyr([-1., -9.])).all())
+        self.assertTrue(np.isnan(H.inclination([-9., 1.2])[0]).all())
+        self.assertFalse(H.is_disc("SER", -9., .75, 2.))
+        self.assertTrue(np.isnan(H.sersic_density(10., 1., -9., 1.)))
+
+    def test_missing_information_is_not_a_class(self):
+        p, flag = H.p_passive([[-12., -13.], [-12., np.inf], [-12., -np.inf]], [np.nan, .1, -9.], uv_detected=[True, np.nan, True])
+        np.testing.assert_allclose(p, [np.nan, 1., np.nan])
+        self.assertEqual(flag[1], "prior_limited")
+        self.assertEqual(H.host_class([np.nan, -9, 1.2]).tolist(), ["", "", ""])
+        cls = H.nuv_r_class([6., 3., 6.], [True, np.nan, True], covered=[False, True, True])
+        self.assertEqual(cls.tolist(), ["nodata", "nodata", "passive_like"])
+
     def test_age_and_threshold(self):
         from astropy.cosmology import FlatLambdaCDM
         z = np.array([0.0, 0.05, 0.3, 1.0])
@@ -74,6 +105,14 @@ class Rates(unittest.TestCase):
 
 
 class Structure(unittest.TestCase):
+    def test_mass_control_ignores_masked_weight_and_requires_rank(self):
+        w = np.ma.array([1., 1., 10., 1.], mask=[0, 0, 1, 0])
+        r, c = H.mass_trend_residual([-1., 0., 20., 2.], [9., 10., 11., 12.], weights=w, degree=1)
+        np.testing.assert_allclose(c, [1., 0.], atol=1e-12)
+        np.testing.assert_allclose(r, [0., 0., 19., 0.], atol=1e-12)
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            H.mass_trend_residual([-1., 0., 2.], [9., 9., 9.], degree=1)
+
     def test_inclination_and_tilt(self):
         i, sec = H.inclination([1.0, 0.6, 0.2, 0.05])
         self.assertAlmostEqual(i[0], 0.0)
@@ -108,6 +147,14 @@ class Structure(unittest.TestCase):
         d = H.density(10.5, 2.0, 0.25)
         self.assertAlmostEqual(d["Xc"] - d["X"], -np.log10(0.5), 12)
 
+    def test_missing_size_is_not_a_density_or_light_fraction(self):
+        r = [0., -9.]
+        with np.errstate(all="raise"):
+            for x in (H.sigma1(10., r, 1., 1.), H.density(10., r)["logS"], H.sersic_density(10., r, 1., 1.)):
+                self.assertTrue(np.isnan(x).all())
+            self.assertTrue(np.isnan(H.light_fraction(-9., 1.)))
+            self.assertEqual(H.light_fraction(0., 1.), 0.)
+
     def test_mass_trend_residual(self):
         rng = np.random.default_rng(3)
         m = rng.uniform(8.5, 11.5, 3000)
@@ -119,6 +166,33 @@ class Structure(unittest.TestCase):
 
 
 class Position(unittest.TestCase):
+    def test_no_ellipse_orientation_from_a_single_component_or_masked_type(self):
+        e1 = np.ma.array([.3, .3, .3], mask=[0, 1, 0])
+        t = np.ma.array(["EXP", "EXP", "EXP"], mask=[0, 0, 1])
+        a, q, pa, meas = sky.tractor_ellipse(t, [2., 2., 2.], e1, .15)
+        self.assertEqual(meas.tolist(), [True, False, False])
+        np.testing.assert_allclose(q[1:], 1.)
+        p = H.sn_position(120., A, 120., 0., t, 2., e1, .15, 1., .05)
+        self.assertEqual(p.measured.tolist(), [True, False, False])
+        self.assertTrue(np.isnan(p.angle_major[1:]).all() and np.isnan(p.d_dlr[2]))
+
+    def test_zero_component_still_has_shape_noise(self):
+        """SYNTHETIC major axis due north: the measured e2 is zero, but its uncertainty is finite."""
+        pos = H.sn_position(150., 2 * A, 150., 0., ["EXP", "REX"], 2., [.25, 0.], 0., 1., .05, sigma_e=.03, n_mc=1000)
+        # Linearised PA variation = 0.5 sigma_e/e, folded about 0 deg.
+        self.assertAlmostEqual(pos.angle_major_err[0], np.degrees(.5 * .03 / .25) * np.sqrt(1 - 2/np.pi), delta=.3)
+        self.assertGreater(pos.r_sn_kpc_err[0], 0.)
+        self.assertAlmostEqual(pos.r_sn_kpc_err[1], 0.)
+        self.assertTrue(np.isnan(pos.angle_major_err[1]))
+        centre = H.sn_position(150., 0., 150., 0., "EXP", 2., .25, 0., 1., .05)
+        self.assertTrue(np.isnan(centre.angle_major[0]) and np.isnan(centre.angle_plane[0]))
+
+    def test_position_broadcasts_over_stellar_masses(self):
+        pos = H.sn_position(150., A, 150., 0., "REX", 2., 0., 0., 1., .05, logm=[9., 11.],
+                            n_mc=100, sigma_logre=.08)
+        np.testing.assert_allclose(pos.v_sn[1], 10 * pos.v_sn[0])
+        self.assertTrue((pos.v_sn_err > 0).all())
+
     def test_light_fraction(self):
         np.testing.assert_allclose(H.light_fraction(1.0, [0.5, 1, 2.5, 4, 6]), 0.5, atol=1e-10)
         self.assertTrue((np.diff(H.light_fraction(np.linspace(0, 5, 50), 2.0)) > 0).all())

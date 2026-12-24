@@ -62,6 +62,41 @@ class PixelScales(unittest.TestCase):
 
 
 class Fit(unittest.TestCase):
+    def test_unconverged_solution_does_not_publish_a_size(self):
+        img = galaxy(4.0, 1.0, 0.6, 0.3)
+        f = M.fit_sersic(img, np.full_like(img, 1e4), PSF, 30, 30, 0.262, re0=1.8, max_nfev=1)
+        self.assertEqual(f["status"], "failed")
+        self.assertFalse(f["resolved"])
+        self.assertTrue(np.isnan(f["re_arcsec"]))
+        self.assertTrue(any("max_nfev" in x for x in f["flags"]))
+
+    def test_circularised_error_propagates_ellipticity_and_size_together(self):
+        """Compare to finite differences of the actual log-radius transformation, including covariance."""
+        img = galaxy(4.0, 1.0, 0.42, 0.3)
+        iv = np.ones_like(img)
+        fit = M.fit_sersic(img, iv, PSF, 30, 30, 0.262, n_fixed=1.0, psf_fwhm_err=0.0)
+        b = M.Band(img, iv, PSF)
+        s = M._measure([b], 30, 30, M.psf_fwhm(PSF), dict(n_fixed=1.0, e_prior="wall"), 400)
+
+        def log_circ(p):
+            _, _, re, _, q, _, _ = s["prob"].unpack(p)
+            return np.log10(re * np.sqrt(q))
+
+        p, step = s["p"], 1e-5
+        g = np.array([(log_circ(p + h) - log_circ(p - h)) / (2 * step) for h in step * np.eye(len(p))])
+        self.assertAlmostEqual(fit["re_circ_err_dex"], np.sqrt(g @ s["C"] @ g), places=8)
+        self.assertAlmostEqual(fit["re_err_dex"], np.sqrt(s["C"][2, 2]) / np.log(10), places=8)
+
+    def test_bad_inputs_cannot_silently_change_the_fit(self):
+        img = galaxy(4.0, 1.0, 0.6, 0.3)
+        iv = np.ones_like(img)
+        args = dict(images=img, ivars=iv, psfs=PSF, x0=30, y0=30, pixscale=0.262)
+        for kw in (dict(images=[img, img], bands=["r", "r"]), dict(ivars=iv[:1]), dict(masks=iv[:1] == 0),
+                   dict(psfs=PSF[:-1]), dict(psfs=PSF * 0), dict(psf_oversample=1.5), dict(pixscale=-1), dict(noise="typo"),
+                   dict(n_fixed=12), dict(n_range=(0.2, 5)), dict(upper_index=10.0), dict(sampling="typo")):
+            with self.subTest(key=next(iter(kw))), self.assertRaises(ValueError):
+                M.fit_sersic(**(args | kw))
+
     def test_noise_free_recovery(self):
         img = galaxy(5.0, 1.0, 0.5, 0.4)
         f = M.fit_sersic(img, np.full(img.shape, 1e4), PSF, 30, 30, 0.262, psf_fwhm_err=0.0)
@@ -185,6 +220,28 @@ def star_field(fwhm=4.2, beta=3.0, n=4, seed=6, noise=0.05):
 
 
 class Stars(unittest.TestCase):
+    def test_psf_masks_bad_wings_and_drops_stars_with_bad_cores(self):
+        img, iv, pos = star_field()
+        img[35, 40], iv[35, 40] = np.nan, 0.0      # wing of the first star
+        iv[45, 150] = np.nan                        # core of the second
+        p = M.star_psf(img, iv, pos)
+        self.assertEqual(p["n_stars"], 3)
+        self.assertAlmostEqual(p["fwhm_pix"], 4.2, delta=0.03)
+        self.assertIsNone(M.star_psf(np.zeros_like(img), iv, pos))
+
+    def test_segment_mask_keeps_grow_zero_local_and_ignores_nonfinite_pixels(self):
+        image = np.zeros((41, 41))
+        image[20, 10] = image[20, 30] = 100
+        iv = np.ones_like(image)
+        other, target = M.segment_mask([image], [iv], 10, 20, grow=0)
+        self.assertTrue(target[20, 10] and other[20, 30] and not other[0, 0])
+        image[0, 0] = np.nan
+        np.testing.assert_array_equal(M.segment_mask([image], [iv], 10, 20, grow=0), (other, target))
+        # With an undetected target, the neighbour must still be dilated.
+        grown, dark = M.segment_mask([image], [iv], 20, 0, grow=2)
+        self.assertFalse(dark.any())
+        self.assertGreater(grown.sum(), other.sum() + target.sum())
+
     def test_star_psf_recovers_the_psf(self):
         img, iv, pos = star_field()
         p = M.star_psf(img, iv, pos)

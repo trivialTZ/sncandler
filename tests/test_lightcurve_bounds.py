@@ -1,3 +1,4 @@
+"""Offline checks of photometric bounds on SYNTHETIC survey designs."""
 import unittest,numpy as np
 from scipy.spatial.distance import cdist
 from sncandler.lightcurve_bounds import augmented,cost_bound,deleted_influence,graph_weights,mixed_bound,one_dimension,survey_blocks
@@ -39,6 +40,34 @@ class TestBounds(unittest.TestCase):
             np.testing.assert_allclose(h[b]@r,t[j],atol=1.e-9)
     def test_missing(self):
         with self.assertRaises(ValueError):cost_bound(np.eye(2),[.3,.5],[1,1],[1.,1.])
+    def test_missing_or_short_labels_cannot_remove_a_row(self):
+        xy = np.array([[0., 1.], [1., 1.], [4., -2.]])
+        h = np.array([1., -1., 2.])
+        for group in ([0, 0], [0, 0, np.nan], ["a", "a", None], ["a", "a", " "], [0, 0, 0, 1]):
+            with self.subTest(group=group):
+                with self.assertRaises(ValueError):
+                    mixed_bound(xy, h, group)
+                with self.assertRaises(ValueError):
+                    cost_bound(xy, h, group, [1., 1.])
+                with self.assertRaises(ValueError):
+                    augmented(np.ones((3, 1)), xy, group)
+
+    def test_unpredictable_host_block(self):
+        # Leaving the first host out erases both predictors. Relative SVD
+        # cutoffs alone once inverted roundoff and returned weights of 1e15.
+        design = np.array([[1, 1], [1, -1], [0, 0]], float)
+        with self.assertRaisesRegex(ValueError, "Unpredictable"):
+            deleted_influence(np.ones(3), design, ["A", "A", "B"])
+        with self.assertRaises(ValueError):
+            deleted_influence(np.ones(3), design, ["A", None, "B"])
+        s, _, _, _ = deleted_influence([0, 0, 1], design, ["A", "A", "B"])
+        np.testing.assert_allclose(s.toarray(), [[0, 0, 0], [0, 0, 1]])
+
+    def test_unbalanced_one_dimensional_bound_is_not_finite(self):
+        # A constant shift has zero Lipschitz norm and arbitrary size.
+        with self.assertRaises(ValueError):
+            one_dimension(np.array([0., 1.]), np.array([1., 0.]))
+        self.assertAlmostEqual(one_dimension([1., 0.], [1., -1.]), 1.)
     def test_mixed(self):
         xy=np.array([[.3,.9],[1.,.1],[-.6,.2],[.1,-.7],[1.,0.]])
         h=np.array([.8,-2.,1.,.4,.3])

@@ -13,6 +13,7 @@ from functools import lru_cache
 
 import numpy as np
 
+from ._arrays import floats
 from .sky import C_KMS, unit_vectors
 
 V_SUN, L_APEX, B_APEX = 369.82, 264.021, 48.253      # Planck 2018 solar dipole
@@ -25,7 +26,7 @@ _R_GAL = np.array([[-0.0548755604162154, -0.8734370902348850, -0.483835015548713
 def galactic(ra, dec):
     """(l, b) in degrees from ICRS."""
     v = unit_vectors(ra, dec) @ _R_GAL.T
-    return np.degrees(np.arctan2(v[:, 1], v[:, 0])) % 360, np.degrees(np.arcsin(np.clip(v[:, 2], -1, 1)))
+    return np.degrees(np.arctan2(v[..., 1], v[..., 0])) % 360, np.degrees(np.arcsin(np.clip(v[..., 2], -1, 1)))
 
 
 def _beta_apex(ra, dec):
@@ -40,24 +41,30 @@ def zcmb(z_hel, ra, dec):
     Check that sign in any other code you use: reversed, it shifts every distance and host mass.
     The three arguments broadcast: one redshift with many positions gives one value per position.
     """
-    r = (1 + np.asarray(z_hel, float)) / (1 - _beta_apex(ra, dec)) - 1
+    zh = floats(z_hel)
+    r = (1 + np.where(zh > -1, zh, np.nan)) / (1 - _beta_apex(ra, dec)) - 1
     return r if np.ndim(z_hel) or np.ndim(ra) or np.ndim(dec) else float(r[0])
 
 
 def zhel(z_cmb, ra, dec):
     """Inverse of zcmb."""
-    r = (1 + np.asarray(z_cmb, float)) * (1 - _beta_apex(ra, dec)) - 1
+    zc = floats(z_cmb)
+    r = (1 + np.where(zc > -1, zc, np.nan)) * (1 - _beta_apex(ra, dec)) - 1
     return r if np.ndim(z_cmb) or np.ndim(ra) or np.ndim(dec) else float(r[0])
 
 
 def zcosmo(z_cmb, v_pec_kms):
     """Remove a line-of-sight peculiar velocity (positive = receding), multiplicatively."""
-    return (1 + np.asarray(z_cmb, float)) / (1 + np.asarray(v_pec_kms, float) / C_KMS) - 1
+    zc, v = floats(z_cmb), floats(v_pec_kms)
+    return (1 + np.where(zc > -1, zc, np.nan)) / (1 + np.where(np.abs(v) < C_KMS, v, np.nan) / C_KMS) - 1
 
 
 def sigma_mu_from_velocity(z, sigma_v_kms=250.0):
-    """Distance-modulus scatter from peculiar velocities (low-z form)."""
-    return 5 / np.log(10) * sigma_v_kms / (C_KMS * np.asarray(z, float))
+    """Distance-modulus scatter from peculiar velocities (low-z form). Requires a positive distance redshift."""
+    z, sigma = floats(z), floats(sigma_v_kms)
+    if np.any(sigma < 0):
+        raise ValueError("give a non-negative velocity dispersion in km/s")
+    return 5 / np.log(10) * sigma / (C_KMS * np.where((z > 0) & np.isfinite(z), z, np.nan))
 
 
 # ------------------------------------------------------------------ SFD98 maps
@@ -72,7 +79,7 @@ def _sfd(hemi, d):
 def lambert_pixel(l_deg, b_deg, north, scale=2048.0, crpix1=2048.5, crpix2=2048.5):
     """0-based (x, y) pixel of galactic (l, b) in an SFD polar map (SFD98 Appendix C)."""
     n = 1.0 if north else -1.0
-    l, b = np.radians(np.asarray(l_deg, float)), np.radians(np.asarray(b_deg, float))
+    l, b = np.radians(floats(l_deg)), np.radians(floats(b_deg))
     r = np.sqrt(1.0 - n * np.sin(b))
     return crpix1 - 1 + scale * r * np.cos(l), crpix2 - 1 - n * scale * r * np.sin(l)
 
@@ -89,7 +96,7 @@ def ebv(ra, dec, scale="sf11", sfd_dir=None):
     if not d:
         raise FileNotFoundError("set SNCANDLER_SFD to the folder with SFD_dust_4096_{ngp,sgp}.fits, or use query.irsa_ebv")
     l, b = galactic(ra, dec)
-    out = np.full(len(l), np.nan)
+    out = np.full_like(l, np.nan)
     for hemi, sel in (("ngp", b >= 0), ("sgp", b < 0)):
         if sel.any():
             img, s, c1, c2 = _sfd(hemi, str(d))
@@ -113,25 +120,27 @@ A_PER_EBV_SFD = {"sdss_u": 4.239, "sdss_g": 3.303, "sdss_r": 2.285, "sdss_i": 1.
 
 def mw_extinction(band, ebv_sfd):
     """A_band in magnitudes from the SFD98-scale E(B-V).  Galaxy-like spectra only; a supernova needs its own spectrum folded in."""
-    return A_PER_EBV_SFD[band] * np.asarray(ebv_sfd, float)
+    return A_PER_EBV_SFD[band] * floats(ebv_sfd)
 
 
 # ------------------------------------------------------------------ air and vacuum wavelengths
 def refractive_index(lam_A):
     """Air index (Edlen 1966 / Morton 1991 form used by SDSS); good for either frame to 1e-8 above
     3300 A and to 4e-8 (1e-4 A) at 2100 A."""
-    s2 = (1e4 / np.asarray(lam_A, float)) ** 2
+    lam = floats(lam_A)
+    s2 = (1e4 / np.where(lam > 0, lam, np.nan)) ** 2
     return 1 + 1e-8 * (8342.13 + 2406030 / (130 - s2) + 15997 / (38.9 - s2))
 
 
 def air_to_vac(lam_air):
     """Angstrom in, Angstrom out, valid above 2000 A."""
-    return np.asarray(lam_air, float) * refractive_index(lam_air)
+    return floats(lam_air) * refractive_index(lam_air)
 
 
 def vac_to_air(lam_vac):
     """Inverse of air_to_vac (better than 1e-6 A)."""
-    vac, air = np.asarray(lam_vac, float), np.asarray(lam_vac, float) / 1.00028
+    vac = floats(lam_vac)
+    air = vac / 1.00028
     for _ in range(4):
         air = vac / refractive_index(air)
     return air

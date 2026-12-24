@@ -2,7 +2,37 @@
 
 All notable changes to **`sncandler`** (formerly `sniakit`) are documented in this file.
 
-## Unreleased
+## [0.10.0] - 2026-12-24
+
+Results can change. Refit affected light curves and host measurements before combining runs. Host lists use association rules revision 5. Keep the original inputs, archive replies and per-service failure records when comparing versions.
+
+### Changes affecting measurements
+
+- **Light curves.** SALT uses the declared magnitude system of each epoch. A partial `band_map` leaves unlisted filters in place. To exclude a band explicitly map it to `None`. Baseline epochs stay out of the fit and a shared baseline error now propagates through nightly averages, SALT and single-band Gaussian processes. Check `chi2_prob`, phase coverage and quality together. `mw_law` and `mw_rv` make the foreground convention explicit.
+- **ZTF DR2.** Use `read_ztf_dr2(..., error_floor="rigault25")` on original difference photometry for the filter-dependent uncertainty term in the [DR2 light-curve study](https://arxiv.org/html/2406.02073v2#S3). The default continues to use the file's errors unchanged. Inspect `rows_used`, `n_outside_phase` and `n_missing_phase` in a converged SALT fit to check the actual epochs.
+- **Photometry and spectra.** Fix signed fluxes, PSF matching, masking, background gradients in large apertures, distances with missing catalogue values, FITS wavelength units and band coverage. Spectral indices and colours account for shared pixels. Reject incomplete spectral apertures wavelength by wavelength. Preserve flux units and separate upper bounds from detections when combining spectra.
+- **Host assignment.** Keep identifiers exact, propagate redshift uncertainties through replay, use final galaxy centres for spectral matches and flag conflicting evidence. In batch calls opt in to a distance-redshift column with `--z-cmb-column`. Hosts near one another, catalogue overlap and failed services still require review.
+- **Host properties.** Update the prior weights of the mass-error mixture, separate aperture measurements and propagate a shared distance error once. Hold out all uses of a band in `hostsed.check_bands`, including the infrared constraint. Match birth-cloud attenuation in line strengths and absorption indices to the photometry. The default gas calibration and single dust screen are those of 0.9.2, and masses of 446 comparison galaxies move by 0.02 dex at most.
+- **Host photometry.** Preserve the covariance of SDSS colours transferred to a Tractor r total. Refitting a held-out r band removes the derived colours and matching colour checks. `large="always"` stays on the image route. A dust-service outage preserves bands with released transmissions and rejects those needing an unavailable foreground correction.
+- **Emission lines.** Near zero velocity a one-sided numerical derivative could shift the Hα uncertainty when the same missing channels were masked or left out. Central differences remove this.
+- **Template masses.** Fit dimensionless template weights to avoid all-zero solutions at large flux scales in older SciPy versions. The relative regularisation and flux uncertainty model are unchanged.
+- **Inputs.** FITRES, SNANA, survey tables and sample joins preserve declared systems, masked values and long identifiers. Impossible SALT covariances are flagged in place. Masked mass and sSFR values no longer produce host labels. An unknown UV detection flag gives no lower bound. Check the row counts and flags before fitting.
+
+### Inference and validation
+
+- Link records of the same physical supernova and host with `samples.validation_groups`. Training excludes all hosts present in a held-out survey. Inspect `n_train`, `n_lost`, `n_refit_lost` and failure reasons. Shared hosts are resampled together even across surveys.
+- Calibration bins include their final upper edge. Weighted diagnostics exclude missing rows, reject negative weights and handle rescaling. A bin with fewer than two bootstrap draws has an unknown error.
+- Fix changes of units, rank and covariance checks, intrinsic-scatter profiling and the normalisation of selected populations. Handle one-sided cuts, vanishing dust tails, unidentifiable ratios and invalid likelihood curvature explicitly. A ratio estimate can have `best=None`. Check convergence and support before quoting errors.
+- SNANA truth joins use object identifiers. Subsetting a distance table with a precision matrix marginalises the omitted rows. With missing SN distances, joint forecasts require `asimov=True` to generate all blocks from the fiducial model.
+
+### Operational changes
+
+- IPAC input accepts the `index` and `sindex` header variants. Truncated rows report their line numbers. The cleaner excludes unusable time, zero point, image diagnostics and unrecognised status values, and lists any retained processing warnings.
+- Validate conflicting command options before querying archives. Keep service failures, missing results and access restrictions distinct. A supplied light curve is never silently replaced by alerts. `data --publishable` is a metadata filter and does not grant redistribution rights.
+- Check stellar grids when opening or switching files. The offline tests report missing optional libraries and models separately. Archive cleanup checks the compressed stream and source paths, and restore preserves conflicting files. Publication of archive files uses hard links on the destination filesystem.
+- Template downloads are tried again, up to twice, on temporary HTTP 502, 503 or 504 errors, and stop when the server names a time to return. Template versions and checksums are unchanged.
+
+See [Python recipes](docs/python.md), [limits](docs/limits.md) and the [validation record](docs/VALIDATION.md).
 
 ## [0.9.2] - 2026-12-24
 

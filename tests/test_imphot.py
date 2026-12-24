@@ -33,6 +33,40 @@ def moffat(n_half, fwhm, beta=2.5):
 
 
 class Apertures(unittest.TestCase):
+    def test_growth_includes_boundary_pixels_at_every_radius(self):
+        img = np.ones((51, 51))
+        for sub, q in ((1, 1.0), (5, 1.0), (5, 0.5)):
+            radii = [1, 2, 3, 4, 5, 10]
+            f = I.curve_of_growth(img, 25, 25, 1, q, 0, radii, sub=sub)
+            np.testing.assert_allclose(f, [I.ellipse_weights(img.shape, 25, 25, a, q, sub=sub).sum() for a in radii])
+
+    def test_bad_pixels_outside_aperture_do_not_poison_the_sum(self):
+        img = np.ones((7, 7))
+        iv = np.full_like(img, 4.0)
+        w = I.ellipse_weights(img.shape, 3, 3, 1, sub=1)
+        img[0, 0] = iv[0, 0] = np.nan
+        iv[3, 3] = np.inf
+        m = I.aperture_flux(img, iv, w)
+        self.assertEqual(m["flux"], 5.0)
+        self.assertAlmostEqual(m["err"], np.sqrt(5 / 4))
+        self.assertEqual(m["frac_nodata"], 0.2)
+        img[3, 2] = np.nan
+        m = I.aperture_flux(img, iv, w)
+        self.assertTrue(np.isnan(m["flux"]))
+        self.assertEqual(m["frac_nodata"], 0.4)
+
+    def test_growth_near_an_edge_or_on_a_blank_does_not_converge(self):
+        img = sersic((121, 121), 5, 60, 1000, 4, 1)
+        self.assertEqual(I.grow(img, 5, 60, 4, 1, 0)[1], 2)
+        self.assertEqual(I.grow(np.zeros_like(img), 60, 60, 4, 1, 0)[1], 1)
+
+    def test_fill_masked_whole_rings_require_an_actual_neighbour(self):
+        img = np.full((15, 15), 7.0)
+        bad = I.disc_mask(img.shape, [7], [7], 1.9)
+        filled = I.fill_masked(np.where(bad, np.nan, img), bad, 7, 7)
+        np.testing.assert_allclose(filled, img)
+        self.assertTrue(np.isnan(I.fill_masked(img, np.ones_like(bad), 7, 7)).all())
+
     def test_area_and_growth_agree(self):
         w = I.ellipse_weights((101, 101), 50.2, 49.7, 20.0, 0.5, 0.4)
         self.assertAlmostEqual(w.sum() / (np.pi * 20 * 10), 1.0, 2)
@@ -178,6 +212,12 @@ class Supernova(unittest.TestCase):
         self.assertGreater(r2, 2.0)                                                  # correlated noise: ivar alone too small
         self.assertTrue(np.isnan(I.empty_aperture_ratio(cn, np.ones(img.shape), np.zeros(img.shape, bool), 100, 100, 50, 90, 4.0)[0]))
 
+    def test_no_inverse_variance_means_no_blank_apertures_used(self):
+        img = np.zeros((61, 61))
+        ratio, n = I.empty_aperture_ratio(img, img, np.ones_like(img, bool), 30, 30, 10, 20, 3.0)
+        self.assertEqual(n, 0)
+        self.assertTrue(np.isnan(ratio))
+
 
 class Fetchers(unittest.TestCase):
     """Parsing only: query.fetch is replaced by in-memory SYNTHETIC FITS, so nothing goes on the network."""
@@ -216,6 +256,38 @@ class Fetchers(unittest.TestCase):
         self.assertEqual(c["no_data"], ["i"])
         np.testing.assert_allclose(c["xy"], (31.5, 31.5), atol=1e-6)
 
+    def test_legacy_resampled_flux_model_and_variance_share_output_pixels(self):
+        """SYNTHETIC uniform surface brightness returned in nmgy per native pixel."""
+        from astropy.io import fits
+
+        def fake(url, params=None, check=None, **kw):
+            n = params["size"]
+            model = params["layer"].endswith("-model")
+            img = np.full((n, n), 2.0 if model else 3.0)
+            hdr = self.cube(img, "MODEL" if model else "IMAGE", "r")
+            hdr["CD1_1"], hdr["CD2_2"] = -float(params["pixscale"]) / 3600, float(params["pixscale"]) / 3600
+            hdus = [fits.PrimaryHDU(img, hdr)]
+            if not model:
+                hdus.append(fits.ImageHDU(np.full_like(img, 4.0)))
+            b = io.BytesIO()
+            fits.HDUList(hdus).writeto(b)
+            return b.getvalue()
+
+        Q.fetch = fake
+        for scale in (0.262, 0.524):
+            c = I.legacy_cutout(150, 2, 8 * 0.262, "r", pixscale=scale, model=True)
+            self.assertAlmostEqual(c["image"].sum(), 3.0 * 8 ** 2)
+            self.assertAlmostEqual(c["model"].sum(), 2.0 * 8 ** 2)
+            np.testing.assert_allclose(c["image"] * np.sqrt(c["ivar"]), 6.0)
+
+    def test_legacy_missing_inverse_variance(self):
+        from astropy.io import fits
+        b = io.BytesIO()
+        fits.PrimaryHDU(np.ones((8, 8))).writeto(b)
+        Q.fetch = lambda *a, **k: b.getvalue()
+        with self.assertRaisesRegex(Q.SourceDown, "inverse variance"):
+            I.legacy_cutout(150, 2, 8 * 0.524, "r", pixscale=0.524)
+
     def test_coadd_psf_stamps_on_one_grid(self):
         """SYNTHETIC reply of the viewer in the north: g and r in the 0.454" pixels of BASS (31 x 31), z in 0.262" (63 x 63), all of
         1.4" FWHM.  All must come back 1.4" wide on 0.262" pixels, centred, unit sum, on one shape (fourier_kernel needs that)."""
@@ -253,6 +325,37 @@ class Fetchers(unittest.TestCase):
         self.assertAlmostEqual(c["image"][5, 5], 100.0 / 200.0 / 10.0)        # counts / EXPTIME / 10 = nanomaggies
         self.assertAlmostEqual(1 / c["ivar"][5, 5], 25.0 / (200.0 * 10.0) ** 2)
         self.assertEqual(c["ivar"][0, 0], 0.0)
+
+    def test_ps1_never_pairs_a_stack_with_other_cells_masks(self):
+        """SYNTHETIC overlapping PS1 cells, only the second has a full set."""
+        from astropy.io import fits
+        names = ("projcell subcell ra dec filter mjd type filename shortname badflag\n"
+                 "1 1 150 2 r 0 stack a a 0\n"
+                 "2 1 150 2 r 0 stack.wt c c 0\n"
+                 "2 1 150 2 r 0 stack.mask d d 0\n")
+        asked = []
+
+        def fake(url, params=None, check=None, **kw):
+            if url.endswith("ps1filenames.py"):
+                return names.encode()
+            key = params["red"]
+            asked.append(key)
+            data = np.full((8, 8), {"a": 2, "b": 100, "c": 4, "d": 0}[key])
+            h = self.cube(data, "x")
+            h["EXPTIME"] = 1.0
+            out = io.BytesIO()
+            fits.PrimaryHDU(data, h).writeto(out)
+            return out.getvalue()
+
+        Q.fetch = fake
+        missing = I.ps1_cutout(150, 2, 2, "r")
+        self.assertIsNone(missing["image"])
+        self.assertTrue(missing["reason"])
+        self.assertEqual(asked, [])
+        names += "2 1 150 2 r 0 stack b b 0\n"
+        c = I.ps1_cutout(150, 2, 2, "r")
+        np.testing.assert_allclose(c["image"], 10.0)
+        self.assertEqual(asked, ["b", "c", "d"])
 
 
 if __name__ == "__main__":

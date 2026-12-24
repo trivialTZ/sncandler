@@ -47,7 +47,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .lightcurves import read_fitres  # noqa: F401  (re-exported: one FITRES reader for the package)
+from .lightcurves import _open, read_fitres  # re-exported: one FITRES reader for the package
 
 GRACEFUL = ("ENDING PROGRAM GRACEFULLY", "Program stopping gracefully")
 FATAL = ("FATAL ERROR ABORT", "ABORT program on Fatal Error")
@@ -58,7 +58,7 @@ def _text(x):
     """Text of a path (gz allowed) or the string itself if it holds a newline; a one-line string is a path and must exist."""
     if isinstance(x, Path) or ("\n" not in str(x) and len(str(x)) < 4096 and Path(str(x)).is_file()):
         p = str(x)
-        with (gzip.open(p, "rt", errors="replace") if p.endswith(".gz") else open(p, errors="replace")) as f:
+        with _open(p) as f:
             return f.read()
     if "\n" not in str(x):
         raise FileNotFoundError(f"no file {str(x)[:200]!r} (text is recognised by its newlines)")
@@ -157,7 +157,7 @@ def edit_namelist(text, overrides, drop_yaml=False, marker="[sncandler removed]"
     otherwise be silently ignored), a line with two assignments of which one is overridden, and a block without &END.
     """
     head, body = split_yaml(_text(text))
-    ov = {b.upper(): {k.upper(): v for k, v in d.items()} for b, d in (overrides or {}).items()}
+    ov = {b.upper(): {k.upper().replace(" ", ""): v for k, v in d.items()} for b, d in (overrides or {}).items()}
     have = set(read_namelist(body + "\n"))
     if set(ov) - have:
         raise ValueError(f"blocks {sorted(set(ov) - have)} are not in the namelist")
@@ -179,9 +179,10 @@ def edit_namelist(text, overrides, drop_yaml=False, marker="[sncandler removed]"
             out.append(ln)
             continue
         if block and code:
-            keys = [k.upper() for k in re.findall(r"([A-Za-z_]\w*)(?:\s*\([^)]*\))?\s*=", _QUOTED.sub("''", code))]
+            keys = [k.upper().replace(" ", "") for k in re.findall(r"([A-Za-z_]\w*(?:\s*\([^)]*\))?)\s*=", _QUOTED.sub("''", code))]
             if keys:
-                hit = [k for k in keys if k in ov.get(block, {})]
+                # Replacing an array removes all its indexed assignments. Replacing A(1) leaves A(2) intact.
+                hit = [k for k in keys if k in ov.get(block, {}) or k.split("(")[0] in ov.get(block, {})]
                 if hit and len(keys) > 1:
                     raise ValueError(f"line {ln.strip()!r} assigns {keys}: split it by hand before overriding {hit}")
                 removing = bool(hit)
@@ -197,7 +198,7 @@ def edit_namelist(text, overrides, drop_yaml=False, marker="[sncandler removed]"
 # ------------------------------------------------------------------ a fit in chunks
 def split_ids(ids, n_chunks):
     """Deal ids into n_chunks lists in stride (ids[k::n]): chunks then mix redshifts and seasons alike."""
-    ids = [str(i).strip() for i in ids]
+    ids = ["" if pd.isna(i) else str(i).strip() for i in ids]
     if len(set(ids)) != len(ids):
         d = pd.Series(ids)
         raise ValueError(f"duplicate ids would be fitted twice: {sorted(set(d[d.duplicated()]))[:10]}")
@@ -221,12 +222,15 @@ def prepare_fit(template, workdir, ids, n_chunks=1, data_path=None, version=None
     Each chunk sets TEXTFILE_PREFIX = workdir/out/<name>_cNNN and removes ROOTFILE_OUT, HFILE_OUT and SNCCID_LIST
     (an explicit list in the template would intersect with the chunk's; so would SNCID_LIST_FILE in a text run).
     SNCCID_IGNORE stays: merge_fits reports those ids separately.  Paths must not hold whitespace (SNANA splits on it).
-    Tables, logs and namelists that an earlier run of the same name left in workdir are moved to workdir/old/<time>
-    (plan['moved_aside']): they carry other settings and would be merged as the new result.
+    Tables, logs, lists, private chunk folders and namelists of an earlier run of the same name move to workdir/old/<time>
+    (plan['moved_aside']): they carry other settings and would be merged as the new result. Recreate the batch script
+    after each prepare_fit. The run marker in the first line of each namelist prevents an old job using new inputs.
     """
     W = Path(workdir).absolute()
     if re.search(r"\s", str(W)):
         raise ValueError(f"{W}: SNANA paths must not hold whitespace")
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
+        raise ValueError("name must be a simple run name using letters, digits, _, . and -")
     if kind not in ("fits", "text"):
         raise ValueError("kind is 'fits' or 'text'")
     tmpl = _text(template)
@@ -238,8 +242,11 @@ def prepare_fit(template, workdir, ids, n_chunks=1, data_path=None, version=None
         if text_dir is None:
             raise ValueError("kind='text' needs text_dir")
         for fn in (fn for ch in chunks for fn in ch):
-            if not (Path(text_dir) / fn).exists():
+            if Path(fn).name != fn or fn == "..":
+                raise ValueError("give light-curve file names relative to text_dir, without subdirectories")
+            if not (Path(text_dir) / fn).is_file():
                 raise FileNotFoundError(Path(text_dir) / fn)
+    run_id = str(time.time_ns())
     rows, nmls = [], []                                  # first all texts: what is refused here leaves an earlier run as it is
     for k, ch in enumerate(chunks):
         tag = f"{name}_c{k:03d}"
@@ -248,6 +255,8 @@ def prepare_fit(template, workdir, ids, n_chunks=1, data_path=None, version=None
         s.update(TEXTFILE_PREFIX=quote(W / "out" / tag), ROOTFILE_OUT=None, HFILE_OUT=None, SNCCID_LIST=None)
         row = dict(chunk=k, tag=tag, n=len(ch), nml=str(W / "nml" / f"{tag}.nml"), prefix=str(W / "out" / tag), log=str(W / "logs" / f"{tag}.LOG"))
         if kind == "text":
+            if {fn.upper() for fn in ch} & {f"{tag}.LIST".upper(), f"{tag}.README".upper()}:
+                raise ValueError(f"a light-curve name conflicts with the generated {tag}.LIST or {tag}.README")
             s.update(PRIVATE_DATA_PATH=quote(W / "data"), VERSION_PHOTOMETRY=quote(tag), SNCID_LIST_FILE=None)
             row["ids_file"] = str(W / "data" / tag / f"{tag}.LIST")
         else:
@@ -257,7 +266,7 @@ def prepare_fit(template, workdir, ids, n_chunks=1, data_path=None, version=None
             if version is not None:
                 s["VERSION_PHOTOMETRY"] = quote(version)
             s["SNCID_LIST_FILE"] = quote(row["ids_file"])
-        nmls.append(f"! sncandler.snana {name} chunk {k} ({len(ch)} objects)\n" + edit_namelist(tmpl, ov, drop_yaml=drop_yaml))
+        nmls.append(f"! sncandler.snana {name} chunk {k} ({len(ch)} objects) run={run_id}\n" + edit_namelist(tmpl, ov, drop_yaml=drop_yaml))
         rows.append(row)
     for sub in ("lists", "nml", "out", "logs", "data"):
         (W / sub).mkdir(parents=True, exist_ok=True)
@@ -266,9 +275,7 @@ def prepare_fit(template, workdir, ids, n_chunks=1, data_path=None, version=None
         tag = row["tag"]
         if kind == "text":
             V = W / "data" / tag
-            V.mkdir(parents=True, exist_ok=True)
-            for f in V.iterdir():
-                f.unlink()
+            V.mkdir(parents=True)
             with open(V / f"{tag}.LIST", "w") as fl:
                 for fn in ch:
                     os.symlink((Path(text_dir) / fn).absolute(), V / fn)
@@ -284,20 +291,21 @@ def prepare_fit(template, workdir, ids, n_chunks=1, data_path=None, version=None
             f.write(f"{r['tag']} {r['nml']} {r['log']}\n")
     plan = dict(name=name, kind=kind, workdir=str(W), n_ids=sum(len(c) for c in chunks), n_chunks=len(chunks),
                 chunks=rows, overrides=overrides or {}, template=str(template) if "\n" not in str(template) else "<text>",
-                created_utc=_now(), moved_aside=aside)
+                created_utc=_now(), run_id=run_id, moved_aside=aside)
     (W / "plan.json").write_text(json.dumps(plan, indent=1, default=str) + "\n")
     return plan
 
 
 def _move_aside(W, name):
     """Move the results of an earlier plan of this name to W/old/<time>.  Returns that folder, or None."""
-    pat = re.compile(re.escape(name) + r"_c\d{3,}\.")
-    old = [p for sub in ("out", "logs", "nml") for p in sorted((W / sub).iterdir()) if pat.match(p.name)]
-    if not any(p.parent.name != "nml" for p in old):
+    pat = re.escape(name) + r"_c\d{3,}"
+    old = [p for sub in ("out", "logs", "nml", "lists") for p in sorted((W / sub).iterdir()) if re.match(pat + r"\.", p.name)]
+    old += [p for p in (W / "data").iterdir() if re.fullmatch(pat, p.name)]
+    if not old:
         return None
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     dst = next(d for d in (W / "old" / (stamp + x) for x in ["", *(f"_{i}" for i in range(1, 1000))]) if not d.exists())
-    for p in old + [q for q in [W / "plan.json"] if q.exists()]:
+    for p in old + [q for q in (W / "plan.json", W / "chunks.txt") if q.exists()]:
         to = dst / p.relative_to(W)
         to.parent.mkdir(parents=True, exist_ok=True)
         os.replace(p, to)
@@ -305,7 +313,12 @@ def _move_aside(W, name):
 
 
 def _plan(plan):
-    return plan if isinstance(plan, dict) else json.loads((Path(plan) / "plan.json").read_text())
+    P = plan if isinstance(plan, dict) else json.loads((Path(plan) / "plan.json").read_text())
+    if "run_id" in P:                                 # older saved plans predate the marker
+        with open(P["chunks"][0]["nml"]) as f:
+            if not f.readline().rstrip().endswith(" run=" + P["run_id"]):
+                raise ValueError("stale plan: the namelists belong to another run")
+    return P
 
 
 def run_local(plan, exe="snlc_fit.exe", chunks=None, env=None, workers=1, timeout=None):
@@ -326,7 +339,8 @@ def run_local(plan, exe="snlc_fit.exe", chunks=None, env=None, workers=1, timeou
         with open(r["log"], "a") as fl:
             fl.write(f"\n{CHUNK_LINE} {r['tag']} rc={rc} sec={sec:.1f}\n")
         return dict(chunk=r["chunk"], tag=r["tag"], rc=rc, sec=round(sec, 1))
-    todo = [r for r in P["chunks"] if chunks is None or r["chunk"] in set(chunks)]
+    selected = None if chunks is None else set(chunks)
+    todo = [r for r in P["chunks"] if selected is None or r["chunk"] in selected]
     with ThreadPoolExecutor(max(1, int(workers))) as ex:
         return pd.DataFrame(list(ex.map(one, todo)))
 
@@ -369,9 +383,16 @@ def job_script(plan, scheduler="slurm", setup="", exe="snlc_fit.exe", walltime="
     W = Path(P["workdir"])
     out = f"{W}/logs/batch_%A_%a.out" if scheduler == "slurm" else f"{W}/logs/"
     h, idx, sub = _header(scheduler, P["name"], walltime, out, P["n_chunks"], mem, account, partition, max_parallel, extra)
-    body = [setup.strip(), "export OMP_NUM_THREADS=1", f'I={idx}', f'LINE=$(sed -n "${{I}}p" {W}/chunks.txt)',
-            'read TAG NML LOG <<< "$LINE"', '[ -n "$NML" ] || { echo "no chunk $I"; exit 2; }', f"cd {W}/out", "T0=$(date +%s)",
-            f'{exe} "$NML" > "$LOG" 2>&1', "RC=$?", f'echo "{CHUNK_LINE} $TAG rc=$RC sec=$(( $(date +%s) - T0 ))" >> "$LOG"', "exit $RC"]
+    guard = ""
+    if "run_id" in P:
+        marker = shlex.quote(" run=" + P["run_id"])
+        guard = f'read -r HEADER < "$NML" && [[ $HEADER == *{marker} ]] || {{ echo "stale plan"; exit 2; }}'
+    body = [setup.strip(), "export OMP_NUM_THREADS=1", f'I={idx}', '[[ $I =~ ^[1-9][0-9]*$ ]] || exit 2',
+            f'LINE=$(sed -n "${{I}}p" {shlex.quote(str(W / "chunks.txt"))})',
+            'read -r TAG NML LOG <<< "$LINE"', '[ -n "$NML" ] || { echo "no chunk $I"; exit 2; }', guard,
+            f"cd {shlex.quote(str(W / 'out'))} || exit 2", "T0=$(date +%s)",
+            f'{shlex.quote(str(exe))} "$NML" > "$LOG" 2>&1', "RC=$?",
+            f'echo "{CHUNK_LINE} $TAG rc=$RC sec=$(( $(date +%s) - T0 ))" >> "$LOG"', "exit $RC"]
     return _write_script(path or W / f"submit_{scheduler}.sh", h, body, sub)
 
 
@@ -381,7 +402,7 @@ def command_script(cmd, path, scheduler="slurm", setup="", cwd=None, log=None, n
     path = Path(path).absolute()                         # the job changes folder before it writes the log
     log = str(Path(log or path.with_suffix(".LOG")).absolute())
     h, _, sub = _header(scheduler, name, walltime, log + ".batch", **kw)
-    body = [setup.strip(), "export OMP_NUM_THREADS=1", f"cd {shlex.quote(str(Path(cwd or path.parent).absolute()))}", "T0=$(date +%s)",
+    body = [setup.strip(), "export OMP_NUM_THREADS=1", f"cd {shlex.quote(str(Path(cwd or path.parent).absolute()))} || exit 2", "T0=$(date +%s)",
             " ".join(shlex.quote(str(c)) for c in cmd) + f" > {shlex.quote(log)} 2>&1", "RC=$?",
             f'echo "{CHUNK_LINE} {name} rc=$RC sec=$(( $(date +%s) - T0 ))" >> {shlex.quote(log)}', "exit $RC"]
     return _write_script(path, h, body, sub)
@@ -394,7 +415,7 @@ def read_log(path):
     if not p.exists():
         return dict(log_found=False, rc=None, graceful=False, fatal=False, n_cid=None, n_fitted=None)
     t = p.read_text(errors="replace")
-    rc = re.findall(r"rc=(-?\d+)", t[-400:])
+    rc = re.findall(rf"{CHUNK_LINE}\s+\S+\s+rc=(-?\d+)", t[-400:])
     g = lambda rx: (lambda m: int(m[-1]) if m else None)(re.findall(rx, t))
     v = re.search(r"SNANA_VERSION[:=\s]+(\S+)", t)
     return dict(log_found=True, rc=int(rc[-1]) if rc else None, graceful=any(s in t for s in GRACEFUL), fatal=any(s in t for s in FATAL),
@@ -404,18 +425,21 @@ def read_log(path):
 
 def _fitres_lines(path):
     head, names, rows, short = [], None, [], 0
-    with (gzip.open(path, "rt", errors="replace") if str(path).endswith(".gz") else open(path, errors="replace")) as f:
-        for ln in f:
+    with _open(path) as f:
+        for raw in f:
+            if names is None and raw.lstrip().startswith("#"):
+                head.append(raw.lstrip())
+            ln = raw.partition("#")[0].strip()             # same word count as lightcurves.read_fitres
             if ln.startswith("VARNAMES:"):
                 if names is not None and ln.split() != names:
                     raise ValueError(f"{path}: two different VARNAMES lines")
                 names = ln.split()
             elif ln.startswith("SN:"):
-                if names is not None and len(ln.split()) < len(names):
-                    short += 1
-                rows.append(ln if ln.endswith("\n") else ln + "\n")
-            elif ln.startswith("#") and names is None:
-                head.append(ln)
+                rows.append(ln + "\n")
+    if names is not None:
+        count = len(rows)
+        rows = [ln for ln in rows if len(ln.split()) >= len(names)]
+        short = count - len(rows)
     return head, names, rows, short
 
 
@@ -424,7 +448,7 @@ def _snid(path):
     p = next((q for q in (Path(path), Path(str(path) + ".gz")) if q.exists()), None)
     if p is None:
         return None
-    with (gzip.open(p, "rt", errors="replace") if p.name.endswith(".gz") else open(p, errors="replace")) as f:
+    with _open(p) as f:
         for ln in f:
             m = re.match(r"\s*SNID:\s*(\S+)", ln)
             if m or ln.startswith("OBS:"):
@@ -463,17 +487,19 @@ def merge_fits(plan, out=None, expect=None):
         else:
             head, names, lines, short = _fitres_lines(f)
             row["n_rows"] = len(lines)
-            ver = next((h.split(":", 1)[1].strip() for h in head if h.startswith("# SNANA_VERSION")), None)
+            ver = next((m[1] for h in head if (m := re.match(r"#\s*SNANA_VERSION[:=\s]+(\S+)", h))), lg.get("snana_version"))
             row["snana_version"] = ver
-            head0 = head if head0 is None else head0
-            if names is None and lines:
+            if names is None:
                 problems.append(f"{r['tag']}: no VARNAMES line; its {len(lines)} rows are left out")
-            elif names is not None:
+            elif "CID" not in names or len(set(names)) != len(names):
+                problems.append(f"{r['tag']}: missing CID or repeated VARNAMES; its {len(lines)} rows are left out")
+            else:
+                head0 = head if head0 is None else head0
                 parts.append((r["tag"], names, lines))
             if short:
                 problems.append(f"{r['tag']}: {short} SN rows shorter than VARNAMES")
-            if lg["n_fitted"] is not None and lg["n_fitted"] != len(lines):
-                problems.append(f"{r['tag']}: log says {lg['n_fitted']} fitted, table has {len(lines)} rows")
+            if lg["n_fitted"] is not None and lg["n_fitted"] != len(lines) + short:
+                problems.append(f"{r['tag']}: log says {lg['n_fitted']} fitted, table has {len(lines) + short} rows")
         if not lg["log_found"]:
             problems.append(f"{r['tag']}: no log")
         elif lg["rc"] not in (0, None) or lg["fatal"] or not lg["graceful"]:
@@ -492,7 +518,8 @@ def merge_fits(plan, out=None, expect=None):
     vers = set(ch.get("snana_version", pd.Series(dtype=object)).dropna())
     if len(vers) > 1:
         problems.append(f"chunks ran different SNANA versions: {sorted(vers)}")
-    got = [ln.split()[1] for ln in all_rows if len(ln.split()) > 1]
+    cid_col = names0.index("CID") if names0 else None
+    got = [ln.split()[cid_col] for ln in all_rows]
     s = pd.Series(got, dtype=object)
     dup = sorted(set(s[s.duplicated()]))
     checked = expect is not None or not n_unknown
@@ -524,9 +551,9 @@ def merge_fits(plan, out=None, expect=None):
 
 
 def _pick(line, names, keep):
-    """An SN row cut to the columns in keep; a short row, whose missing column is not known, becomes its id only."""
+    """A complete SN row cut to the columns in keep."""
     w = line.split()
-    return " ".join([w[names.index(n)] for n in keep] if len(w) >= len(names) else w[:2]) + "\n"
+    return " ".join(w[names.index(n)] for n in keep) + "\n"
 
 
 def _fitres(x):
@@ -633,6 +660,7 @@ def _other_reference(o, n, ok):
     same = _same_z(o, n)
     if same is not None and "MUREF" in o and "MUREF" in n:
         d = np.abs(o.MUREF - n.MUREF).to_numpy(float)[ok & same]
+        d = d[np.isfinite(d)]
         if len(d):
             return f"MUREF by up to {d.max():.4f} mag at the same redshift" if d.max() > 0.003 else ""
     return "" if both else "not stated"
@@ -645,16 +673,25 @@ def compare_m0dif(old, new, ref=None, near=None, far=None, min_nfit=3, atol_edge
     MUDIF is relative to the run's own reference cosmology.  If the two differ (header REF values, or MUREF at the same
     redshift), MUDIF + MUREF is compared where the bins' mean redshifts agree, and ValueError is raised where they do
     not (MUREF then differs for that reason too).  reference: 'same', 'not stated' or what was done."""
-    o, n = [read_m0dif(x, min_nfit) if not isinstance(x, pd.DataFrame) else x for x in (old, new)]
-    r = o if ref is None else (read_m0dif(ref, min_nfit) if not isinstance(ref, pd.DataFrame) else ref)
+    def bins(x):
+        if not isinstance(x, pd.DataFrame):
+            return read_m0dif(x, min_nfit)
+        # Bin edges and MUDIF arrays must be compared in the same order. A retained pandas index
+        # after reordering would align only the former, hiding a mismatch in redshift.
+        t = x.reset_index(drop=True)
+        t["ok"] = t.ok & (t.NFIT >= min_nfit)
+        return t
+
+    o, n = bins(old), bins(new)
+    r = o if ref is None else bins(ref)
     for x in (o, n):
-        if len(x) != len(r) or np.max(np.abs(np.r_[x.zlo - r.zlo, x.zhi - r.zhi])) > atol_edges:
+        if not len(x) or len(x) != len(r) or not np.allclose(x[["zlo", "zhi"]], r[["zlo", "zhi"]], atol=atol_edges, rtol=0):
             raise ValueError("bin edges differ")
     ok = (o.ok & n.ok).to_numpy()
     other, (mo, mn) = _other_reference(o, n, ok), (o.MUDIF.to_numpy(float), n.MUDIF.to_numpy(float))
     if other and other != "not stated":
         same = _same_z(o, n)
-        if "MUREF" not in o or "MUREF" not in n or same is None or not same[ok].all():
+        if same is None or not same[ok].all() or any("MUREF" not in x or not np.isfinite(x.MUREF[ok]).all() for x in (o, n)):
             raise ValueError(f"the runs have different reference cosmologies ({other}), and without MUREF at the same mean redshifts MUDIF cannot be compared: run both with one reference")
         mo, mn = mo + o.MUREF.to_numpy(float), mn + n.MUREF.to_numpy(float)
         other = f"different ({other}): MUDIF + MUREF compared"
@@ -702,53 +739,73 @@ def _stats(d, ndec=None):
     return o
 
 
+def _ids(column):
+    """Preserve printed identifiers. Absent keys must never form a match by becoming the string 'nan'."""
+    ids = column.astype(str).str.strip()
+    if column.isna().any() or (ids == "").any():
+        raise ValueError(f"missing or empty {column.name} in the match keys")
+    return ids
+
+
 def compare_fitres(a, b, on="CID", all_columns=False, atol=0.0):
     """Same supernovae in two FITRES tables (a = ours, b = reference; DataFrames or paths).  Returns (summary, rows).
 
     summary: the keys (n_ours, n_ref, n_common, n_only_ours, n_only_ref; d_x1, d_c,
     d_mB, d_PKMJD and errors with median, NMAD, max |delta| and the number equal to the printed decimals; error ratios;
-    outlier fractions; the same inside |x1| < 3, |c| < .3 of the reference), plus n_dup_ours / n_dup_ref (dropped
+    outlier fractions among finite pairs; the same inside |x1| < 3, |c| < .3 of the reference), plus n_dup_ours / n_dup_ref (dropped
     after the first: match on ('CID', 'IDSURVEY') when ids repeat across surveys).
     all_columns: summary['columns'] has, for every shared column, the rows that differ by more than atol (text: !=)
-    and the largest |delta|; 'identical_shared' (every shared row equal) and 'identical' (also the same ids, none of
-    them twice): the test that a chunked fit is identical to a one-piece fit.
+    and the largest |delta|; 'identical_shared' (every shared row equal) and 'identical' (also the same columns and ids,
+    no duplicate ids or short rows): the test that a chunked fit is identical to a one-piece fit.
     rows: one row per shared id with a, b and delta of each compared column.
     """
     A, B = _fitres(a), _fitres(b)
     on = [on] if isinstance(on, str) else list(on)
     for X in (A, B):
-        X["_cid"] = X[on].astype(str).apply(lambda c: c.str.strip()).agg("|".join, axis=1) if len(X) else pd.Series(dtype=str)
+        X["_cid"] = list(zip(*(_ids(X[c]) for c in on)))
     da, db = int(A._cid.duplicated().sum()), int(B._cid.duplicated().sum())
     A, B = A.drop_duplicates("_cid"), B.drop_duplicates("_cid")
     m = A.merge(B, on="_cid", suffixes=("_o", "_r"))
     rec = {"n_ours": int(len(A)), "n_ref": int(len(B)), "n_common": int(len(m)),
+           "n_short_ours": A.attrs.get("rows_too_short", 0), "n_short_ref": B.attrs.get("rows_too_short", 0),
            "n_only_ours": int(len(set(A._cid) - set(B._cid))), "n_only_ref": int(len(set(B._cid) - set(A._cid))), "n_dup_ours": da, "n_dup_ref": db}
     for q, nd in _KEY:
         if f"{q}_o" in m and f"{q}_r" in m:
             rec[f"d_{q}"] = _stats(m[f"{q}_o"] - m[f"{q}_r"], nd)
     for q in ("x1ERR", "cERR", "mBERR"):
         if f"{q}_o" in m and f"{q}_r" in m:
-            rec[f"ratio_{q}"] = float(np.nanmedian(m[f"{q}_o"] / m[f"{q}_r"]))
+            x, y = (m[f"{q}_{side}"].to_numpy(float, na_value=np.nan) for side in ("o", "r"))
+            good = np.isfinite(x) & np.isfinite(y) & (x > 0) & (y > 0)
+            rec[f"n_ratio_{q}"] = int(good.sum())
+            rec[f"ratio_{q}"] = float(np.median(x[good] / y[good])) if good.any() else np.nan
     if "d_x1" in rec and "c_o" in m and "mB_o" in m:
-        dx, dc, dm = [(m[f"{q}_o"] - m[f"{q}_r"]).abs() for q in ("x1", "c", "mB")]
-        rec["outlier_frac"] = {"dx1>0.05": float(np.mean(dx > 0.05)), "dx1>0.1": float(np.mean(dx > 0.1)), "dc>0.01": float(np.mean(dc > 0.01)),
-                               "dc>0.02": float(np.mean(dc > 0.02)), "dmB>0.01": float(np.mean(dm > 0.01)), "dmB>0.02": float(np.mean(dm > 0.02))}
+        rec["outlier_frac"] = {}
+        for q, thresholds in (("x1", (.05, .1)), ("c", (.01, .02)), ("mB", (.01, .02))):
+            d = (m[f"{q}_o"] - m[f"{q}_r"]).abs()
+            d = d[np.isfinite(d)]
+            for limit in thresholds:
+                rec["outlier_frac"][f"d{q}>{limit}"] = float((d > limit).mean()) if len(d) else np.nan
         cut = (m.x1_r.abs() < 3) & (m.c_r.abs() < 0.3)
         rec["n_common_ref_x1lt3_clt0p3"] = int(cut.sum())
         for q in ("x1", "c", "mB"):
             rec[f"d_{q}_refcut"] = _stats((m[f"{q}_o"] - m[f"{q}_r"])[cut], 4)
     shared = [c for c in A.columns if c in B.columns and c not in ("_cid", "VARNAMES:")]
     cols = shared if all_columns else [q for q, _ in _KEY if q in shared]
-    rows = {"id": m._cid.to_numpy()}
+    rows = {"id": m._cid.map("|".join).to_numpy()}
     crow = []
     for c in cols:
         x, y = m[f"{c}_o"], m[f"{c}_r"]
         num = pd.api.types.is_numeric_dtype(x) and pd.api.types.is_numeric_dtype(y)
         if num:
-            d = x.to_numpy(float) - y.to_numpy(float)
-            both_nan = np.isnan(x.to_numpy(float)) & np.isnan(y.to_numpy(float))
+            if pd.api.types.is_integer_dtype(x) and pd.api.types.is_integer_dtype(y):
+                # Subtract as Python integers before converting the difference to float. Neighbouring
+                # 64-bit HOST_OBJID values can have the very same float64 representation.
+                d = (x.astype(object) - y.astype(object)).to_numpy(float, na_value=np.nan)
+            else:
+                d = x.to_numpy(float, na_value=np.nan) - y.to_numpy(float, na_value=np.nan)
+            both_nan = (x.isna() & y.isna()).to_numpy()
             diff = ~both_nan & ~(np.abs(d) <= atol)
-            rows[c + "_a"], rows[c + "_b"], rows[c + "_delta"] = x.to_numpy(), y.to_numpy(), d
+            rows[c + "_a"], rows[c + "_b"], rows[c + "_delta"] = x.array, y.array, d
             crow.append(dict(column=c, n_differ=int(diff.sum()), max_abs=float(np.nanmax(np.abs(d))) if np.isfinite(d).any() else np.nan))
         else:
             diff = x.astype(str).str.strip().to_numpy() != y.astype(str).str.strip().to_numpy()
@@ -757,8 +814,11 @@ def compare_fitres(a, b, on="CID", all_columns=False, atol=0.0):
     rows = pd.DataFrame(rows)
     if all_columns:
         rec["columns"] = pd.DataFrame(crow, columns=["column", "n_differ", "max_abs"])
+        rec["columns_only_ours"] = sorted(set(A) - set(B))
+        rec["columns_only_ref"] = sorted(set(B) - set(A))
         rec["identical_shared"] = bool(not rec["columns"].n_differ.any())
-        rec["identical"] = bool(rec["n_only_ours"] == rec["n_only_ref"] == da == db == 0 and rec["identical_shared"])
+        rec["identical"] = bool(set(A) == set(B) and rec["identical_shared"] and not any(
+            (rec["n_only_ours"], rec["n_only_ref"], rec["n_short_ours"], rec["n_short_ref"], da, db)))
     return rec, rows
 
 
@@ -877,6 +937,8 @@ def asym_gauss_map(var, lo, hi, step, peak, sig_lo, sig_hi):
     """One-dimensional map of an asymmetric Gaussian, PROB = exp(-(x - peak)^2 / 2 sig^2) with sig_lo below the peak
     and sig_hi above; the grid lo, lo + step, ..., hi is rounded to 10 decimals so SNANA sees uniform bins.  ValueError
     if step does not divide hi - lo."""
+    if not np.isfinite([lo, hi, step, peak, sig_lo, sig_hi]).all() or min(step, sig_lo, sig_hi) <= 0:
+        raise ValueError("give finite parameters and strictly positive step and Gaussian widths")
     n = int(round((hi - lo) / step)) + 1
     if n < 2 or abs((n - 1) * step - (hi - lo)) > 1e-6 * step:
         raise ValueError(f"step {step} does not divide {lo} to {hi}")
@@ -921,6 +983,8 @@ def read_genpdf(path):
     """{'maps': [DataFrame per VARNAMES block], 'keys': {KEY: value}} from a GENPDF file (gz allowed)."""
     maps, keys, cur, doc = [], {}, None, False
     for ln in _text(path).split("\n"):
+        if ln.lstrip().startswith("#"):
+            continue                            # a comment inside a map is not a blank separator
         s = ln.split("#", 1)[0].strip()
         if s.startswith("DOCUMENTATION:"):
             doc = True
@@ -961,7 +1025,12 @@ def check_genpdf(text):
             p.append(f"line {i} is {len(ln)} characters; SNANA reads 200")
         if s.startswith("VARNAMES:"):
             nmap += 1
-            cur = dict(names=s.split()[1:], rows=[], line=i)
+            names = s.split("#", 1)[0].split()[1:]
+            if len(names) < 2 or len(set(names)) != len(names):
+                p.append(f"map at line {i}: give distinct variable names and PROB")
+                cur = None
+                continue
+            cur = dict(names=names, rows=[], line=i)
             blocks.append(cur)
             if cur["names"][-1] != "PROB":
                 p.append(f"map at line {i}: last variable must be PROB")
@@ -996,6 +1065,9 @@ def check_genpdf(text):
         size = 1
         for j in range(a.shape[1] - 1):
             u = np.unique(a[:, j])
+            if not np.isfinite(u).all():
+                p.append(f"{nm}: {b['names'][j]} grid must be finite")
+                continue
             size *= len(u)
             if len(u) > 2:
                 d = np.diff(u)
@@ -1015,12 +1087,17 @@ def population_check(draws, pdf_map, placeholder=-9.0):
     writes -9 for events rejected before the parameter was drawn.  Use DUMPALL (every generated event), not the
     written events, which carry the survey selection."""
     from scipy import stats
+    if pdf_map.shape[1] != 2 or pdf_map.columns[-1] != "PROB":
+        raise ValueError("population_check requires a one-dimensional map (variable, PROB)")
     v = np.asarray(draws, float)
     bad = np.isclose(v, placeholder) | ~np.isfinite(v)
     v = v[~bad]
     x, pr = pdf_map.iloc[:, 0].to_numpy(float), pdf_map.PROB.to_numpy(float)
     o = np.argsort(x, kind="stable")
     x, pr = x[o], pr[o]
+    if (len(x) < 2 or not np.isfinite(x).all() or (np.diff(x) <= 0).any()
+            or not np.isfinite(pr).all() or (pr < 0).any() or not (pr > 0).any()):
+        raise ValueError("give distinct finite nodes and nonnegative, finite PROB with positive integral")
     h, a, b = np.diff(x), pr[:-1], pr[1:]
     c = np.r_[0, np.cumsum(0.5 * (a + b) * h)]
 
@@ -1050,10 +1127,10 @@ def read_sim_truth(path, prefix="SIM_"):
     heads = sorted(p.glob("*_HEAD.FITS*")) if p.is_dir() else ([p] if "_HEAD.FITS" in p.name else [])
     if heads:
         t = pd.concat([fits_table(gzip.decompress(h.read_bytes()) if h.name.endswith(".gz") else h.read_bytes()) for h in heads], ignore_index=True)
-        t["CID"] = t["SNID"].astype(str).str.strip()
+        t["CID"] = _ids(t["SNID"])
         return t[["CID"] + [c for c in t.columns if c.startswith(prefix)]].reset_index(drop=True)
     t = _fitres(path)
-    t["CID"] = t["CID"].astype(str).str.strip()
+    t["CID"] = _ids(t["CID"])
     sim = [c for c in t.columns if c.startswith(prefix)]
     return t[["CID"] + sim] if sim else t
 
@@ -1063,33 +1140,42 @@ _HEAD_NAME = {"SIM_x1": "SIM_SALT2x1", "SIM_c": "SIM_SALT2c", "SIM_mB": "SIM_SAL
 
 def truth_residuals(fitres, truth=None, pairs=(("x1", "SIM_x1"), ("c", "SIM_c"), ("mB", "SIM_mB"), ("PKMJD", "SIM_PEAKMJD"), ("zHD", "SIM_ZCMB"))):
     """Fitted minus true for each pair present.  Returns (rows, summary) with median, NMAD and, where an ERR column
-    exists, the pull mean and SD.  truth: a read_sim_truth table to join on CID, if the FITRES lacks SIM_ columns; its
-    names may be those of a FITRES (SIM_x1) or of HEAD files (SIM_SALT2x1).  ValueError if a fitted CID has two truths.
+    exists, n_pull, mean and SD using finite residuals with finite, positive errors.  An explicit truth table (joined on
+    CID) supplies only the truth values, in place of embedded SIM_ columns. Its names may be those of a FITRES (SIM_x1)
+    or of HEAD files (SIM_SALT2x1). ValueError if a fitted CID has two truths.
     rows.attrs: n_no_truth (fits without a truth row, left out with a warning) and pairs_skipped (fitted, no truth column).
     mB: SNANA's SIM_mB uses the same 10.635 - 2.5 log10(x0) convention as the fit only for SALT2/SALT3 sims."""
     t = _fitres(fitres)
-    t["CID"] = t["CID"].astype(str).str.strip()
+    t["CID"] = _ids(t["CID"])
     n_no = 0
+    source = t
     if truth is not None:
         tr = (truth if isinstance(truth, pd.DataFrame) else read_sim_truth(truth)).copy()
-        tr["CID"] = tr["CID"].astype(str).str.strip()
+        tr["CID"] = _ids(tr["CID"])
         tr = tr[tr.CID.isin(t.CID)]                      # events that were never fitted may repeat a number
         if tr.CID.duplicated().any():
             raise ValueError(f"{int(tr.CID.duplicated().sum())} CIDs are in the truth twice, e.g. {tr.CID[tr.CID.duplicated()].iloc[0]}: join one simulation at a time")
         n_no = int((~t.CID.isin(tr.CID)).sum())
         if n_no:
             warnings.warn(f"{n_no} of {len(t)} fits have no truth row and are left out")
-        t = t.drop(columns=[c for c in tr.columns if c != "CID" and c in t]).merge(tr, on="CID", how="inner")
+        # A second FITRES can contain its own x1 and x1ERR. Keep all measured values in the first
+        # table and align only the truth to its order, including repeated fits of one event.
+        t = t[t.CID.isin(tr.CID)].reset_index(drop=True)
+        source = tr.set_index("CID").reindex(t.CID)
     rows, summ = pd.DataFrame({"CID": t.CID}), {}
-    pairs = [(f, s if s in t else _HEAD_NAME.get(s, s)) for f, s in pairs]
-    rows.attrs.update(n_no_truth=n_no, pairs_skipped=[f for f, s in pairs if f in t and s not in t])
+    pairs = [(f, s if s in source else _HEAD_NAME.get(s, s)) for f, s in pairs]
+    rows.attrs.update(n_no_truth=n_no, pairs_skipped=[f for f, s in pairs if f in t and s not in source])
     for f, s in pairs:
-        if f in t and s in t:
-            d = t[f].to_numpy(float) - t[s].to_numpy(float)
+        if f in t and s in source:
+            d = t[f].to_numpy(float, na_value=np.nan) - source[s].to_numpy(float, na_value=np.nan)
             rows[f"d_{f}"] = d
-            o = dict(n=int(np.isfinite(d).sum()), median=float(np.nanmedian(d)), nmad=_nmad(d))
+            finite = np.isfinite(d)
+            o = dict(n=int(finite.sum()), median=float(np.median(d[finite])) if finite.any() else np.nan, nmad=_nmad(d))
             if f + "ERR" in t:
-                pull = d / t[f + "ERR"].to_numpy(float)
-                o.update(pull_mean=float(np.nanmean(pull)), pull_sd=float(np.nanstd(pull, ddof=1)))
+                err = t[f + "ERR"].to_numpy(float, na_value=np.nan)
+                good = finite & np.isfinite(err) & (err > 0)
+                pull = d[good] / err[good]
+                o.update(n_pull=len(pull), pull_mean=float(pull.mean()) if len(pull) else np.nan,
+                         pull_sd=float(pull.std(ddof=1)) if len(pull) > 1 else np.nan)
             summ[f] = o
     return rows, summ

@@ -11,6 +11,16 @@ import pandas as pd
 from . import query, sky
 
 
+def _letter(index):
+    """A to Z, then AA, AB, ... for crowded fields."""
+    name = ""
+    n = index + 1
+    while n:
+        n, k = divmod(n - 1, 26)
+        name = chr(65 + k) + name
+    return name
+
+
 def montage(rows, out, per_page=30, ncol=6, seed=0, fetch=query.cutout):
     """rows: list of dicts with id, ra, dec and candidates = {name: (ra, dec)}.
 
@@ -24,9 +34,22 @@ def montage(rows, out, per_page=30, ncol=6, seed=0, fetch=query.cutout):
     from matplotlib.figure import Figure
     from matplotlib.image import imread
 
-    from . import _style
+    from . import _style, hosts
+    if any(not isinstance(v, (int, np.integer)) or v < 1 for v in (ncol, per_page)):
+        raise ValueError("ncol and per_page must be positive integers")
+    if not len(rows):
+        raise ValueError("give at least one row for the montage")
+    checked = []
+    for i, r in enumerate(rows):
+        try:
+            ra, dec = hosts._position(r["ra"], r["dec"])
+            candidates = {k: hosts._position(*p) for k, p in r["candidates"].items()}
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"row {i}: invalid position for transient or candidate") from exc
+        checked.append(dict(id=r["id"], ra=ra, dec=dec, candidates=candidates))
     rng, out = np.random.default_rng(seed), Path(out)
-    rows = [rows[i] for i in rng.permutation(len(rows))]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    rows = [checked[i] for i in rng.permutation(len(checked))]
     key, pages = [], []
     for pg in range(0, len(rows), per_page):
         part = rows[pg:pg + per_page]
@@ -47,24 +70,30 @@ def montage(rows, out, per_page=30, ncol=6, seed=0, fetch=query.cutout):
                     img, status = None, "down"
                 letters, outside = {}, {}
                 if img is not None:
-                    a.imshow(imread(io.BytesIO(img), format="jpg"), extent=(half, -half, -half, half))
-                else:
+                    try:
+                        pixels = imread(io.BytesIO(img), format="jpg")
+                    except (OSError, ValueError):  # a truncated tile is no evidence for an empty field
+                        img, status = None, "down"
+                    else:
+                        a.imshow(pixels, extent=(half, -half, -half, half))
+                if img is None:
                     a.text(0, -.4 * half, "no image" if status == "no coverage" else "image server down", ha="center", color=c.muted)
                 a.plot(0, 0, "+", color=c.bad, ms=10, mew=1.3)
                 names = list(off)
                 for n, j in enumerate(rng.permutation(len(names))):
                     x, y = off[names[j]]
-                    letters[chr(65 + n)] = names[j]
+                    letter = _letter(n)
+                    letters[letter] = names[j].item() if isinstance(names[j], np.generic) else names[j]
                     if max(abs(x), abs(y)) < half:
                         a.plot(x, y, "o", mfc="none", mec="cyan", ms=12)
                         up = 1 if y < .8 * half else -2          # below the circle at the upper edge: text is not cut at the panel
-                        a.text(np.clip(x, -.93 * half, .93 * half), y + 0.09 * half * up, chr(65 + n), color="yellow", ha="center", weight="bold")
+                        a.text(np.clip(x, -.93 * half, .93 * half), y + 0.09 * half * up, letter, color="yellow", ha="center", weight="bold")
                     else:
                         d = float(np.hypot(x, y))
                         u, v = x / max(abs(x), abs(y)), y / max(abs(x), abs(y))
                         a.annotate("", (.97 * half * u, .97 * half * v), (.8 * half * u, .8 * half * v), arrowprops=dict(arrowstyle="->", color="cyan"))
-                        a.text(.68 * half * u, .68 * half * v, f'{chr(65 + n)} {d:.0f}"', color="yellow", ha="center", va="center", weight="bold")
-                        outside[chr(65 + n)] = round(d)
+                        a.text(.68 * half * u, .68 * half * v, f'{letter} {d:.0f}"', color="yellow", ha="center", va="center", weight="bold")
+                        outside[letter] = round(d)
                 bar = 10 if half < 60 else 30
                 a.plot([half * .9, half * .9 - bar], [-half * .9] * 2, color="white", lw=1.5)
                 a.text(half * .9 - bar / 2, -half * .84, f'{bar}"', color="white", fontsize=7, ha="center")

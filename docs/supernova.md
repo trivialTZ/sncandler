@@ -37,7 +37,8 @@ The first run of a supernova takes two to six minutes, almost all of it waiting 
 | `--out DIR` | Writes the card as `<name>.json` and a one-row `<name>.csv`, and the summary picture `<name>.png`. `--theme dark` draws a dark one |
 | `--spectra` | Downloads public spectra near maximum and measures Si II λ6355 |
 | `--lc FILE` | Uses your light curve (SNANA, ZTF DR2, IPAC or ATLAS forced photometry, or plain CSV) in place of ZTF alerts |
-| `--salt salt2-2.4` | Chooses the SALT model; the default is `salt3`, and `salt2-2.4` matches ZTF DR2 |
+| `--salt salt2-T21` | Chooses the model and version. The default is `salt3`. Verify the release's phase limits, calibration and dust law separately |
+| `--band-map g=ztfg,r=ztfr` | Renames only the listed bands. Use the actual filter response of your survey |
 | `--ra RA --dec DEC --z Z` | Your own position and heliocentric redshift |
 | `--list names.csv --out DIR` | Many supernovae; continues where it stopped, and writes `DIR/summary.csv`. Add `--png` for a picture of each. After an update of the package every row is computed again, from the saved replies |
 | `--no-host` | Skips the host |
@@ -45,7 +46,13 @@ The first run of a supernova takes two to six minutes, almost all of it waiting 
 
 ## Is the SALT fit good enough?
 
-Read `salt_quality` before you use x1, c or mB. It says `ok`, or the reasons for doubt:
+Read `salt_quality`, `lc_coverage_pass`, `salt_chi2_ndof` and `salt_chi2_prob` together. An `ok` result passed the listed checks. A small nominal tail probability can still signal a mismatch. The `poor_fit` flag requires both a probability below 10⁻⁷ and χ² per degree of freedom above 3.
+
+The command keeps the original errors on a local ZTF DR2 file and uses the general SALT fitting settings. For an explicit comparison with DR2, see the [Python recipe](python.md#fit-a-local-light-curve) for the added photometric scatter, phase range and Milky Way law.
+
+For an IPAC forced-photometry reply, keep the raw file and the report from `clean_ztf_forced`. A short row stops parsing with a line number. The cleaning report counts lost epochs, unknown processing codes and exposures that defaulted to 30 s. Review `kept_warnings` before using a curve. As documented in the [IPAC guide, Sect. 9](https://irsa.ipac.caltech.edu/data/ZTF/docs/ztf_forced_photometry.pdf#page=10), code 59 concerns the photometric uncertainties and 60 concerns the PSF. The package keeps both, along with 57 and 62. Missing, malformed or unknown status codes require review and are excluded.
+
+Inspect `salt_n` and `salt_n_eligible`, the first and last rest-frame phases (`salt_first_phase`, `salt_last_phase`) and the counts `salt_n_outside_phase` and `salt_n_missing_phase`. The last two record points used outside and eligible points omitted inside the window at the fitted date. If your analysis needs an exact phase cut, check both counts are zero.
 
 | Word | Meaning | The numbers |
 |---|---|---|
@@ -67,6 +74,8 @@ d = dossier.build("SN 2019ein", spectra=True)
 d.get("host_logm"), d.get("salt_x1")
 dossier.picture(d, "sn2019ein.png", theme="dark")
 ```
+
+For a local flux fit use the [light-curve recipe](python.md#fit-a-local-light-curve). A file given with `--lc` replaces the alert lookup for that object. The other requested archive steps still run. A failed file read is reported without switching to another light curve.
 
 ## Limits
 

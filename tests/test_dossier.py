@@ -1,11 +1,22 @@
 """Offline tests of dossier (sncandler sn).  Every archive reply here is HAND-MADE (shaped like the real ones recorded on
 2026-12-17), or SYNTHETIC; nothing is fetched.  Run: python -m pytest -q tests/test_dossier.py"""
-import json, os, sys, tempfile, unittest, urllib.parse
+import importlib.util, json, os, sys, tempfile, unittest, urllib.parse
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np, pandas as pd
 from sncandler import dossier as D, query as Q
+
+
+def test_coverage_requires_two_physical_filters_and_a_rest_frame():
+    frame = pd.DataFrame(dict(mjd=59000. + np.arange(-4., 4.), band=["ztfg", "ZTFG"]*4, flux=20., flux_err=1.))
+    good, _, counts = D.coverage(frame, 59000., .05)
+    assert not good and counts["bands"] == 1
+    frame["band"] = ["R", "r"] * 4       # unknown, possibly different passbands
+    assert D.coverage(frame, 59000., .05)[0]
+    for z in (None, np.nan, -99):
+        assert not D.coverage(frame, 59000., z)[0]
+
 
 # HAND-MADE replies, abridged from the forms the services gave on 2026-12-17
 SESAME_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -51,13 +62,11 @@ def fake_fetch(fail=(), sesame=SESAME_XML):
 class Env(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.env = mock.patch.dict(os.environ, {"SNCANDLER_CACHE": self.tmp.name, "SNCANDLER_SFD": "", "TNS_API_KEY": "", "TNS_TNS_ID": "", "TNS_MARKER_TYPE": "",
                                                 "TNS_MARKER_NAME": "", "SNCANDLER_TEMPLATES": ""})
         self.env.start()
-
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
+        self.addCleanup(self.env.stop)  # also when a subclass skips during setUp
 
 
 class Names(unittest.TestCase):
@@ -79,6 +88,39 @@ class Names(unittest.TestCase):
 
 
 class Choices(unittest.TestCase):
+    def test_missing_user_redshifts_do_not_override_a_measurement(self):
+        sn = dict(value=.12, source="SYNTHETIC", err=.001)
+        host = dict(klass="firm", zspec=.05, state="no_transient_z", src="SDSS")
+        for value in (-99., -.005, np.nan):
+            user = dict(value=value, err=.01)
+            self.assertEqual(D.choose_redshift([sn], user=user), (sn, []))
+            self.assertEqual(D.choose_redshift([], host, user)[0]["value"], .05)
+            self.assertEqual(D.choose_redshift([], user=user), (None, []))
+        for value in (-.0003, 0.):
+            self.assertEqual(D.choose_redshift([sn], user=dict(value=value))[0]["value"], value)
+
+    def test_a_host_without_a_redshift_comparison_cannot_replace_a_valid_sn_measurement(self):
+        sn = dict(value=.12, source="SYNTHETIC", err=.001)
+        host = dict(klass="firm", zspec=.05, state="no_transient_z", src="SDSS")
+        self.assertEqual(D.choose_redshift([sn], host)[0], sn)
+
+    def test_an_incomplete_position_does_not_displace_valid_one(self):
+        pos = [dict(src="bad", ra=10., dec=None), dict(src="good", ra=10., dec=0.)]
+        self.assertEqual(D.choose_position(pos)[0]["src"], "good")
+
+    def test_heliocentric_inputs_and_uncertainty_are_preserved(self):
+        sn = dict(value=.045, err=None, source="SIMBAD", kind="SN")
+        user = dict(value=.0187654321, err=.00315)
+        choice, dis = D.choose_redshift([sn], user=user)
+        self.assertEqual(choice["value"], user["value"])
+        self.assertIn("user", " ".join(dis))
+        self.assertEqual(D.choose_redshift([sn], host=dict(klass="firm", src="GLADE", zspec=None))[0], sn)
+        # SYNTHETIC: missing archive values must not drive time dilation or hide a disagreement.
+        sn2 = dict(sn, value=-.0001, err=-99)
+        choice, _ = D.choose_redshift([dict(sn, value=-99), sn2])
+        self.assertEqual((choice["value"], choice["err"]), (-.0001, None))
+        self.assertEqual(sn2["err"], -99)
+
     def test_position_offsets_and_conflict(self):
         a, off, bad = D.choose_position([dict(src="TNS", ra=10.0, dec=0.0), dict(src="SIMBAD", ra=10.0 + 5 / 3600, dec=0.0)])
         self.assertEqual(a["src"], "TNS")
@@ -108,6 +150,24 @@ class Choices(unittest.TestCase):
 
 
 class Photometry(unittest.TestCase):
+    def test_alert_signs_and_ids_survive_missing_values(self):
+        # SYNTHETIC: pandas would cast isdiffpos to float, treating 1.0 as negative, and round large candidate IDs.
+        ids = [10**18 + 1, 10**18 + 2, None, None, None, None, None]
+        values = [(1, "False"), (1, "0"), (0, False), (None, False), ("???", False), ("t", True), ("f", False)]
+        det = [dict(mjd=59000.0 + i, fid=1, magpsf=18.0, sigmapsf=0.05, isdiffpos=sign, drb=0.99, candid=ids[i], dubious=dub)
+               for i, (sign, dub) in enumerate(values)]
+        t, rep = D.alert_fluxes({"detections": det})
+        self.assertEqual(t.mjd.tolist(), [59000, 59001, 59002, 59006])
+        self.assertEqual(t.candid.tolist()[:2], [str(x) for x in ids[:2]])
+        self.assertEqual(np.sign(t.flux).tolist(), [1, 1, -1, -1])
+        self.assertEqual((rep["dropped_sign"], rep["dropped_dubious"]), (2, 1))
+        t, rep = D.alert_fluxes({"detections": [dict(r, dubious=False) for r in det[:4]]})
+        self.assertEqual(np.sign(t.flux).tolist(), [1, 1, -1])
+        det = [dict(r, candid="") for r in det[:3]]
+        t, rep = D.alert_fluxes({"detections": det + [dict(det[0], magpsf=None)]})
+        self.assertEqual((len(t), rep["dropped_invalid"]), (3, 1))
+        self.assertEqual(sum(v for k, v in rep.items() if k != "detections"), rep["detections"])
+
     def test_alert_fluxes(self):
         # HAND-MADE ALeRCE detections: one negative difference, one dubious, one low real-bogus, one unknown band
         det = [dict(mjd=59000.0 + i, fid=1 + i % 2, magpsf=18.0 + 0.1 * i, sigmapsf=0.05, isdiffpos=1, drb=0.99, candid=str(i), dubious=False) for i in range(6)]
@@ -134,6 +194,8 @@ class Photometry(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("fewer than 2 before maximum", why)
         self.assertFalse(D.coverage(t, None, 0.05)[0])
+        t["usable"] = t.band != "ztfr"
+        self.assertFalse(D.coverage(t, 59000., .05)[0])
 
     def test_read_plain_and_dr2_files(self):
         with tempfile.TemporaryDirectory() as d:
@@ -151,6 +213,70 @@ class Photometry(unittest.TestCase):
 
 
 class Services(Env):
+    def test_refresh_reaches_the_host_measurements(self):
+        from sncandler import hostcard
+        seen = []
+
+        def observe(*args):
+            seen.append(getattr(Q._LOCAL, "refresh", False))
+
+        with mock.patch.object(hostcard, "body", observe), mock.patch.object(hostcard, "spectra", observe), \
+                mock.patch.object(D, "_host", return_value=hostcard.given_host(150., 0., "SYNTHETIC")):
+            for at_host in (True, False):
+                D.build("SYNTHETIC", 150., 0., z=.05, at_host=at_host, parts=("host", "hostspec"), refresh=True)
+                self.assertFalse(getattr(Q._LOCAL, "refresh", False))
+        self.assertEqual(seen, [True] * 4)
+
+    def test_a_ztf_id_is_matched_exactly(self):
+        items = [dict(oid=f"ZTF99aaaaaa{x}", meanra=10.+i, meandec=5.) for i, x in enumerate("ab")]
+        with mock.patch.object(D, "alerce_objects", return_value=items), mock.patch.object(Q, "fetch", fake_fetch(sesame=SESAME_NONE)):
+            d = D.build("ZTF99aaaaaab", parts=("name",))
+            self.assertEqual(d.get("ra"), 11.)
+
+    def test_parts_and_refresh_apply_to_the_name_and_dust_steps(self):
+        called = []
+
+        def fetch(url, *a, **kw):
+            called.append((url, kw.get("refresh") or getattr(Q._LOCAL, "refresh", False)))
+            return fake_fetch()(url, *a, **kw)
+        with mock.patch.object(Q, "fetch", fetch):
+            d = D.build("SN 2011fe", refresh=True, parts=("name",))
+        self.assertTrue(called and all("sesame" in url and refreshed for url, refreshed in called), called)
+        self.assertEqual(d.status("dust"), D.NOT_ASKED)
+        self.assertNotIn("ebv_sf11", d.values)
+
+    def test_z_and_dust_are_not_rounded_before_a_fit(self):
+        from sncandler import frames, hostcard
+        z, ze, ebv = .00123456789, .000651, .01456789
+        zc = frames.zcmb(z, 168., -7.)
+        for dust in (False, True):
+            with mock.patch.object(Q, "irsa_ebv", return_value={"sfd": ebv / .86, "sf11": ebv}) as getdust, \
+                    mock.patch.object(hostcard, "body") as body:
+                d = D.build("SYNTHETIC", 168., -7., z=z, z_err=ze, at_host=True, parts=("host", "dust") if dust else ("host",))
+                self.assertEqual(getdust.call_count, int(dust))
+                self.assertEqual(body.call_args.args[4:6], (z, zc))
+                self.assertEqual((d.get("z"), d.err("z")), (z, ze))
+                self.assertAlmostEqual(d.err("z_cmb"), ze * (1 + zc) / (1 + z), places=14)
+                if dust:
+                    self.assertEqual(d.get("ebv_sf11"), ebv)
+        with mock.patch.object(Q, "irsa_ebv", return_value={"sfd": ebv / .86, "sf11": ebv}), mock.patch.object(D, "_lightcurve") as light:
+            d = D.build("SYNTHETIC", 168., -7., z=z, z_err=ze, parts=("dust", "lightcurve"))
+            self.assertEqual(light.call_args.args[4:6], (z, ebv))
+
+    def test_bad_given_position_or_redshift_rejected_before_queries(self):
+        with mock.patch.object(Q, "fetch", fake_fetch()):
+            for kw in [dict(ra=12.), dict(dec=5.), dict(ra=17., dec=97.), dict(ra=-5., dec=9.), dict(z=-9.), dict(z=-.005), dict(z=.1, z_err=-.1)]:
+                with self.assertRaises(ValueError, msg=kw):
+                    D.build("SYNTHETIC", **kw)
+
+    def test_invalid_discovery_date_keeps_the_other_resolvers(self):
+        obj = dict(TNS_OBJ, discoverydate="None", internal_names="")
+        with mock.patch.object(Q, "fetch", fake_fetch()), mock.patch.object(D, "tns_post", return_value=obj), mock.patch.object(D, "tns_ready", return_value=True):
+            d = D.build("SN 2011fe", parts=("name",))
+        self.assertTrue(np.isfinite(d.get("ra")))
+        self.assertEqual(d.values["z"]["source"], "SIMBAD")
+        self.assertNotIn("discovery_mjd", d.values)
+
     def test_sesame_parsing(self):
         with mock.patch.object(Q, "fetch", fake_fetch()):
             s = D.sesame("SN 2011fe")
@@ -226,6 +352,13 @@ class Services(Env):
             raise urllib.error.HTTPError(req.full_url, 400, "Bad request", {}, None)
         with mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen", unknown):
             self.assertIsNone(D.tns_post("get/object", {"objname": "2099zzz"}))
+
+        for payload in (dict(id_code=403, id_message=f"SIMULATED refusal {secret}"), [], dict(id_code=200, data={"error": "SIMULATED"})):
+            with mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen", urlopen), mock.patch.object(D, "_tns_wait"), \
+                    mock.patch.object(Reply, "read", return_value=json.dumps(payload).encode()):
+                with self.assertRaises(Q.SourceDown) as e:
+                    D.tns_post("get/object", {"objname": "2099xyz"}, refresh=True)
+                self.assertNotIn(secret, str(e.exception))
 
     def test_an_empty_or_untyped_tns_answer_is_asked_again_after_a_day(self):
         import hashlib
@@ -304,14 +437,85 @@ class Services(Env):
 
 
 class Spectra(Env):
+    def test_public_flags_and_last_proprietary_utc_day(self):
+        """SYNTHETIC TNS rows include text nulls and false flags, as well as a FITS-only spectrum."""
+        import calendar
+        from sncandler import services
+        d = D.Dossier("SYNTHETIC")
+        rows = [dict(public="0", asciifile="private.txt"),
+                dict(public=1, end_prop_period="2026-10-10", asciifile="later.txt"),
+                dict(public=1, end_prop_period="None", asciifile="None", fitsfile="public.fits"),
+                dict(public=1, end_prop_period="bad", asciifile="unknown.txt")]
+        d.extra["tns"] = {"spectra": rows}
+        now = calendar.timegm((2026, 10, 10, 23, 59, 59))
+        with mock.patch.object(D.time, "time", return_value=now), mock.patch.object(services, "wiserep_spectra", return_value=pd.DataFrame({"public": []})), \
+                mock.patch.object(D, "tns_file", side_effect=Q.SourceDown("SIMULATED")) as download:
+            D._spectra(d, 0.02, None, True, False)
+        self.assertEqual([r["public"] for r in d.get("spectra_tns")], [False, False, True, False])
+        download.assert_called_once_with("public.fits", False)
+
+    def test_tns_files_named_alike_are_not_the_same_spectrum(self):
+        import io
+        urls = [f"{D.TNS}/synthetic/{i}/spectrum.fits" for i in range(2)]
+        with mock.patch.object(D, "tns_ready", return_value=True), mock.patch.object(D, "_tns_agent", return_value="SYNTHETIC"), \
+                mock.patch.object(D, "_tns_wait"), mock.patch.object(D, "_tns_next", [0.0]), \
+                mock.patch("urllib.request.urlopen", side_effect=[io.BytesIO(b"SYNTHETIC A"), io.BytesIO(b"SYNTHETIC B")]) as read:
+            a, b = [D.tns_file(url) for url in urls]
+            self.assertEqual((a[0], b[0]), (b"SYNTHETIC A", b"SYNTHETIC B"))
+            self.assertEqual(a[1].suffix, ".fits")
+            self.assertEqual(D.tns_file(urls[0]), a)
+            self.assertEqual(read.call_count, 2)
+
+    def test_error_responses_are_not_saved_as_tns_spectra(self):
+        import io
+        with mock.patch.object(D, "tns_ready", return_value=True), mock.patch.object(D, "_tns_agent", return_value="SYNTHETIC"), \
+                mock.patch.object(D, "_tns_wait"), mock.patch.object(D, "_tns_next", [0.0]), \
+                mock.patch("urllib.request.urlopen", side_effect=[io.BytesIO(b""), io.BytesIO(b'{"error":"SYNTHETIC"}')]):
+            for _ in range(2):
+                with self.assertRaises(Q.SourceDown):
+                    D.tns_file(f"{D.TNS}/synthetic/example.dat")
+        self.assertFalse(list(Path(self.tmp.name).rglob("*.dat")))
+
+    def test_wiserep_does_not_mix_nearby_events(self):
+        from sncandler import services
+        w = pd.DataFrame([dict(spec_id=i, objid=i, name=f"SN 2099{c}", mjd=60000.0 + i, instrument="SYNTHETIC", group="g", public=True)
+                          for i, c in enumerate(["A", "B"])])
+        d = D.Dossier("SYNTHETIC")
+        d.put("ra", 10.0); d.put("dec", 5.0)
+        with mock.patch.object(services, "wiserep_spectra", return_value=w), mock.patch.object(services, "wiserep_download") as files:
+            D._spectra(d, 0.01, 60000.0, True, False)
+        files.assert_not_called()
+        self.assertNotIn("spectra_wiserep", d.values)
+        self.assertIn("SN 2099A", " ".join(d.notes))
+        self.assertIn("SN 2099B", " ".join(d.notes))
+
+    def test_an_iau_name_works_without_tns(self):
+        from sncandler import services
+        w = pd.DataFrame([dict(spec_id=i, objid=i, name=f"SN 2099{c}", mjd=60000.0 + i, instrument="SYNTHETIC", group="g", public=True)
+                          for i, c in enumerate(["A", "B"])])
+        d = D.Dossier("SYNTHETIC")
+        d.put("name", "SN 2099B"); d.put("ra", 10.0); d.put("dec", 5.0)
+        with mock.patch.object(services, "wiserep_spectra", return_value=w) as search:
+            rows, table = D._wiserep_rows(d, 0.01, 60000.0, False)
+        search.assert_called_once_with(name="SN 2099B", refresh=False)
+        self.assertEqual([r["spec_id"] for r in rows], [1])
+        self.assertEqual(table.spec_id.tolist(), [1])
+
+    def test_failure_of_tns_is_not_erased_by_another_name_resolver(self):
+        d = D.Dossier("SYNTHETIC")
+        d.ask("name", "TNS", D.FAILED, "SIMULATED")
+        d.ask("name", "SIMBAD", D.FOUND)
+        D._tns_rows(d, 0.03, None)
+        self.assertEqual(d.status("spectra"), D.FAILED)
+
     def test_wiserep_fills_what_tns_lacks(self):
-        """HAND-MADE listings: the same night in both archives is measured once; a spectrum not public is never downloaded."""
+        """HAND-MADE listings: same time and instrument are measured once, independent spectra survive on the same night."""
         from sncandler import services
         d = D.Dossier("X")
         d.put("iau_name", "SN 2099a"); d.put("ra", 10.0); d.put("dec", 5.0)
         d.extra["tns"] = {"spectra": [{"jd": 2400000.5 + 60000, "public": 1, "asciifile": "a.txt", "instrument": {"name": "A"}}]}
         w = pd.DataFrame([dict(spec_id=1, mjd=60000.01, instrument="A", group="g", public=True), dict(spec_id=2, mjd=60003.0, instrument="B", group="g", public=True),
-                          dict(spec_id=3, mjd=60001.0, instrument="C", group="g", public=False)])
+                          dict(spec_id=3, mjd=60001.0, instrument="C", group="g", public=False), dict(spec_id=4, mjd=60000.01, instrument="D", group="g", public=True)])
         got = []
 
         def download(t, refresh=False):
@@ -320,12 +524,33 @@ class Spectra(Env):
         with mock.patch.object(services, "wiserep_spectra", lambda **k: w), mock.patch.object(services, "wiserep_download", download), \
                 mock.patch.object(D, "tns_file", side_effect=Q.SourceDown("SIMULATED failure")):
             D._spectra(d, 0.01, 60000.0, True, False)
-        self.assertEqual(got, [2])
-        self.assertEqual([r["spec_id"] for r in d.get("spectra_wiserep")], [1, 2])
+        self.assertEqual(got, [2, 4])
+        self.assertEqual([r["spec_id"] for r in d.get("spectra_wiserep")], [1, 2, 4])
         st = {(a["service"], a["status"]) for a in d.asked}
         self.assertIn(("WISeREP", D.FOUND), st)
         self.assertIn(("TNS spectrum file", D.FAILED), st)
 
+    def test_redshift_uncertainty_and_unrounded_phase_reach_the_velocity(self):
+        from sncandler import services, snspec
+        z, ze = .05, .003
+        item = dict(spec_id=1, mjd=60000 + 5.04 * (1 + z), instrument="SYNTHETIC", group="g", public=True)
+        spec = pd.DataFrame(dict(wave_obs=[5500., 6500.], flux=1., err=.01))
+        spec.attrs["medium"] = "vacuum"
+        m = dict(v=12000., v_err=900., v_err_rec=950., pew=75., reason="", flags="res_default")
+        with mock.patch.object(services, "wiserep_spectra", return_value=pd.DataFrame([item])), \
+                mock.patch.object(services, "wiserep_download", return_value=[(item, spec, "SYNTHETIC")]), \
+                mock.patch.object(snspec, "measure_line", return_value=m) as measure, mock.patch.object(D, "_lightcurve", return_value=60000.):
+            d = D.build("SYNTHETIC", 10., 8., z=z, z_err=ze, spectra=True, parts=("lightcurve", "spectra"))
+        self.assertEqual(measure.call_args.kwargs["z_err"], ze)
+        self.assertAlmostEqual(measure.call_args.kwargs["phase"], 5.04)
+        self.assertNotIn("si6355_v_at_max", d.values)  # 5.04 d is outside the 5 d calibration
+        self.assertIn("res_default", d.get("spectra_measured")[0]["si_flags"])
+        self.assertEqual(d.get("spectra_measured")[0]["medium"], "vacuum")
+
+    def test_no_phase_correction_with_an_unknown_velocity_error(self):
+        d, _ = self.choose([60000.], {0: (10900., np.nan)}, t_peak=60000., unstable=(0,))
+        self.assertNotIn("si6355_v_at_max", d.values)
+        self.assertEqual(len(d.get("spectra_measured")), 1)
 
     def choose(self, mjds, velocities, discovery=None, t_peak=None, unstable=()):
         """Which spectrum gives the velocity: listings and velocities are SYNTHETIC."""
@@ -346,7 +571,7 @@ class Spectra(Env):
                 out.append((r, x, "SYNTHETIC"))
             return out
 
-        def measure(wave, flux, err, z, line, medium, phase):
+        def measure(wave, flux, err, z, line, medium, phase, z_err=0.0):
             v, e = velocities[int(flux[0])]
             self.phases[int(flux[0])] = phase
             return dict(v=v, v_err=e, v_err_rec=e, pew=100.0, reason="", flags="mc_unstable" if int(flux[0]) in unstable else "")
@@ -496,6 +721,36 @@ class Picture(Env):
         ya, yb = (self.draw(x, False)[0].axes[0].get_ylim() for x in (a, b))
         np.testing.assert_allclose(ya, yb)
 
+    def test_vacuum_wavelengths_match_the_air_velocity_marker(self):
+        from sncandler import snspec
+        d = self.dossier("sn")
+        s = d.extra["sn_spectra"][0][1]
+        s.attrs["medium"] = "vacuum"
+        first = D._clean_spectrum(s.wave_obs, s.flux)[0][0]
+        fig, _ = self.draw(d, False)
+        self.assertAlmostEqual(fig.axes[0].lines[0].get_xdata()[0], snspec.rest_wave(first, .01, "vacuum"))
+
+    def test_axes_use_calibrated_fluxes_for_both_scale_and_peak_date(self):
+        from sncandler import lightcurves as L
+        d = self.dossier("lc")
+        t = d.extra["lc"].assign(zpsys="SYNTHETIC")
+        t.loc[0, "flux"] *= 10                     # raw maximum at row 0, physical maximum near MJD 59000
+        d.extra["lc"] = t
+        scale = pd.Series(np.where(t.index == 0, 0.01, 2.0), index=t.index)
+        with mock.patch.object(L, "ab_flux_scale", return_value=scale):
+            fig, _ = self.draw(d, False)
+        x, y = fig.axes[0].lines[0].get_data()
+        self.assertEqual(float(x[0]), t.mjd.iloc[0] - t.mjd.iloc[np.argmax(t.flux * scale)])
+        np.testing.assert_allclose(np.asarray(y, float), (t.flux * scale)[t.band == "ztfg"] * 0.36308)
+
+    def test_missing_calibration_only_omits_the_light_curve(self):
+        from sncandler import lightcurves as L
+        with mock.patch.object(L, "ab_flux_scale", side_effect=ValueError("SYNTHETIC unknown passband")):
+            fig, text = self.draw(self.dossier("lc", "sn"), False)
+        self.assertEqual(len(fig.axes), 1)
+        self.assertIn("SYNTHETIC unknown passband", text)
+        self.assertIn("Si II 6355", text)
+
     def test_both_themes_write_a_file(self):
         from PIL import Image
         for theme, corner in (("light", (255, 255, 255)), ("dark", (13, 17, 23))):
@@ -530,16 +785,15 @@ class Picture(Env):
             paths = d.save(self.tmp.name)
         self.assertEqual([p.suffix for p in paths], [".json", ".csv"])
         self.assertIn("picture not drawn", " ".join(d.notes))
+        self.assertEqual(json.loads(paths[0].read_text())["notes"], d.notes)
 
 
 class FitSalt(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("sncosmo") and importlib.util.find_spec("iminuit"), "requires sncandler[salt]")
     def test_errors_of_every_parameter(self):
         """SYNTHETIC light curve from the model itself: t0 recovered within its error, cov_fit agrees with cov."""
-        try:
-            import sncosmo
-            m = sncosmo.Model("salt2", effects=[sncosmo.F99Dust(r_v=3.1)], effect_names=["mw"], effect_frames=["obs"])
-        except Exception as e:                    # not installed, or the model file is not on this machine and no network
-            self.skipTest(f"sncosmo: {e}")
+        import sncosmo
+        m = sncosmo.Model("salt2", effects=[sncosmo.F99Dust(r_v=3.1)], effect_names=["mw"], effect_frames=["obs"])
         from sncandler import lightcurves as L
         m.set(z=0.05, mwebv=0.03, t0=59000.0, x0=1e-3, x1=0.5, c=0.05)
         t = pd.DataFrame([dict(mjd=59000 + p, band=b, zp=25.0) for p in range(-12, 40, 3) for b in ("ztfg", "ztfr")])
@@ -584,6 +838,41 @@ class LightCurve(Env):
         with mock.patch.object(L, "fit_salt", mock.Mock(side_effect=fit) if isinstance(fit, Exception) else mock.Mock(return_value=fit or FITTED)):
             d.t0 = D._lightcurve(d, "", 10.0, 5.0, 0.03, 0.05, str(path), None, ("salt3", None), False)
         return d, D.flat(json.loads(json.dumps(d.as_dict())))
+
+    def test_bad_user_file_never_falls_back_to_alerts(self):
+        path = Path(self.tmp.name) / "SYNTHETIC.csv"
+        path.write_text("not,a,light,curve\n")
+        with mock.patch.object(D, "alerce_objects", return_value=[]) as cone, mock.patch.object(D, "alerce_lightcurve", return_value={}) as alerts, \
+                mock.patch.object(D, "alerce_class", return_value=[]):
+            for oid in ("", "ZTF99aaaaaaa"):
+                d = D.Dossier("SYNTHETIC")
+                D._lightcurve(d, oid, 10., 5., 0.03, 0.05, path, None, ("salt3", None), False)
+                self.assertEqual(d.status("lightcurve"), D.FAILED)
+                self.assertIn("unknown light-curve format", d.card())
+            cone.assert_not_called()
+            alerts.assert_not_called()
+
+    def test_a_cone_cannot_assign_a_light_curve_from_another_event(self):
+        items = [dict(oid=f"ZTF99aaaaaa{x}", meanra=10.0 + i / 3600, meandec=5.) for i, x in enumerate("ab")]
+        with mock.patch.object(D, "alerce_objects", return_value=items) as cone, mock.patch.object(D, "alerce_lightcurve", return_value={}) as alerts, \
+                mock.patch.object(D, "alerce_class", return_value=[]):
+            for name in ("SN 2009A", "SN 2099A"):  # SYNTHETIC: before alerts, then two distinct IDs next to one another
+                d = D.Dossier("SYNTHETIC")
+                d.put("name", name)
+                D._lightcurve(d, "", 10., 5., 0.03, 0.05, None, None, ("salt3", None), False)
+                self.assertNotIn("ztf_name", d.values)
+            self.assertEqual(cone.call_count, 1)
+            alerts.assert_not_called()
+            self.assertTrue(all(r["oid"] in d.card() for r in items))
+
+    def test_a_cone_match_alone_does_not_mean_photometry_was_found(self):
+        obj = dict(oid="ZTF99aaaaaaa", meanra=10., meandec=5.)
+        for reply, want in ((Q.SourceDown("timeout after 404 ms"), D.FAILED), (Q.SourceDown("HTTP Error 404: Not Found"), D.NONE), ({}, D.NONE)):
+            with mock.patch.object(D, "alerce_objects", return_value=[obj]), mock.patch.object(D, "alerce_lightcurve", side_effect=[reply]), \
+                    mock.patch.object(D, "alerce_class", return_value=[]):
+                d = D.Dossier("SYNTHETIC")
+                D._lightcurve(d, "", 10., 5., 0.03, 0.05, None, None, ("salt3", None), False)
+                self.assertEqual(d.status("lightcurve"), want)
 
     def test_a_value_that_is_not_usable_is_not_under_its_own_key(self):
         d, r = self.step(curve())
@@ -658,6 +947,79 @@ class LightCurve(Env):
         self.assertAlmostEqual(r["t_max_ztfg"], want["t_max_ztfg"], 3)
         self.assertAlmostEqual(r["peak_mag_ztfg"], want["peak_mag_ztfg"], 3)
 
+    def test_system_labels_for_native_and_mixed_peaks(self):
+        t = curve().assign(zpsys="Vega")
+        t.loc[0, "zpsys"] = "ab"
+        d, row = self.step(t)
+        self.assertNotIn("peak_mag_ztfg", row)         # the GP cannot pool native zero points of two systems
+        self.assertIn("mixed", row["peak_quality_ztfg"])
+        self.assertIn("vega", d.values["peak_mag_ztfr"]["note"].lower())
+        self.assertEqual(set(d.extra["lc"].zpsys.str.lower()), {"vega", "ab"})
+        self.assertEqual(row["salt_quality"], "ok")  # SALT itself handles per-row systems
+        t.loc[0, "zpsys"] = None
+        d, row = self.step(t)
+        self.assertEqual(d.status("lightcurve"), D.FAILED)
+        self.assertIn("missing zpsys", d.card())
+        self.assertNotIn("salt_quality", row)
+
+    def test_native_systems_do_not_share_a_baseline(self):
+        empty = pd.DataFrame(dict(mjd=58300 + 3.0 * np.arange(30), band="ztfg", flux=-3., flux_err=1., zp=25., zpsys="SYNTHETIC"))
+        other = curve().assign(zpsys="ab")
+        self.assertEqual(D.zero_level(pd.concat([empty, other], ignore_index=True)), ("", True))
+
+    def test_baseline_rows_do_not_count_and_shared_errors_follow_the_zero_point(self):
+        from sncandler import lcparams
+        t = curve().assign(is_baseline=False, baseline_err=15., group=lambda x: x.band)
+        t.loc[0, "is_baseline"] = True
+        t.loc[1, "zp"] = 27.5
+        t.loc[1, ["flux", "flux_err", "baseline_err"]] *= 10.
+        with mock.patch.object(lcparams, "peak", wraps=lcparams.peak) as peak:
+            d, r = self.step(t)
+        self.assertEqual(r["lc_points"], len(t) - 1)
+        self.assertIn("baseline 1", d.values["lc_points"]["note"])
+        g = d.extra["lc"].query("band == 'ztfg'")
+        np.testing.assert_allclose(g.flux_err.iloc[:2], [250., 25.])
+        C = peak.call_args_list[0].kwargs["flux_cov"]
+        np.testing.assert_allclose(C, 20.**2 * np.eye(len(g)) + 15.**2)
+        sample = t[(t.mjd - 59000).between(-9, 9)].copy()
+        sample["is_baseline"] = sample.mjd < 59000
+        self.assertFalse(D.coverage(sample, 59000., 0.03)[0])
+
+    def test_mismatched_ipac_position_rejected(self):
+        from sncandler import lightcurves as L
+        path = Path(self.tmp.name) / "SYNTHETIC.csv"
+        path.write_text("sindex,filter,forcediffimflux\n")
+        report = dict(groups=[], rows=20, kept=20, lost_codes={})
+        with mock.patch.object(L, "read_ztf_forced", return_value=(12., 5., None)), \
+                mock.patch.object(L, "clean_ztf_forced", return_value=(curve(), report)):
+            d, row = self.step(path, discovery=58990.)
+        self.assertEqual(d.status("lightcurve"), D.FAILED)
+        self.assertIn("position", d.card())
+        self.assertNotIn("salt_quality", row)
+
+    def test_salt_metadata_and_covariance_are_reproducible(self):
+        C = np.array([[1., 0.94, -0.719], [0.94, 1.2, -0.6], [-0.719, -0.6, 1.]]) * 1e-7
+        fit = FITTED | dict(cov=C, t0_other=[59020.], chi2_prob=1.5e-6, model="salt3", model_version="SYNTHETIC-1", sncosmo_version="SYNTHETIC-2",
+                            first_phase=-15.05, last_phase=29., n_eligible=85, n_outside_phase=2, n_missing_phase=0)
+        d, r = self.step(curve(), fit)
+        np.testing.assert_array_equal(np.asarray(json.loads(r["salt_cov_mB_x1_c"])), C)
+        self.assertIn("SYNTHETIC-1", r["salt_model"])
+        self.assertIn("SYNTHETIC-2", r["salt_model"])
+        self.assertEqual(r["salt_chi2_prob"], 1.5e-6)
+        self.assertEqual((r["salt_first_phase"], r["salt_last_phase"], r["salt_n_eligible"], r["salt_n"]), (-15.05, 29., 85, fit["n"]))
+        self.assertEqual((r["salt_n_outside_phase"], r["salt_n_missing_phase"]), (2, 0))
+        self.assertIn("2 points outside", d.card())
+        self.assertEqual(d.get("salt_t0_other"), [59020.])
+
+    def test_numeric_band_names_are_labels(self):
+        _, row = self.step(curve(bands=["001", "002"]))
+        self.assertIn("peak_mag_001", row)
+        self.assertIn("peak_mag_002", row)
+        mapping = {"001": "ztfg", "002": "ztfr"}
+        d = D.build("SYNTHETIC", 10., 5., lc=Path(self.tmp.name) / "lc.csv", band_map=mapping, parts=("lightcurve",))
+        self.assertIn("peak_mag_ztfg", d.values)
+        self.assertEqual(d.as_dict()["input"]["band_map"], mapping)
+
     def test_bad_rows_and_empty_files(self):
         d, r = self.step(pd.concat([curve(), pd.DataFrame([dict(mjd=59000.0, band="ztfg", flux=np.nan, flux_err=1.0, zp=25.0)])]))
         self.assertIn("rows dropped: not finite 1", d.values["lc_points"]["note"])
@@ -679,6 +1041,28 @@ class LightCurve(Env):
 
 
 class Hosts(Env):
+    def test_the_adopted_redshift_and_uncertainty_come_from_the_same_galaxy_spectrum(self):
+        from sncandler import hosts as H
+        # SYNTHETIC: a transient spectrum is nearer than the independent galaxy spectrum.
+        t = pd.DataFrame(dict(ra=[150., 150.0001], dec=0., z=[.0508, .05], z_err=[.003, .0001],
+                              sep=[0., .36], pedigree=["sn_targeted_site_fibre", "independent"]))
+        for first, want in (("sn_targeted_site_fibre", .0001), ("independent", None)):
+            t.loc[0, "pedigree"] = first
+            tables = {"desi": t}
+            result = Q.decide_tables(150., 0., .05, tables, extra_votes=[H.Vote("SURVEY", 150., 0.)])
+            with mock.patch.object(Q, "find_host", return_value=(result, {}, tables)):
+                hd = D._host(D.Dossier("SYNTHETIC"), 150., 0., .05, .001, .1, False)
+            self.assertEqual(hd["zspec_err"], want)     # a median has no single quoted uncertainty
+
+    def test_a_transient_spectrum_at_the_host_centre_is_not_an_independent_redshift(self):
+        from sncandler import hostcard
+        t = pd.DataFrame(dict(sep=[0., .4], z=[.08, .05], z_err=[.002, -.1], pedigree=["sn_targeted_site_fibre", "independent"]))
+        with mock.patch.object(Q, "desi_redshifts", return_value=t), mock.patch.object(Q, "sdss_redshifts", return_value=pd.DataFrame()), \
+                mock.patch.object(Q, "vizier_redshifts", return_value=pd.DataFrame()), mock.patch.object(hostcard, "body"):
+            d = D.build("SYNTHETIC", 150., 0., at_host=True, parts=("host",))
+        self.assertEqual(d.get("z"), .05)
+        self.assertIsNone(d.err("z", None))
+
     def test_no_host_is_not_found_whatever_else_lies_near(self):
         from types import SimpleNamespace
         r = SimpleNamespace(host=None, klass="no_host", p_none=0.9, review_flags=[], nearby_spectra=[])
@@ -696,6 +1080,59 @@ class Hosts(Env):
 
 
 class Output(Env):
+    def test_a_row_redshift_does_not_borrow_the_overridden_redshifts_error(self):
+        src = Path(self.tmp.name) / "names.csv"
+        src.write_text("name,z,z_err\nA,.01,\nB,.02,.0001\nC,,\n")
+        with mock.patch.object(D, "build", side_effect=lambda name, **kw: D.Dossier(name)) as build:
+            D.run_list(src, self.tmp.name, z=.03, z_err=.005)
+        self.assertEqual([(c.kwargs["z"], c.kwargs.get("z_err")) for c in build.call_args_list],
+                         [(.01, None), (.02, .0001), (.03, .005)])
+
+    def test_bad_lists_and_missing_galaxy_positions_fail_before_any_lookup(self):
+        src = Path(self.tmp.name) / "names.csv"
+        malformed = ("", "   # no objects\n", "id,ra,dec\nA,12,3", "name;ra;dec\nA;12;3", "NAME,Name\nA,B",
+                     "name,z,Z\nA,.1,.2", "name,ra\nA,", "name,z\n  ,.1", "name,z\nA,1,.1", "name,z\nA",
+                     "name,ra,dec\nA,12,3\nB", "A\nB,12,3", "A\nname\tz\nB\t.1", "name\nA\nB\t12\t3",
+                     "id;ra;dec\nA;12;3", "NAME RA DEC\nA 12 3", "name,ra\tdec\nA,12\t3")
+        with mock.patch.object(D, "build", side_effect=lambda name, **kw: D.Dossier(name)) as build:
+            for body in malformed:
+                with self.subTest(body=body), self.assertRaises(ValueError):
+                    src.write_text(body)
+                    D.run_list(src, self.tmp.name)
+            src.write_text("name,ra,dec\nA,12,3\nB,,\n")
+            with self.assertRaisesRegex(ValueError, "B.*at.host"):
+                D.run_list(src, self.tmp.name, at_host=True)
+            build.assert_not_called()
+
+    def test_quoted_headers_and_ids_stay_intact(self):
+        src = Path(self.tmp.name) / "names.csv"
+        src.write_text('\ufeff # SYNTHETIC\n"Name",z,comments\n"Object, A",.04,ok\n001,,abc\nNA,,abc\n')
+        self.assertEqual(D.table_rows(src), [dict(name="Object, A", z=.04), dict(name="001"), dict(name="NA")])
+        src.write_text("name\tra\tdec\nObject A\t12:30:00\t-02:45:00\n")
+        self.assertEqual(D.table_rows(src), [dict(name="Object A", ra=187.5, dec=-2.75)])
+        src.write_text("name,ra,dec\n")
+        self.assertEqual(D.table_rows(src), [])       # a valid empty selection can clear a previous summary
+
+    def test_csv_cells_hold_whole_machine_readable_lists(self):
+        d = D.Dossier("SYNTHETIC")
+        rows = [dict(id=i, name="SYNTHETIC") for i in range(40)]
+        d.put("spectra_wiserep", rows)
+        self.assertEqual(json.loads(d.row()["spectra_wiserep"]), rows)
+
+    def test_one_light_curve_cannot_be_assigned_to_a_list_of_objects(self):
+        src = Path(self.tmp.name) / "names.csv"
+        src.write_text("name,ra,dec\nSYNTHETIC,12,1\nSYNTHETIC,13,1\n")
+        with mock.patch.object(D, "build", return_value=D.Dossier("SYNTHETIC")) as build:
+            with self.assertRaisesRegex(ValueError, "light curve"):
+                D.run_list(src, self.tmp.name, lc="one.csv")
+            build.assert_not_called()
+
+    def test_degree_marked_ra_is_not_in_hours(self):
+        self.assertAlmostEqual(D._cell("12°30'00\"", "ra", "SYNTHETIC"), 12.5)
+        self.assertAlmostEqual(D._cell("12:30:00", "ra", "SYNTHETIC"), 187.5)
+        with self.assertRaises(ValueError):
+            D._cell("12h30m00s", "dec", "SYNTHETIC")
+
     def test_json_card_row_and_resume(self):
         d = D.Dossier("SN test")
         d.put("ra", 10.123456789, None, "deg", "TEST")

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
+import re
 import textwrap
 
 from . import __version__
@@ -34,6 +37,12 @@ def _archive(a):
     from pathlib import Path
 
     from . import closeout as C
+    if len(a.what) > (2 if a.action == "show" else 1):
+        raise SystemExit(f"archive {a.action}: too many arguments (quote names or patterns that contain spaces)")
+    if a.action != "list" and (not a.what or not a.what[0].strip()):
+        raise SystemExit(f"archive {a.action}: give a pattern or folder")
+    if a.within and a.action != "grep":
+        raise SystemExit("--within only applies to archive grep")
     a.root = a.root or ("." if a.archive else _archive_root(a.action))
     here = [Path(a.archive)] if a.archive else _archives(a.root)
     if a.action == "pack" and not here:
@@ -42,7 +51,12 @@ def _archive(a):
         raise SystemExit("no archive in this folder or above it; name the project with --root")
     first = a.what[0] if a.what else ""
     if a.action in ("find", "grep"):
-        hits = [h for out in here for h in (C.find(first, out) if a.action == "find" else C.grep(first, out, within=a.within))]
+        hits = []
+        for out in here:
+            left = 50 - len(hits)
+            if left <= 0:
+                break
+            hits.extend(C.find(first, out, limit=left) if a.action == "find" else C.grep(first, out, within=a.within, limit=left))
         for hit in hits:
             print("  ".join(hit))
         if not hits:
@@ -53,13 +67,17 @@ def _archive(a):
     if a.action == "list" and not first:
         print("\n".join(f for out in here for f in C.folders(out)))
         return
+    first = C._relative(first)
     if a.action == "pack":
         r = C.pack(a.root, first, here[-1])
         print(f"{r['files']} files, {r['bytes'] / 1e6:.1f} MB packed into {r['packed'] / 1e6:.1f} MB and read back; the original is still there (sncandler archive clear {first})")
         return
-    out = next((o for o in here if first in C.folders(o)), None)
-    if out is None:
+    matches = [o for o in here if first in C.folders(o)]
+    if not matches:
         raise SystemExit(f"{first}: not packed; try: sncandler archive find {first.rsplit('/', 1)[-1]}")
+    if len(matches) > 1:
+        raise SystemExit(f"{first}: present in multiple archives. Choose one with --archive")
+    out = matches[0]
     if a.action == "list":
         print("\n".join(f"{r[1]:12d}  {r[0]}" for r in C.manifest(out, first)))
     elif a.action == "show":
@@ -78,10 +96,10 @@ def _archive(a):
 
 def _kept(bad):
     """What closeout.clear returned, in words: names of files that changed, and in brackets what else stopped it (a damaged bundle ...)."""
-    import re
     other = [x for x in bad if re.match(r"\((no bundle|keep: |read-only folder: |the bundle |damaged or missing )", x)]
     files = [x for x in bad if x not in other]
-    more = [f"{len(files)} files changed or added since packing, e.g. {files[:5]}"] if files else []
+    more = [f"{len(files)} files changed or added or missing since packing, e.g. {files[:5]}. "
+            "Use restore to recover any missing files before trying again"] if files else []
     return "; ".join(more + [x[1:-1] for x in other[:5]] + ([f"and {len(other) - 5} more of this kind"] if len(other) > 5 else []))
 
 
@@ -103,12 +121,43 @@ def _rows(path):
         raise SystemExit(f"{path}: {e}")
 
 
+def _band_map(text):
+    if text is None:
+        return None
+    mapping = {}
+    for pair in text.split(","):
+        key, _, value = (part.strip() for part in pair.partition("="))
+        if not key or not value or "=" in value or key in mapping:
+            raise SystemExit("--band-map needs distinct input names and one passband each, e.g. g=ztfg,r=ztfr")
+        mapping[key] = value
+    return mapping
+
+
+def _numbers(**values):
+    """Use the same bounds for command-line numbers and table cells."""
+    from . import dossier as D
+    for name, value in values.items():
+        if value is not None:
+            option = "--" + name.replace("_", "-")
+            if not math.isfinite(value):
+                raise SystemExit(f"{option} must be finite")
+            D._cell(value, name, option)
+
+
 def _sn(a):
     import sys
+    from pathlib import Path
 
     from . import dossier as D
+    if a.list and (a.name or a.table or a.ra is not None or a.dec is not None or a.json):
+        raise SystemExit("--list takes its names and positions from one file, and writes JSON files in --out")
+    if a.table and not a.name:
+        raise SystemExit("--table needs a supernova name (for all rows use --list)")
+    if a.lc is not None and not Path(a.lc).is_file():
+        raise SystemExit(f"--lc: no such light-curve file: {a.lc}")
+    _numbers(ra=a.ra, dec=a.dec, z=a.z, z_err=a.z_err)
     kw = dict(lc=a.lc, spectra=a.spectra, templates=a.templates, salt=_salt(a.salt), host=not a.no_host, refresh=a.refresh,
-              band_map=dict(x.split("=", 1) for x in a.band_map.split(",")) if a.band_map else None)
+              band_map=_band_map(a.band_map))
     if a.list:
         if not a.out:
             raise SystemExit("--list needs --out FOLDER (one JSON per supernova; rerun to resume)")
@@ -141,8 +190,7 @@ def _sn(a):
         paths = d.save(a.out, theme=a.theme)
         print("written: " + ", ".join(str(x) for x in paths), file=sys.stderr)
     if a.json:
-        import json
-        print(json.dumps(d.as_dict(), indent=1, ensure_ascii=False))
+        print(json.dumps(d.as_dict(), indent=1, ensure_ascii=False, allow_nan=False))
     else:
         print(d.card(a.lang))
 
@@ -151,6 +199,13 @@ def _host(a):
     import sys
 
     from . import dossier as D
+    if a.list and (a.target or a.find or a.json):
+        raise SystemExit("--list takes its targets from one file and writes JSON files in --out. Use 'hosts' for identification only")
+    if a.find and (a.at_host or a.full or a.quick or a.out):
+        raise SystemExit("--find only identifies a host at a supernova position. Use --json for machine-readable output")
+    if a.quick and a.full:
+        raise SystemExit("choose either --quick or --full")
+    _numbers(z=a.z, z_err=a.z_err)
     mode = "quick" if a.quick else "full" if a.full else "standard"
     kw = dict(templates=a.templates, refresh=a.refresh, parts=("name", "dust", "host", "hostspec"), host_mode=mode, at_host=a.at_host)
     if a.list:
@@ -174,6 +229,7 @@ def _host(a):
     if a.at_host and ra is None:
         raise SystemExit("--at-host needs RA DEC (the galaxy's centre)")
     if ra is not None:
+        _numbers(ra=ra, dec=dec)
         print(D.POSITION_NOTICE, file=sys.stderr)
     if a.find:
         from . import query
@@ -185,7 +241,10 @@ def _host(a):
                 raise SystemExit(f"no position found for {name!r}: give RA DEC")
             if a.z is None and q.get("z", None) is not None:
                 a.z, a.z_err = q.get("z"), q.err("z", None)
-        r, bad, T = query.find_host(ra, dec, a.z if a.z is not None else nan, a.z_err if a.z_err is not None else nan, refresh=a.refresh)
+        r, bad, _ = query.find_host(ra, dec, a.z if a.z is not None else nan, a.z_err if a.z_err is not None else nan, refresh=a.refresh)
+        if a.json:
+            print(json.dumps(D._clean({**r.row(), "down": bad}), indent=1, ensure_ascii=False, allow_nan=False))
+            return
         print(r)
         for k, v in bad.items():
             print(f"  not asked or failed: {k}: {v[:100]}")
@@ -195,8 +254,7 @@ def _host(a):
         paths = d.save(a.out, theme=a.theme)
         print("written: " + ", ".join(str(x) for x in paths), file=sys.stderr)
     if a.json:
-        import json
-        print(json.dumps(d.as_dict(), indent=1, ensure_ascii=False))
+        print(json.dumps(d.as_dict(), indent=1, ensure_ascii=False, allow_nan=False))
     else:
         print(d.card(a.lang))
 
@@ -226,11 +284,12 @@ def main(argv=None):
     hb.add_argument("table")
     hb.add_argument("--out", required=True)
     hb.add_argument("--workers", type=int, default=1)
+    hb.add_argument("--z-cmb-column", metavar="COLUMN", help="use this column for distances only, keeping z heliocentric")
     hb.add_argument("--refresh", action="store_true", help="repeat all rows and ask the archives again")
     d = s.add_parser("data", help="search the dataset registry")
     d.add_argument("text", nargs="*")
     d.add_argument("--show", metavar="KEY")
-    d.add_argument("--publishable", action="store_true")
+    d.add_argument("--publishable", action="store_true", help="filter by recorded release policy. Check access terms and private paths before sharing")
     d.add_argument("--ppxf", nargs="?", const="emiles", metavar="SET", help="where the stellar templates are (emiles, fsps, galaxev); with --get: download")
     d.add_argument("--sed", action="store_true", help="where the templates of the SED and colour masses are; with --get: fetch and build them")
     d.add_argument("--get", action="store_true")
@@ -264,22 +323,34 @@ def main(argv=None):
     n.add_argument("--band-map", help="rename bands to sncosmo names, e.g. g=ztfg,r=ztfr")
     n.add_argument("--spectra", action="store_true", help="download public TNS and WISeREP spectra and measure Si II 6355")
     n.add_argument("--templates", help="pPXF stellar templates (npz) for the host spectrum; default $SNCANDLER_TEMPLATES")
-    n.add_argument("--salt", default="salt3", help="SALT model[-version] for sncosmo: salt3 (default), salt3-nir, salt2-2.4 (as ZTF DR2), salt2-T21")
+    n.add_argument("--salt", default="salt3", help="SALT model[-version] for sncosmo, e.g. salt3 (default), salt3-nir, salt2-2.4 or salt2-T21")
     n.add_argument("--lang", default="en", choices=["en", "zh"])
     n.add_argument("--json", action="store_true", help="print the JSON instead of the card")
     n.add_argument("--no-host", action="store_true", help="skip the host step")
     n.add_argument("--refresh", action="store_true", help="ask the archives again instead of using the cache")
     a = p.parse_args(argv)
+    try:
+        return _dispatch(a)
+    except (ValueError, OSError, re.error) as e:
+        raise SystemExit(str(e)) from None
 
+
+def _dispatch(a):
     if a.cmd == "host":
         return _host(a)
     elif a.cmd == "hosts":
         from . import query
-        R = query.find_hosts(a.table, a.out, workers=a.workers, refresh=a.refresh)
+        if a.workers < 1:
+            raise SystemExit("--workers must be positive")
+        R = query.find_hosts(a.table, a.out, workers=a.workers, refresh=a.refresh, z_cmb_column=a.z_cmb_column)
         if len(R):
             print(R.get("host_class", R.status).fillna(R.status).value_counts().to_string())
     elif a.cmd == "data":
         from . import sources
+        if a.get and not (a.sed or a.ppxf):
+            raise SystemExit("--get needs --sed or --ppxf")
+        if sum(map(bool, [a.sed, a.ppxf, a.show, a.text])) > 1 or (a.publishable and (a.sed or a.ppxf)):
+            raise SystemExit("choose one data action (search, --show, --sed or --ppxf). --publishable filters registry entries")
         if a.sed:
             from . import query, sedgrids
             for k in sedgrids.SETS:
@@ -294,7 +365,10 @@ def main(argv=None):
             except (FileNotFoundError, hostspectra.SourceDown) as e:
                 raise SystemExit(f"{e}\nget them with: sncandler data --ppxf {a.ppxf} --get")
         elif a.show:
-            print(sources.show(a.show))
+            try:
+                print(sources.show(a.show, publishable=a.publishable))
+            except KeyError as e:
+                raise SystemExit(e.args[0]) from None
         else:
             for r in sources.find(" ".join(a.text), publishable=a.publishable).itertuples():
                 print(f"{r.key:26s} {r.group:22s} {r.what[:110]}")
@@ -317,7 +391,7 @@ def main(argv=None):
     elif a.cmd == "archive":
         try:
             return _archive(a)
-        except (OSError, KeyError, ValueError) as e:                   # a damaged or missing bundle, a name that is not there: closeout says which
+        except (OSError, KeyError, ValueError, ImportError) as e:       # a missing archive extra, a damaged bundle or an unknown name
             raise SystemExit(str(e.args[0]) if isinstance(e, KeyError) and e.args else str(e))
     elif a.cmd == "sn":
         return _sn(a)

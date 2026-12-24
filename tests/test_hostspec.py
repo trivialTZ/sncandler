@@ -64,6 +64,57 @@ class Frames(unittest.TestCase):
 
 
 class Lines(unittest.TestCase):
+    def test_line_error_against_analytic_derivatives_near_zero_velocity(self):
+        """SYNTHETIC lines with a shared velocity and a missing wing on Halpha."""
+        centre = H.LAM["Halpha"]
+        lam = centre + np.arange(-70., 71., 1.25)
+        lo, hi = H._edges(lam)
+        width, noise = 80., .1
+        names = ["Halpha", "NII6584"]
+        mu = np.array([H.LAM[n] for n in names])[:, None]
+        sigma = mu * width / H.C_KMS
+        flux = np.array([50., 15.])
+        profiles = H._gauss_pix(lo, hi, mu, sigma)
+        x = (lam - centre) / 100.
+        data = 1. + .2 * x + flux @ profiles
+        var = np.full_like(lam, noise ** 2)
+        use = (lam <= centre) | (lam > centre + 12.)
+        var[~use] = np.nan
+        fit = H.fit_complex(lam, data, var, [[(n, 1.)] for n in names], (centre - 60., centre + 60.))
+        self.assertTrue(fit["ok"])
+        # Derivatives of the pixel-integrated Gaussian at the known solution.
+        a, b = (lo - mu) / sigma, (hi - mu) / sigma
+        scale = 1. / (np.sqrt(2. * np.pi) * sigma * (hi - lo))
+        left, right = scale * np.exp(-.5 * a**2), scale * np.exp(-.5 * b**2)
+        dmu = left - right
+        dsigma = a * left - b * right
+        dv = flux @ (mu * dmu + sigma * dsigma) / H.C_KMS
+        dw = flux @ (mu * dsigma) / H.C_KMS
+        valid = use & (np.abs(lam - centre) <= 60.)
+        J = np.column_stack((np.ones_like(x), x, profiles.T, dv, dw))[valid] / noise
+        expected = np.linalg.inv(J.T @ J)[2:4, 2:4]
+        np.testing.assert_allclose(fit["cov"], expected, rtol=1.e-5)
+
+    def test_missing_rows_and_zero_weight_pixels_agree_at_line_edge(self):
+        """SYNTHETIC Halpha: a gap on one wing must not enlarge the pixel at the peak."""
+        t = flat(LINES, draw=False)
+        d = t.wave_vac - H.air_to_vac(H.LAM["Halpha"]) * 1.02
+        gap = (d > 1) & (d < 14)
+        t.loc[gap, "ivar"] = 0.
+        masked, _ = H.fit_lines(t, .02, complexes=("red",), trough_ew=0.)
+        omitted, _ = H.fit_lines(t[~gap], .02, complexes=("red",), trough_ew=0.)
+        self.assertAlmostEqual(masked.at["Halpha", "flux"], LINES["Halpha"], delta=.1)
+        for key in ("flux", "err", "ew"):
+            np.testing.assert_allclose(omitted[key], masked[key], rtol=1e-4)
+
+    def test_coverage_uses_pixel_width_before_masking(self):
+        """SYNTHETIC: masking alternate pixels should halve the coverage, not double the pixel scale."""
+        t = flat(LINES, draw=False)
+        t.loc[::2, "ivar"] = 0.
+        lines, _ = H.fit_lines(t, .02, complexes=("red",), trough_ew=0.)
+        self.assertEqual(lines.at["Halpha", "flags"], "no_coverage")
+        self.assertTrue(np.isnan(lines.at["Halpha", "flux"]))
+
     def test_recovery_bias_and_coverage(self):
         P, D, _ = pulls(LINES, 40)
         self.assertLess(abs(P.mean()), 0.15)
@@ -86,9 +137,24 @@ class Lines(unittest.TestCase):
         self.assertTrue(U.mean() > 0.9)
 
     def test_trough_cannot_make_a_detection(self):
-        L, _ = H.fit_lines(synth(lines=dict.fromkeys(NAMES, 0.0), trough=0.0, seed=3), 0.05, trough_ew=4.0)
+        L, C = H.fit_lines(synth(lines=dict.fromkeys(NAMES, 0.0), trough=0.0, seed=3), 0.05, trough_ew=4.0)
         self.assertFalse(L.at["Hbeta", "det"])
         self.assertGreater(L.at["Hbeta", "flux"], 0)          # the assumed trough is filled by "emission", which det ignores
+        self.assertTrue(np.isnan(H.balmer_ebv(L, C)["ebv"]))
+        self.assertTrue(np.isnan(H.sfr_halpha(L, C, 0.05)["log_sfr"]))
+        self.assertEqual(H.classify(L)["bpt"], "NOEM")
+
+    def test_missing_sulphur_does_not_erase_the_balmer_decrement(self):
+        t = flat(LINES, z=0.02, hi=6830., draw=False)
+        L, C = H.fit_lines(t, 0.02, trough_ew=0.)
+        self.assertTrue(np.isnan(L.at["SII6716", "flux"]))
+        self.assertTrue(np.isnan(H.metallicity(L, C, "D16")["oh"]))
+        ref, cov = H.fit_lines(t, 0.02, complexes=("red", "blue"), trough_ew=0.)
+        ebv = H.balmer_ebv(L, C)
+        self.assertAlmostEqual(ebv["ebv"], H.balmer_ebv(ref, cov)["ebv"])
+        self.assertAlmostEqual(ebv["err"], H.balmer_ebv(ref, cov)["err"])
+        self.assertAlmostEqual(H.sfr_halpha(L, C, 0.02)["log_sfr"], H.sfr_halpha(ref, cov, 0.02)["log_sfr"])
+        self.assertAlmostEqual(H.metallicity(L, C)["oh"], H.metallicity(ref, cov)["oh"])
 
     def test_continuum_model(self):
         t = synth(trough=0.0, seed=5)
@@ -190,6 +256,16 @@ class Derived(unittest.TestCase):
         m, b = H.metallicity(self.L, self.C, "PP04_N2"), H.balmer_ebv(self.L, self.C)
         self.assertLess(m["grad"] @ self.C @ b["grad"], 0)      # shared Halpha: N2 metallicity and E(B-V) anti-correlate
 
+    def test_covariance_order_and_sulphur_doublet(self):
+        m = H.metallicity(self.L, self.C, "D16")
+        self.assertAlmostEqual(m["err"], H.metallicity(self.L, self.C.iloc[:, ::-1], "D16")["err"])
+        L = self.L.copy()
+        L.loc[["SII6716", "SII6731"], ["flux", "err"]] = 0.25, 0.1
+        C = pd.DataFrame(np.diag(L.err ** 2), index=L.index, columns=L.index)
+        self.assertTrue(np.isfinite(H.metallicity(L, C, "D16")["oh"]))
+        C.at["SII6716", "SII6731"] = C.at["SII6731", "SII6716"] = 0.009
+        self.assertIn("SII below", H.metallicity(L, C, "D16")["reason"])
+
     def test_sfr(self):
         z = 0.03
         flux = 10 ** 41.27 / (4 * np.pi * (H.COSMO.luminosity_mpc(z) * H.MPC_CM) ** 2) / 1e-17
@@ -273,6 +349,17 @@ class Classes(unittest.TestCase):
 
 
 class Indices(unittest.TestCase):
+    def test_gaps_and_native_resolution(self):
+        lam = np.arange(3700., 4301.)
+        f, var = np.ones_like(lam), np.full_like(lam, 0.01)
+        for fn, missing in ((H.dn4000, (lam >= 4000) & (lam <= 4100)), (H.lick, np.abs(lam - 4102) < 5)):
+            self.assertIn("gap", fn(lam[~missing], f[~missing], var[~missing])["reason"])
+            self.assertIn("gap", fn(lam, np.where(missing, np.nan, f), var)["reason"])
+            same = fn(lam, f, var, op=H.smoothing_operator(lam, 6., 6.))
+            self.assertAlmostEqual(same["value"], fn(lam, f, var)["value"])
+            self.assertAlmostEqual(same["err"], fn(lam, f, var)["err"])
+            self.assertIn("gap", fn(lam, f, var, op=H.smoothing_operator(lam, 6., 5.))["reason"])
+
     def test_dn4000_exact_and_pulls(self):
         t = synth(lines=dict.fromkeys(NAMES, 0.0), dn=1.6, sn=1e9, trough=0.0)
         lam, f, v, g = H.rest_frame(t, 0.05)
@@ -340,6 +427,32 @@ class Apertures(unittest.TestCase):
 
 
 class Readers(unittest.TestCase):
+    def test_slit_fits_wavelengths_match_the_sn_reader(self):
+        from astropy.io import fits
+        from sncandler import snspec
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "synthetic.fits"
+            f = np.linspace(1., 2., 100)
+            for ctype, ref, step, unit in (("WAVE", 510., -0.1, "nm"), ("WAVE-LOG", 5.e-7, 1.e-10, "m"), ("LOG-LAM", 3.7, 1.e-4, "")):
+                a = fits.PrimaryHDU(f)
+                a.header.update(CTYPE1=ctype, CRVAL1=ref, CDELT1=step, CRPIX1=1., CUNIT1=unit)
+                fits.HDUList([a, fits.ImageHDU(f / 10, name="SIGMA")]).writeto(p, overwrite=True)
+                t, s = H.read_slit(p, "vacuum", error="sigma", fwhm=f), snspec.read_spectrum(p)
+                np.testing.assert_allclose(t.wave_vac, s.wave_obs)
+                np.testing.assert_allclose(t.flux, s.flux)
+                np.testing.assert_allclose(t.ivar, s.err ** -2)
+                np.testing.assert_allclose(t.fwhm, s.flux)
+                if unit == "nm":
+                    np.testing.assert_allclose(H.read_slit(p, "vacuum", error="sigma", wave_unit=10).wave_vac, s.wave_obs)
+
+    def test_negative_sigma_marks_bad_pixels(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "synthetic.dat"
+            np.savetxt(p, [[4000., -1., 0.2], [4001., 1., -1.], [4002., 1., 0.]])
+            t = H.read_slit(p, "vacuum", error="sigma")
+            np.testing.assert_allclose(t.ivar, [25., 0., 0.])
+            self.assertEqual(t.flux.iloc[0], -1.)
+
     def test_sdss_and_slit_and_sparcl(self):
         from astropy.io import fits
         n = 500

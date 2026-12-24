@@ -69,6 +69,13 @@ def write(p, s):
 
 
 class Namelist(unittest.TestCase):
+    def test_removing_one_array_element_does_not_keep_its_old_assignment(self):
+        nml = "&FITINP\n A( 1 ) = 3\n A(2) = 5\n&END\n"
+        result = S.edit_namelist(nml, {"FITINP": {"a(1)": None}})
+        self.assertEqual(S.read_namelist(result)["FITINP"], {"A(2)": "5"})
+        result = S.edit_namelist(nml, {"FITINP": {"a": None}})
+        self.assertEqual(S.read_namelist(result)["FITINP"], {})
+
     def test_read_last_wins_and_continuation(self):
         n = S.read_namelist(NML)
         self.assertEqual(n["SNLCINP"]["SNCCID_LIST"], "'a', 'b', 'c'")
@@ -116,6 +123,75 @@ class Chunks(unittest.TestCase):
         self.assertEqual([len(x) for x in c], [4, 4, 3])
         with self.assertRaises(ValueError):
             S.split_ids(["a", "a"], 2)
+        for missing in (None, np.nan, pd.NA):
+            with self.assertRaises(ValueError):
+                S.split_ids(["a", missing], 2)
+
+    def test_merge_checks_cid_by_name_and_counts_only_readable_rows(self):
+        plan = S.prepare_fit(NML, self.d, ["001", "002"])
+        row = plan["chunks"][0]
+        Path(row["log"]).write_text("ENDING PROGRAM GRACEFULLY\n")
+        f = Path(row["prefix"] + ".FITRES.TEXT")
+        f.write_text("VARNAMES: IDSURVEY CID x1\nSN: 9 001 0.5\nSN: 9 002 -0.2\n")
+        t, rep = S.merge_fits(plan)
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertEqual((t.CID.tolist(), rep["missing"]), (["001", "002"], []))
+        f.write_text("VARNAMES: CID x1\nSN: 001 0.5\nSN: 002\n")
+        t, rep = S.merge_fits(plan)
+        self.assertFalse(rep["ok"])
+        self.assertEqual((len(t), rep["n_rows"], rep["missing"]), (1, 1, ["002"]))
+
+    def test_merge_ignores_comments_when_counting_columns(self):
+        plan = S.prepare_fit(NML, self.d, ["001", "002"])
+        row = plan["chunks"][0]
+        Path(row["log"]).write_text("ENDING PROGRAM GRACEFULLY\n")
+        text = "  VARNAMES: CID x1  # SYNTHETIC\n  SN: 001 .5\n  SN: 002 # x1 missing\n"
+        Path(row["prefix"] + ".FITRES.TEXT").write_text(text)
+        t, rep = S.merge_fits(plan)
+        self.assertEqual((len(t), rep["n_rows"], rep["missing"]), (1, 1, ["002"]))
+        self.assertFalse(rep["ok"])
+        clean = "VARNAMES: CID x1\nSN: 001 .5\n"
+        self.assertFalse(S.compare_fitres(clean + "SN: 002\n", clean, all_columns=True)[0]["identical"])
+
+    def test_repeat_preserves_chunk_inputs_and_unrelated_files(self):
+        src = Path(self.d) / "lc"
+        src.mkdir()
+        (src / "a.DAT").write_text("SNID: A\n")
+        work = Path(self.d) / "w"
+        first = S.prepare_fit(NML, work, ["a.DAT"], kind="text", text_dir=src)
+        old = Path(first["chunks"][0]["ids_file"]).parent
+        (old / "notes.txt").write_text("SYNTHETIC accompanying notes")
+        second = S.prepare_fit(NML, work, ["a.DAT"], kind="text", text_dir=src)
+        self.assertIsNotNone(second["moved_aside"])
+        saved = Path(second["moved_aside"]) / old.relative_to(work)
+        self.assertEqual((saved / "notes.txt").read_text(), "SYNTHETIC accompanying notes")
+        self.assertEqual((saved / "a.DAT").read_text(), "SNID: A\n")
+        with self.assertRaises(ValueError):
+            S.prepare_fit(NML, work, ["a.DAT"], kind="text", text_dir=src, name="../bad")
+        (src / "FIT_c000.README").write_text("SYNTHETIC source documentation\n")
+        with self.assertRaises(ValueError):
+            S.prepare_fit(NML, work, ["FIT_c000.README"], kind="text", text_dir=src)
+
+    def test_stale_plan_and_batch_script_do_not_use_replacement_inputs(self):
+        work = Path(self.d) / "w"
+        exe = fake_exe(self.d)
+        old = S.prepare_fit(NML, work, ["first"])
+        job, _ = S.job_script(old, exe=exe)
+        new = S.prepare_fit(NML, work, ["second"])
+        ran = subprocess.run(["bash", job], env={**os.environ, "SLURM_ARRAY_TASK_ID": "1"}, capture_output=True)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertFalse(Path(new["chunks"][0]["log"]).exists())
+        with self.assertRaisesRegex(ValueError, "stale"):
+            S.run_local(old, exe=exe)
+        S.run_local(new, exe=exe)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            S.merge_fits(old)
+        self.assertEqual(S.merge_fits(work)[0].CID.tolist(), ["second"])
+
+    def test_selected_chunks_can_be_an_iterator(self):
+        plan = S.prepare_fit(NML, self.d, self.ids, 3)
+        done = S.run_local(plan, exe=fake_exe(self.d), chunks=iter([0, 2]))
+        self.assertEqual(done.chunk.tolist(), [0, 2])
 
     def test_prepare_run_merge(self):
         plan = S.prepare_fit(NML, Path(self.d) / "w", self.ids, 3, data_path="/data", version="V1", overrides={"FITINP": {"PRIOR_MJDSIG": 20}})
@@ -246,6 +322,41 @@ open(pre + ".FITRES.TEXT", "w").write("VARNAMES: CID x1 c\n" + "".join(f"SN: {ci
 
 
 class Tables(unittest.TestCase):
+    def test_fitres_outliers_use_finite_pairs_and_positive_uncertainties(self):
+        a = pd.DataFrame({"CID": ["a", "b"], "x1": [1., np.nan], "x1ERR": [.12, .1], "c": [0, .1], "mB": [12., 13.]})
+        b = a.assign(x1=[.5, .1], x1ERR=[0, .2])
+        rec, _ = S.compare_fitres(a, b)
+        self.assertEqual(rec["d_x1"]["n"], 1)
+        self.assertEqual(rec["outlier_frac"]["dx1>0.1"], 1.)
+        self.assertEqual(rec["ratio_x1ERR"], .5)
+        self.assertEqual(rec["n_ratio_x1ERR"], 1)
+
+    def test_compare_fitres_respects_integer_ids_and_column_sets(self):
+        a = pd.DataFrame({"CID": ["A", "B"], "HOST_OBJID": pd.array([2**53, None], dtype="Int64")})
+        b = a.copy()
+        b.loc[0, "HOST_OBJID"] += 1
+        result, rows = S.compare_fitres(a, b, all_columns=True)
+        self.assertFalse(result["identical"])
+        self.assertEqual(rows.HOST_OBJID_delta.iloc[0], -1)
+        self.assertEqual(int(rows.HOST_OBJID_b.iloc[0]), 2**53 + 1)
+        self.assertTrue(S.compare_fitres(a, a, all_columns=True)[0]["identical"])
+        self.assertFalse(S.compare_fitres(a, a[["CID"]], all_columns=True)[0]["identical"])
+        with self.assertRaises(ValueError):
+            S.compare_fitres(a, a.assign(CID=["A", None]))
+
+    def test_m0dif_compares_bins_by_position_even_with_pandas_indices(self):
+        old = S.read_m0dif(M0DIF)
+        new = old.copy()
+        new.index += 17
+        out = S.compare_m0dif(old, new)
+        self.assertEqual(out["table"].delta_mmag.abs().max(), 0)
+        with self.assertRaisesRegex(ValueError, "bin edges"):
+            S.compare_m0dif(old, old.iloc[::-1])
+        new = S.read_m0dif(M0DIF.replace("0.685", "0.7"))
+        new.loc[1, "MUREF"] = np.nan
+        with self.assertRaisesRegex(ValueError, "MUREF"):
+            S.compare_m0dif(old, new)
+
     def test_compare_fitres(self):
         rec, rows = S.compare_fitres(FITRES_A, FITRES_B, all_columns=True)
         self.assertEqual((rec["n_common"], rec["n_only_ours"], rec["n_only_ref"]), (2, 1, 1))
@@ -334,6 +445,31 @@ class Refused(unittest.TestCase):
 
 
 class Simulation(unittest.TestCase):
+    def test_genpdf_comments_and_nonphysical_map_inputs(self):
+        text = "VARNAMES: c PROB\nPDF: 0 1\n# SYNTHETIC\nPDF: 0.1 1\n"
+        self.assertEqual(S.check_genpdf(text), [])
+        self.assertEqual(S.read_genpdf(text)["maps"][0].c.tolist(), [0, .1])
+        for malformed in (text.replace("0.1", "nan"), "VARNAMES:\nPDF: 0 1\n"):
+            self.assertTrue(S.check_genpdf(malformed))
+        with self.assertRaises(ValueError):
+            S.asym_gauss_map("c", -.2, .2, .1, 0, -.1, .1)
+        for p in (pd.DataFrame({"c": [0, 0], "PROB": [1, 1]}), pd.DataFrame({"c": [0, .1], "PROB": [0, 0]}),
+                  pd.DataFrame({"c": [0, .1], "mass": [8, 9], "PROB": [1, 1]})):
+            with self.assertRaises(ValueError):
+                S.population_check([.02, .05], p)
+
+    def test_external_truth_cannot_replace_the_fit_or_its_errors(self):
+        # SYNTHETIC. The external file contains both truth and a different fit to the same events.
+        fr = pd.DataFrame({"CID": ["a", "b", "c"], "x1": [1., 2., 3.], "x1ERR": [.1, .2, 0], "SIM_x1": [.4, .7, 0]})
+        truth = pd.DataFrame({"CID": ["c", "b", "a"], "x1": [9., 10., 11.], "x1ERR": [1., 1., 1.],
+                              "SIM_SALT2x1": [2., 1., .5]})
+        for tr in (truth, truth.rename(columns={"SIM_SALT2x1": "SIM_x1"})):
+            rows, result = S.truth_residuals(fr, tr)
+            np.testing.assert_allclose(rows.d_x1, [.5, 1., 1.])
+            self.assertEqual((result["x1"]["n"], result["x1"]["n_pull"], result["x1"]["pull_mean"]), (3, 2, 5.))
+        with self.assertRaises(ValueError):
+            S.truth_residuals(fr.assign(CID=["a", "b", None]), truth.assign(CID=[None, "b", "a"]))
+
     def test_sim_input(self):
         env = {"SNDATA_ROOT": "/x"}
         self.assertEqual(S.check_sim_input(SIM, env=env), [])

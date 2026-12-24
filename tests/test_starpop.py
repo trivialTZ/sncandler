@@ -108,6 +108,28 @@ class Population(unittest.TestCase):
         p.update(mismatch=0.2)
         self.assertEqual(SP._verdict(dict(p), self.T, [[-600.0, 600.0], [5.0, 1000.0]], 10.0, 0.08, 0)["status"], "fail")
 
+    def test_regularisation_does_not_hide_mismatch(self):
+        t = spectrum(self.T0, self.lam, [(2, 2, 1.)])
+        t["flux"] *= 1 + 0.16 * np.sin(t.wave_vac / 6)
+        for r in (0., 100.):
+            p = SP.population(t, 0.03, self.T, n_draws=0, v_scan=None, regul=r)
+            self.assertEqual(p["status"], "fail")
+            self.assertGreater(p["mismatch"], 0.08)
+            self.assertAlmostEqual(p["eta"], np.sqrt(p["chi2nu"]))
+
+    def test_omitted_chips_never_enter_the_stellar_fit(self):
+        t = spectrum(self.T0, self.lam, [(2, 2, 1.)])
+        q = t[(t.wave_vac < 5500) | (t.wave_vac > 6200)]
+        fit = SP._prepare(q, 0.03, SP.REST_RANGE, lambda x, y: np.ones_like(x, dtype=bool))
+        gap = (fit["lam"] * 1.03 > 5510) & (fit["lam"] * 1.03 < 6190)
+        self.assertFalse(fit["use"][gap].any())
+        self.assertGreater(fit["use"].sum(), 500)
+
+    def test_no_population_weight_is_not_a_measurement(self):
+        p = self.fit([(2, 2, 1.)], n_draws=0)
+        p.update(SP._summary(np.zeros(self.T.met.size), self.T, np.ones(self.T.met.size)))
+        self.assertEqual(SP._verdict(p, self.T, [[-600., 600.], [5., 1000.]], 10., 0.08, 0)["status"], "fail")
+
     def test_grid_top_flagged(self):
         p = self.fit([(3, 3, 1.0)], n_draws=0)                  # [Z/H] +0.2 = the toy grid's top
         self.assertTrue(p["status"] in ("flagged", "ok"))
@@ -118,6 +140,11 @@ class Population(unittest.TestCase):
         t = spectrum(self.T0, self.lam, [(2, 2, 1.0)])
         p = SP.population(t[t.wave_vac < 5300], 0.03, self.T, n_draws=0)
         self.assertEqual(p["status"], "fail")
+
+    def test_template_cache_keeps_different_grids_separate(self):
+        edge = self.T.lam[100]
+        a, b = (self.T.rebinned(80., lo, 6000.)[1] for lo in (edge - .1, edge + .1))
+        self.assertGreater(b[0], a[0])
 
     def test_vacuum_templates_read_as_air(self):
         a = np.load(self.npz)
@@ -130,7 +157,12 @@ class Population(unittest.TestCase):
 
     def test_indices_present(self):
         p = self.fit([(2, 2, 1.0)], n_draws=0)
-        self.assertTrue(all(np.isfinite(v) for v in p["indices"].values()))
+        r = p["indices"]
+        self.assertTrue(all(np.isfinite(r[k]) for k in ("Mgb", "Fe5270", "Fe5335")))
+        # The toy's randomly placed lines depress both sidebands more than the features.
+        self.assertLess(r["Mgb"], 0.)
+        self.assertLess(0.72 * r["Fe5270"] + 0.28 * r["Fe5335"], 0.)
+        self.assertTrue(np.isnan(r["MgFe_p"]))
 
 
 class Helpers(unittest.TestCase):
@@ -163,6 +195,19 @@ class Helpers(unittest.TestCase):
         r = SP.mgfe(lam, f, np.full(lam.size, 1e-4))
         self.assertAlmostEqual(r["value"], np.sqrt(r["Mgb"] * (0.72 * r["Fe5270"] + 0.28 * r["Fe5335"])), 10)
         self.assertTrue(0 < r["err"] < 0.1)
+        # Two emission features cannot make a positive absorption index.
+        self.assertTrue(np.isnan(SP.mgfe(lam, 2 - f, np.full(lam.size, 1e-4))["value"]))
+
+    def test_mgfe_shared_pixels(self):
+        # SYNTHETIC: errors dominated by the overlapping Fe5270 and Fe5335 side bands.
+        w = np.arange(5100., 5400.)
+        f = 1. - sum(0.25 * np.exp(-0.5 * ((w - l) / 3.) ** 2) for l in (5176., 5266., 5332.))
+        var = np.full(w.size, 1.e-16)
+        i = int(np.flatnonzero(w == 5311.)[0])
+        var[i] = 0.01
+        h = np.eye(1, len(w), i)[0] * 1.e-5
+        derivative = (SP.mgfe(w, f + h, var)["value"] - SP.mgfe(w, f - h, var)["value"]) / 2.e-5
+        self.assertAlmostEqual(SP.mgfe(w, f, var)["err"], abs(derivative) * np.sqrt(var[i]), 8)
 
     def test_mask(self):
         lr = np.array([4861.33, 4900.0, 5892.0, 6000.0])

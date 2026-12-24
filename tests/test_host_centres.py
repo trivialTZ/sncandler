@@ -54,6 +54,13 @@ def test_discordant_voters_are_order_independent():
         assert "z_ambiguous" in d.review_flags
 
 
+def test_a_direct_spectrum_does_not_hide_discordant_voters():
+    vs = [H.Vote("A", X, 0., zspec=.08), H.Vote("B", X, 0., zspec=.26)]
+    d = match([ls(0, 2., 100.)], [spectrum(0)], extra_votes=vs)
+    assert d.host.zspec == .08 and "discordant_spectra" in d.review_flags
+    assert d.klass == "doubtful" and np.isnan(d.p_host)
+
+
 def test_knot_does_not_give_its_redshift_to_parent():
     rows = H.candidates_from_tractor(pd.DataFrame([ls(0, .4, 1.), ls(-3, 4., 30.)]))
     v = [H.Vote("DLR", X, 0.), H.Vote("CAT", X, 0., zspec=.08)]
@@ -184,3 +191,87 @@ def test_without_a_transient_redshift_a_spectrum_does_not_break_a_tie():
     for spec in (None, faint):
         assert H.decide(X, 0., np.nan, votes, c, spec, rules=H.NEARBY).host.flux_r == 1000.       # nothing to compare it with
     assert H.decide(X, 0., .11, votes, c, faint, rules=H.NEARBY).host.flux_r == 400.              # with a redshift it counts
+
+
+def test_a_bright_background_galaxy_cannot_claim_a_foreground_galaxy_as_a_knot():
+    for distance in (3., 7.):    # within one cluster of votes, then in two clusters
+        rows = [dict(ls(0, .6, 1.), z_spec=.08), dict(ls(distance, 5., 30.), z_spec=.26)]
+        for extra in ([], [H.Vote("SURVEY", X + distance*A, 0.)]):
+            d = match(rows, extra_votes=extra)
+            assert d.host.ra == X and d.host.zspec == .08 and not d.host.promoted
+            if extra:
+                assert d.runner_up.zspec == .26 and d.runner_up.zspec_state == "inconsistent"
+        # The same evidence in a separate spectrum table must give the same answer.
+        d = match([ls(0, .6, 1.), ls(distance, 5., 30.)], [spectrum(0), spectrum(distance, .26)],
+                  extra_votes=[H.Vote("SURVEY", X + distance*A, 0.)])
+        assert d.host.ra == X and d.host.zspec == .08
+
+
+def test_a_rejected_background_galaxy_cannot_replace_an_unknown_redshift_candidate():
+    for distance in (3., 7.):
+        rows = [ls(0, .6, 1.), dict(ls(distance, 5., 30.), z_spec=.26)]
+        for extra in ([], [H.Vote("SURVEY", X + distance*A, 0.)]):
+            d = match(rows, extra_votes=extra)
+            assert d.host.ra == X and d.host.zspec_state == "none"
+
+
+def test_adjudicate_is_symmetric_and_can_reject_both():
+    a, b = (X, 0.), (X + 8*A, 0.)
+    c = [H.candidates_from_tractor(pd.DataFrame([ls(0, 10., 100.), ls(8, .5, 2.)]))]
+    for first, second, winner in ((a, b, "a"), (b, a, "b")):
+        assert H.adjudicate(X, 0., .08, first, second, candidates=c)["verdict"] == winner + "_firm"
+        both_behind = H.SpecZ(pd.DataFrame([dict(spectrum(x, .26), src="SDSS") for x in (0, 8)]))
+        votes = [H.Vote("SURVEY", X, 0.)]
+        assert H.adjudicate(X, 0., .08, first, second, votes, c, both_behind)["verdict"] == "undecided"
+        midpoint = [H.Vote("SURVEY", X + 4*A, 0.)]
+        assert H.adjudicate(X, 0., .08, first, second, midpoint)["verdict"] == "undecided"
+
+
+def test_offline_missing_redshifts_are_not_contradictions():
+    rows = [H.candidates_from_tractor(pd.DataFrame([dict(ls(0, 2., 100.), z_spec=.08)]))]
+    for sentinel in (-99., np.inf, pd.NA):
+        d = H.decide(X, 0., sentinel, [H.Vote("DLR", X, 0.)], rows, rules=H.NEARBY)
+        assert d.host.zspec_state == "no_transient_z" and not d.review_flags
+        d = H.decide(X, 0., .08, [H.Vote("SURVEY", X, 0., zspec=sentinel)], rules=H.NEARBY)
+        assert d.host.zspec_state == "none" and np.isnan(d.host.zspec)
+
+
+def test_a_missing_position_cannot_hide_a_valid_match():
+    d = match([ls(0, 2., 100.), ls(np.nan, 2., 100.)])
+    assert d.host.ra == X and d.host.catalog == "LS" and np.isfinite(d.d_dlr)
+
+
+def test_supernova_targeting_does_not_weight_the_light_of_a_neighbour():
+    # Without an independent redshift, the brighter galaxy at equal d_DLR wins.
+    rows = [ls(-4, 3., 100.), ls(4, 3., 120.)]
+    no_z = match(rows)
+    tagged = match(rows, [dict(spectrum(-4), pedigree="sn_targeted_site_fibre")])
+    measured = match(rows, [spectrum(-4)])
+    assert no_z.host.ra == X + 4*A and measured.host.ra == X - 4*A
+    assert tagged.host.ra == no_z.host.ra and tagged.p_host == pytest.approx(no_z.p_host)
+
+
+def test_conflicting_image_catalogue_spectrum_prevents_firm_identification():
+    d = match([dict(ls(0, 2., 100.), z_spec=.3)], [spectrum(0)])
+    assert d.klass == "doubtful" and "discordant_spectra" in d.review_flags
+    assert np.isnan(d.p_host)
+
+
+def test_offline_spectra_from_two_surveys_get_the_same_conflict_check():
+    c = [H.candidates_from_tractor(pd.DataFrame([ls(0, 2., 100.)]))]
+    votes = [H.Vote("DLR", X, 0.), H.Vote("SURVEY", X, 0.)]
+    spec = H.SpecZ(pd.DataFrame([dict(spectrum(0), src="DESI", rank=0),
+                                 dict(spectrum(0, .26), src="SDSS", rank=1)]))
+    d = H.decide(X, 0., .08, votes, c, spec, rules=H.NEARBY)
+    assert d.klass == "doubtful" and "discordant_spectra" in d.review_flags
+    assert np.isnan(d.p_host)
+    r = H.adjudicate(X, 0., .08, (X, 0.), (X+10*A, 0.), votes, c, spec)
+    assert r["verdict"] == "undecided"
+
+
+def test_a_transient_redshift_cannot_reject_a_galaxy_in_adjudication():
+    c = [H.candidates_from_tractor(pd.DataFrame([ls(0, 2., 100.), ls(8, 2., 80.)]))]
+    t = pd.DataFrame([dict(spectrum(8, .26), src="DESI")])
+    for table, expected in ((t, "a_firm"), (t.assign(pedigree="sn_targeted_site_fibre"), "undecided")):
+        r = H.adjudicate(X, 0., .08, (X, 0.), (X+8*A, 0.), [], c, H.SpecZ(table))
+        assert r["verdict"] == expected

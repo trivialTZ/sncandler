@@ -3,7 +3,7 @@
 Generator: an analytic rise x decline shape (no package needed) and, when sncosmo is installed, SALT3 itself.
 Truth is always the noiseless generator's own maximum and decline, in the same observer band at rest-frame phases.
 """
-import importlib.util, sys, unittest, warnings
+import importlib.util, sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
@@ -33,6 +33,38 @@ def sample(f, cadence, noise, z=0.0, seed=0, span=(-18.0, 60.0), t_off=58000.0):
 
 
 class Peak(unittest.TestCase):
+    def test_missing_observations_cannot_set_the_reference_epoch(self):
+        t, y, e = sample(shape, 2., 0.01, seed=8)
+        base = P.peak(t, y, e, n_draws=40)
+        x = np.r_[t, np.nan, 58030., 58032., 58040.]
+        f = np.ma.array(np.r_[y, 10., np.inf, 100., 10000.])
+        f[-1] = np.ma.masked
+        er = np.r_[e, 0.01, 0.01, np.inf, 0.01]
+        self.assertEqual(P.anchor(x, f, er), P.anchor(t, y, e))
+        r = P.peak(x, f, er, n_draws=40)
+        self.assertEqual(r["n_fit"], base["n_fit"])
+        self.assertAlmostEqual(r["dm15"], base["dm15"], places=8)
+        for z in (-1., np.nan):
+            with self.assertRaisesRegex(ValueError, "z_hel"):
+                P.peak(t, y, e, z_hel=z)
+
+    def test_shared_flux_error_in_gp_and_peak(self):
+        """A common SYNTHETIC baseline shift survives dense sampling. Verify GP against the conditional normal directly."""
+        t, y, e = sample(shape, 2., 0.005, seed=11)
+        C = np.diag(e ** 2) + 0.015 ** 2
+        p = t - 58000.
+        gp = P.fit_gp(p, y, e, flux_cov=C)
+        K = P._m32(p, p, gp["amp"] * gp["scale"], gp["ell"])
+        np.testing.assert_allclose(P.gp_mean(gp, p), K @ np.linalg.solve(K + C, y), atol=1e-9)
+        r = P.peak(t, y, e, zp=25., seed=7, flux_cov=C)
+        self.assertTrue(r["ok"], r["reason"])
+        self.assertGreater(r["peak_mag_err"], 3 * P.peak(t, y, e, zp=25., seed=7)["peak_mag_err"])
+        with self.assertRaisesRegex(ValueError, "flux_cov"):
+            P.peak(t, y, e, flux_cov=C[1:, 1:])
+        C[0, 1] = C[1, 0] = 10.
+        with self.assertRaisesRegex(ValueError, "flux_cov"):
+            P.fit_gp(t, y, e, flux_cov=C)
+
     def test_noiseless_dense(self):
         f = lambda t: shape(t, rise=4, fall=20)  # noqa: E731
         tm, dm = truth(f)
@@ -90,6 +122,12 @@ class Peak(unittest.TestCase):
         o = P.peak(m, y, e)
         self.assertGreater(o["n_fit"], int(np.sum((m - 58000 >= -18) & (m - 58000 <= 50))) - 1)
 
+    def test_unconstrained_decline_is_not_ok(self):
+        r = P.peak(*sample(shape, 2., .02, seed=1), deltas=(15., 80.), n_draws=100, seed=1)
+        self.assertTrue(np.isfinite(r["dm15_err"]))
+        self.assertFalse(r["ok"])
+        self.assertIn("nonpositive_draws_at_80", r["reason"])
+
     def test_rise_and_magnitude(self):
         f = lambda t: shape(t, rise=4, fall=20)  # noqa: E731
         tm, _ = truth(f)
@@ -102,11 +140,6 @@ class Peak(unittest.TestCase):
     def test_salt3_ztf_like(self):
         """SYNTHETIC SALT3 (x1 -2, 0, 2) in ZTF g at z .05, 3-d cadence, 3 % noise."""
         import sncosmo
-        warnings.simplefilter("ignore")
-        try:
-            sncosmo.get_source("salt3")
-        except Exception as e:
-            self.skipTest(f"salt3 unavailable: {e}")
         z, r, d = 0.05, np.random.default_rng(1), []
         for x1 in (-2.0, 0.0, 2.0):
             mo = sncosmo.Model("salt3")
@@ -165,6 +198,37 @@ class Colour(unittest.TestCase):
             np.testing.assert_allclose(P.colour(*worse)["colour"], want["colour"], atol=1e-6)
         self.assertIn("lt3_points", P.colour(tuple(v[:2] for v in blue[:3]) + (25.0,), red)["reason"])
 
+    def test_undefined_phase_does_not_destroy_earlier_covariance(self):
+        blue, red = self.curves(1)
+        red[1][red[0] > 59030.] = -1000.
+        got = P.colour(blue, red, phases=(0., 15., 38.), n_draws=100, seed=7)
+        self.assertFalse(got["ok"])
+        self.assertIn("nonpositive_draws", got["reason"])
+        self.assertTrue(np.isnan(got["colour"][-1]))
+        self.assertTrue(np.isnan(got["cov"][-1]).all())
+        self.assertTrue(np.isfinite(got["cov"][:2, :2]).all())
+        np.testing.assert_allclose(np.diag(got["cov"])[:2], got["colour_err"][:2] ** 2)
+        pk = P.peak(*blue[:3], n_draws=100, seed=7)
+        self.assertAlmostEqual(got["peak"]["dm15_err"], pk["dm15_err"])
+
+    def test_short_draw_set_does_not_report_ok_with_missing_errors(self):
+        got = P.colour(*self.curves(1), phases=(0.,), n_draws=20)
+        self.assertTrue(np.isfinite(got["colour_err"]).all() or not got["ok"])
+
+    def test_fractional_phase_at_edge_of_peak_draw_search(self):
+        """A draw peaks at the last search tick. Rounding the sum and the parts can differ by one tick."""
+        from unittest.mock import patch
+        blue, red = self.curves(1)
+
+        def rising(gp, times, n, rng):
+            return np.broadcast_to(1. + np.arange(len(times))[:, None], (len(times), n))
+
+        with patch.object(P, "gp_draws", side_effect=rising):
+            p = P.peak(*blue[:3], deltas=(15.275,), n_draws=30)
+            self.assertEqual(p["dm15.275_err"], 0.)
+            o = P.colour(blue, red, phases=(15.275,), n_draws=30)
+            self.assertEqual(o["colour_err"][0], 0.)
+
     def test_errors_before_the_maximum(self):
         """At -7 and -9 d the error came from the other end of the grid: 5 to 10 times the real scatter."""
         ph = (-9.0, -7.0, 0.0)
@@ -174,6 +238,26 @@ class Colour(unittest.TestCase):
 
 
 class SecondMax(unittest.TestCase):
+    def test_peak_on_boundary_and_full_strength_window(self):
+        """Changing only the reference date must not change the requested integration interval."""
+        p = np.arange(-14., 60., 1.5)
+        t = np.r_[p, p + 0.5]
+        lam = np.repeat([6400., 4800.], len(p))
+        y = np.r_[shape(p, rise=4, fall=18, bump=.18, t_bump=27), shape(p + 0.5, rise=4, fall=14)]
+        e = np.maximum(.004, .03 * np.abs(y))
+        y += np.random.default_rng(0).normal(0, e)
+
+        def at(shift):
+            return P.second_maximum(t + shift, lam, y, e, 6400., 6400., n_draws=10, f2_window=(44., 48.))
+
+        a, b = at(0.), at(2.)
+        self.assertGreater(a["F2"], 0.04)
+        self.assertAlmostEqual(a["F2"], b["F2"], delta=.002)
+        self.assertAlmostEqual(a["t2"], b["t2"], delta=.05)
+        bad = at(12.)
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["reason"], "peak_at_window_edge")
+
     def test_inflection_and_strength(self):
         """SYNTHETIC two bands with a second bump: t2 = first + to - zero of d2F/dt2 13-35 d after the peak."""
         f = lambda t: shape(t, rise=4, fall=18, bump=0.18, t_bump=27)  # noqa: E731
@@ -207,6 +291,8 @@ class SecondMax(unittest.TestCase):
         self.assertIn("lt2_bands_detected", P.second_max_coverage(t, b, np.ones(8), np.full(8, 0.1), "r"))
         b[:3] = "g"
         self.assertEqual(P.second_max_coverage(np.r_[t, -2, -1], np.concatenate([b, ["r", "r"]]), np.ones(10), np.full(10, 0.1), "r"), "")
+        bad = P.second_max_coverage(np.r_[t, -2, -1], np.concatenate([b, ["r", "r"]]), np.ones(10), np.zeros(10), "r")
+        self.assertIn("lt7_detections", bad)
 
 
 class Tail(unittest.TestCase):
@@ -227,11 +313,12 @@ class Tail(unittest.TestCase):
     def test_tail_rules(self):
         self.assertEqual(P.tail_slope(np.arange(40, 60.0, 5), np.ones(4), np.ones(4))["reason"], "n_lt6")
         self.assertEqual(P.tail_slope(np.arange(40, 66.0, 3), np.ones(9), np.ones(9))["reason"], "n70_lt2")
+        self.assertEqual(P.tail_slope(np.arange(40, 90., 5), np.ones(10), np.r_[np.ones(7), [np.inf] * 3])["reason"], "n70_lt2")
 
 
 class Energy(unittest.TestCase):
     def test_t_gamma_round_trip_and_difference(self):
-        for t0 in (25.0, 35.0, 45.0):
+        for t0 in (5.0, 25.0, 35.0, 45.0, 150.0):
             r = P.deposition(77.0, t0) / sum(P._eps(17.0))
             self.assertAlmostEqual(float(P.t_gamma(r)), t0, delta=1e-3)
         r = [P.deposition(77.0, t) / sum(P._eps(17.0)) for t in (32.0, 36.0)]
@@ -247,6 +334,12 @@ class Energy(unittest.TestCase):
         nodes = np.array([3500, 4400, 5500, 6400, 7900, 10350, 12500, 16300.0])
         self.assertAlmostEqual(float(P.pseudo_bolometric(nodes, np.interp(nodes, lam, flam), ir_tail=False)) / np.trapezoid(flam[(lam >= 3500) & (lam <= 16300)], lam[(lam >= 3500) & (lam <= 16300)]), 1.0, delta=0.03)
         self.assertLess(float(P.pseudo_bolometric(nodes, np.interp(nodes, lam, flam))), 1.1 * full)
+
+    def test_bolometric_band_order_and_alignment(self):
+        for lam, flux in (([3000, 4000, 5000], [1, 1]), ([5000, 4000, 3000], [1, 1, 1]), ([4000, 4000], [1, 1])):
+            with self.assertRaisesRegex(ValueError, "lam"):
+                P.pseudo_bolometric(lam, flux)
+        np.testing.assert_allclose(P.pseudo_bolometric([3000, 4000], [[-1., 2.], [0., 3.]], ir_tail=False), [-500., 2500.])
 
 
 if __name__ == "__main__":

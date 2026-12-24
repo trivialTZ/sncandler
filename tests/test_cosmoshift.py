@@ -18,6 +18,14 @@ def synthetic_sn(n=300, seed=0, err=0.12, zmax=1.1):
 
 
 class Background(unittest.TestCase):
+    def test_rejects_invalid_grid_and_prior_choices(self):
+        with self.assertRaises(ValueError):
+            cs.Distances(1).dc(-0.1, cs.PLANCK18)
+        with self.assertRaises(ValueError):
+            cs.dc_single(0.7, cs.PLANCK18, n=5)  # Simpson's rule needs an even number of intervals
+        with self.assertRaises(ValueError):
+            cs.planck18_distance_prior("calibrated_typo")
+
     def test_distance_against_quadrature(self):
         for p in (dict(cs.PLANCK18), dict(cs.PLANCK18, Om=0.25, w0=-0.8, wa=-0.9), dict(cs.PLANCK18, Om=0.4, w0=-1.2, wa=0.5)):
             D = cs.Distances(2.6)
@@ -51,6 +59,81 @@ class Shift(unittest.TestCase):
             self.assertAlmostEqual(f["params"][k], cs.PLANCK18[k], delta=1e-6)
         self.assertLess(f["chi2"], 1e-8)
 
+    def test_named_models_fix_their_dark_energy_parameters(self):
+        fid = dict(w0=-0.8, wa=0.4)
+        for model, expected in (("lcdm", (-1, 0)), ("wcdm", (-0.8, 0)), ("w0wa", (-0.8, 0.4))):
+            likelihood = cs.Likelihood(model, self.sn, fiducial=fid, asimov=True)
+            p = likelihood.params(likelihood.x0())
+            self.assertEqual((p["w0"], p["wa"]), expected)
+
+    def test_data_labels_require_the_named_data(self):
+        d = np.zeros(self.sn.n)
+        for combo in ("SN+BAO", "SN+CMB", "SN+BAO+CMB", "SN+TYPO"):
+            with self.assertRaises(ValueError, msg=combo):
+                cs.shift(d, self.sn, models=["lcdm"], combos=[combo], asimov=True)
+        # A missing SN mu must not silently replace other supplied measurements with a noiseless model.
+        with self.assertRaisesRegex(ValueError, "asimov"):
+            cs.Likelihood("lcdm", self.sn, self.cmb)
+        t = cs.shift(d, self.sn, self.cmb, models="lcdm", combos="SN+CMB", asimov=True)
+        self.assertEqual(t.data.tolist(), ["SN+CMB"])
+        self.assertTrue(t.attrs["asimov"])
+
+    def test_input_shape_and_covariance_checks(self):
+        z = [.05, .2, .6]
+        C = np.eye(3)
+        asymmetric = C.copy()
+        asymmetric[0, 2] = 0.2
+        for kw in (dict(err=[.1, 0, .1]), dict(err=[.1, -.1, .1]), dict(err=z, cov=C),
+                   dict(err=z, mu=[1]), dict(err=z, zhel=[.05]), dict(err=z, zhel=[.1, .1, np.nan]),
+                   dict(cov=asymmetric), dict(inv_cov=asymmetric)):
+            with self.assertRaises(ValueError, msg=kw):
+                cs.SNSample(z, **kw)
+        with self.assertRaises(ValueError):
+            cs.SNSample([.05, .2, 0], err=z)
+        sn = cs.SNSample(z, err=z)
+        for cov in (-C, asymmetric, C * 2 - np.ones_like(C)):
+            with self.assertRaises(ValueError):
+                cs.shift(z, sn, models=["lcdm"], cov_dmu=cov)
+        # Perfect correlation is valid: a common offset disappears after marginalisation.
+        r = cs.shift(np.zeros(3), sn, models=["lcdm"], cov_dmu=np.full_like(C, .01))
+        self.assertAlmostEqual(r.err_shift.iloc[0], 0, places=8)
+        with self.assertRaises(ValueError):
+            cs.expand_bins([0, 0], [0, .1, .08], z)
+
+    def test_two_redshift_frames_and_correlated_response_against_quadrature(self):
+        """SYNTHETIC. Differentiate the distance integral analytically and project out the offset independently."""
+        rng = np.random.default_rng(20261224)
+        z = rng.uniform(.015, 1.2, 12)
+        zhel = z + rng.normal(0, .001, 12)
+        A = rng.normal(0, .01, (12, 12))
+        C = A @ A.T + np.diag(rng.uniform(.05, .20, 12) ** 2)
+        P = np.linalg.inv(C)
+        P0 = P - np.outer(P.sum(1), P.sum(0)) / P.sum()
+        L = cs.Likelihood("lcdm", cs.SNSample(z, zhel, cov=C), asimov=True)
+        om = cs.PLANCK18["Om"]
+        b = 2.5e4 * cs.H_SN_ONLY ** 2 * (cs.T_CMB / 2.7) ** -4
+        # Radiation is om / (1 + b*om). The derivative with respect to om is (1 + b*om)^-2.
+        def e2(x):
+            return 1 + om * ((1 + x) ** 3 - 1) + om / (1 + b * om) * ((1 + x) ** 4 - 1)
+
+        def derivative(x):
+            de2 = (1 + x) ** 3 - 1 + ((1 + x) ** 4 - 1) / (1 + b * om) ** 2
+            return -.5 * de2 / e2(x) ** 1.5
+
+        dc = np.array([quad(lambda x: 1 / np.sqrt(e2(x)), 0, zi)[0] for zi in z])
+        J = 5 / np.log(10) * np.array([quad(derivative, 0, zi)[0] for zi in z]) / dc
+        np.testing.assert_allclose(L.data, 5 * np.log10((1 + zhel) * dc), rtol=0, atol=1e-9)
+        for K in L.response(L.fit()):
+            np.testing.assert_allclose(K[0], J @ P0 / (J @ P0 @ J), rtol=0, atol=1e-6)
+
+    def test_degenerate_sample_quotes_no_error_or_shift(self):
+        for z, model in (([.2], "lcdm"), ([.2] * 3, "lcdm"), ([.01, .2], "w0wa")):
+            sn = cs.SNSample(z, err=np.full(len(z), .1))
+            with self.assertWarnsRegex(UserWarning, "no proper minimum"):
+                r = cs.shift(np.zeros(len(z)), sn, models=[model], cov_dmu=np.eye(len(z)))
+            self.assertTrue(r.flag.all())
+            self.assertTrue(r[["sigma", "shift", "err_shift", "shift_over_sigma"]].isna().all().all())
+
     def test_constant_shift_moves_nothing(self):
         with warnings.catch_warnings():
             warnings.simplefilter("error")          # the standing remark on SN-only w0wa is listed, not raised
@@ -79,6 +162,9 @@ class Shift(unittest.TestCase):
         with self.assertWarnsRegex(UserWarning, "quote the refit"):
             r = cs.shift(dmu, self.sn, models=("wcdm",), asimov=True, tol=0.05)
         self.assertTrue(r.flag.any())
+        ellipse = r[r.param.str.startswith("ellipse")].iloc[0]
+        self.assertGreater(abs(ellipse.linear_minus_refit_over_sigma), 0.05)
+        self.assertTrue(ellipse.flag)
         self.assertTrue(any("quote the refit" in w for w in r.attrs["warnings"]))
 
     def test_error_where_the_fisher_matrix_is_nearly_singular(self):
@@ -137,6 +223,53 @@ class Shift(unittest.TestCase):
 
 
 class Readers(unittest.TestCase):
+    def test_keep_selects_the_same_rows_and_marginal_covariance(self):
+        # SYNTHETIC legacy DES and Dovekie with correlated errors.  Selecting a submatrix of the
+        # precision would condition on the omitted SN, producing artificially small errors.
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "HD.csv").write_text("CID,zHD,zHEL,MU,MUERR_FINAL\n001,.1,.11,38,.1\n002,.2,.21,40,.1\n003,.3,.31,41,.1\n")
+            C = np.array([[.04, .01, .01], [.01, .05, -.02], [.01, -.02, .06]])
+            (d / "C.txt").write_text("3\n" + " ".join(map(str, (C - np.eye(3) * .01).ravel())))
+            np.savez(d / "P.npz", nsn=[3], cov=np.linalg.inv(C)[np.triu_indices(3)])
+            for filename in ("C.txt", "P.npz"):
+                for keep, indices in (([True, False, True], [0, 2]), ([2, 0], [2, 0])):
+                    sn = cs.read_des_sn5yr(d / "HD.csv", d / filename, keep=keep)
+                    self.assertEqual(sn.n, 2)
+                    np.testing.assert_allclose(sn.mu, np.array([38, 40, 41])[indices])
+                    np.testing.assert_allclose(sn.zhel, np.array([.11, .21, .31])[indices])
+                    self.assertEqual(sn.hd.CID.tolist(), [["001", "002", "003"][i] for i in indices])
+                    self.assertEqual(sn.hd.index.tolist(), indices)
+                    P = np.linalg.inv(C[np.ix_(indices, indices)])
+                    expected = P - np.outer(P.sum(1), P.sum(0)) / P.sum()
+                    np.testing.assert_allclose(sn.W.T @ sn.W, expected, atol=1e-12)
+                for bad in ([True, False], [1, 1], [1, 3], [False] * 3):
+                    with self.assertRaises(ValueError):
+                        cs.read_des_sn5yr(d / "HD.csv", d / filename, keep=bad)
+
+    def test_pantheon_rejects_an_oversized_covariance_before_the_cut(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "HD.dat").write_text("CID zHD zHEL MU_SH0ES\n001 .005 .005 32\n002 .2 .2 40\n")
+            (d / "C.txt").write_text("3\n" + " ".join(map(str, np.eye(3).ravel())))
+            with self.assertRaisesRegex(ValueError, "size"):
+                cs.read_pantheon(d / "HD.dat", d / "C.txt")
+
+    def test_dovekie_never_aligns_a_truncated_table_to_precision_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            hd = "  VARNAMES: CID zHD zHEL MU\nSN: 001 .05 .052 36.1\nSN: 002 .10 .11 38.0\n"
+            np.savez(d / "P.npz", nsn=[2], cov=np.eye(2)[np.triu_indices(2)])
+            for extra in ("", "SN: 003 .2 .21\n"):
+                with gzip.open(d / "HD.csv.gz", "wt") as f:
+                    f.write(hd + extra)
+                if extra:
+                    with self.assertRaisesRegex(ValueError, "short"):
+                        cs.read_des_sn5yr(d / "HD.csv.gz", d / "P.npz")
+                else:
+                    sn = cs.read_des_sn5yr(d / "HD.csv.gz", d / "P.npz")
+                    self.assertEqual(sn.hd.CID.tolist(), ["001", "002"])
+
     def test_des_and_pantheon_formats(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)

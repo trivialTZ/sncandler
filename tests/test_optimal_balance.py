@@ -1,3 +1,4 @@
+"""SYNTHETIC geometry and optional Clarabel solver checks."""
 import importlib.util
 import numpy as np
 from scipy import sparse
@@ -8,6 +9,11 @@ from sncandler.lightcurve_bounds import graph_weights,cost_bound
 
 
 class TestBalance(unittest.TestCase):
+    def test_masked_coordinates_do_not_define_edges(self):
+        x=np.ma.array([[1.,1.],[0.,0.]],mask=[[1,0],[0,0]])
+        with self.assertRaises(ValueError):
+            rect_edges(x,[0,0])
+
     def test_geometry(self):
         rng=np.random.default_rng(48)
         group=np.arange(85)%3

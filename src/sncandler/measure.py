@@ -12,8 +12,9 @@ from pathlib import Path
 import numpy as np
 from scipy.ndimage import gaussian_filter
 from scipy.optimize import nnls
-from scipy.special import gamma, gammainc, gammaincc, ndtr
+from scipy.special import expit, gamma, gammainc, gammaincc, ndtr
 
+from ._arrays import column, floats
 from .sky import C_KMS, COSMO, LS_NORTH_RELEASES
 
 DATA = Path(__file__).parent / "data" / "sed"
@@ -75,6 +76,8 @@ class SedLibrary:
         self._obs = {}
 
     def observed(self, name, z):
+        if not self.z[0] <= z <= self.z[-1]:
+            raise ValueError(f"redshift {z} is outside the template grid [{self.z[0]}, {self.z[-1]}]")
         if name not in self._obs:
             self._obs[name] = {}
         i = int(np.clip(np.searchsorted(self.z, z) - 1, 0, len(self.z) - 2))
@@ -86,19 +89,38 @@ class SedLibrary:
 
 
 @lru_cache(maxsize=1)
-def library():
+def _library(folder):
     return SedLibrary()
+
+
+def library():
+    """Reuse the validated EAZY library for the currently selected template directory."""
+    from . import sedgrids
+    return _library(sedgrids.path("eazy").resolve())
 
 
 def fit_templates(A, y, sig, subset=None, alpha=1e-2):
     """Non-negative template weights with a small ridge, so that 3 or 4 bands against 12 templates have one answer."""
+    A, y, sig = floats(A), column(y), column(sig)
+    if A.ndim != 2 or not A.size or y.shape != (A.shape[0],) or sig.shape != y.shape:
+        raise ValueError("give a band-by-template matrix, one flux and one error per band")
+    if not (np.isfinite(A).all() and np.isfinite(y).all() and (np.isfinite(sig) & (sig > 0)).all()):
+        raise ValueError("need finite templates and fluxes with positive finite errors")
+    if not np.isfinite(alpha) or alpha < 0:
+        raise ValueError("template ridge alpha must be finite and nonnegative")
     k = np.arange(A.shape[1]) if subset is None else np.asarray(subset)
-    w = 1 / sig ** 2
-    L = float((w * y).sum() / w.sum())
+    if k.ndim != 1 or not k.size or k.dtype.kind not in "iu" or k.min() < 0 or k.max() >= A.shape[1] or np.unique(k).size != k.size:
+        raise ValueError("give distinct valid template indices")
+    w = (sig.min() / sig) ** 2
+    L = float(np.average(y, weights=w))
     if not (np.isfinite(L) and L > 0):
         L = float(np.abs(y).max()) or 1.0
+    # Solve for c/L. Physical fluxes scaled to 10 pc can make both the design and the ridge
+    # smaller than an NNLS solver's absolute stopping tolerance, causing an all-zero solution.
+    design = np.vstack([A[:, k] * (L / sig)[:, None], np.sqrt(alpha) * np.eye(len(k))])
+    rhs = np.concatenate([y / sig, np.zeros(len(k))])
     c = np.zeros(A.shape[1])
-    c[k], _ = nnls(np.vstack([A[:, k] / sig[:, None], np.sqrt(alpha) / L * np.eye(len(k))]), np.concatenate([y / sig, np.zeros(len(k))]), maxiter=100 * A.shape[1])
+    c[k] = L * nnls(design, rhs, maxiter=100 * A.shape[1])[0]
     return c
 
 
@@ -124,7 +146,8 @@ def stellar_mass(flux, flux_err, z_hel, z_cmb=None, z_err=0.0, system="south", n
                      9010 too)
     Returns rest colours, absolute magnitudes, logm (Taylor+11), logm_bell, logm_w1 and an error budget in dex:
     sig_phot (noise + 0.02 mag floor), sig_templ (template choice), sig_dist (redshift and 300 km/s), sig_ml, sig_total.
-    Needs g and at least three optical bands; otherwise logm is nan.
+    Needs g and at least three optical bands, a positive distance and a heliocentric redshift
+    within the template grid (default 0 to 2.4). Otherwise logm is nan.
 
     Scale: compare masses only after putting them on one system, see MASS_SCALES.
     When to use (own check on 1,158 REAL COSMOS galaxies, i < 22.5, zCOSMOS redshifts): below z 0.5
@@ -132,14 +155,21 @@ def stellar_mass(flux, flux_err, z_hel, z_cmb=None, z_err=0.0, system="south", n
     colour and mass); above z 0.5 rest i lies beyond the z band and it scatters 0.2-0.26 dex, reading red galaxies up to
     0.4 dex heavier: use hostsed.fit (W1, W2 reach rest near-infrared) there.
     """
-    S = lib or library()
     z_cmb = z_hel if z_cmb is None else z_cmb
+    z_hel, z_cmb, z_err = (floats(v).item() for v in (z_hel, z_cmb, z_err))
+    flux = {b: floats(flux[b]).item() for b in ("g", "r", "i", "z", "w1") if b in flux}
+    flux_err = {b: floats(flux_err[b]).item() for b in "griz" if b in flux_err}
     out = dict.fromkeys(("logm", "logm_bell", "logm_w1", "rest_g_i", "M_i", "rest_g_r", "M_r", "sig_phot", "sig_templ", "sig_dist", "sig_total"), np.nan)
     use = [b for b in "griz" if b in BANDS[system] and np.isfinite(flux.get(b, np.nan)) and np.isfinite(flux_err.get(b, np.nan)) and flux_err[b] > 0]
     out["bands"] = "".join(use)
-    if "g" not in use or len(use) < 3 or not (z_cmb > 0):
+    if "g" not in use or len(use) < 3 or not (np.isfinite(z_hel) and np.isfinite(z_cmb) and z_cmb > 0):
+        return out
+    S = lib or library()
+    if hasattr(S, "z") and not S.z[0] <= z_hel <= S.z[-1]:
         return out
     scale = 10 ** (0.4 * COSMO.mu(z_cmb, z_hel))
+    if not np.isfinite(scale):
+        return out
     y = np.array([flux[b] for b in use]) * scale
     s = np.array([np.hypot(flux_err[b], 0.4 * np.log(10) * FLOOR_MAG[b] * abs(flux[b])) for b in use]) * scale
     A = np.array([S.observed(BANDS[system][b], z_hel) for b in use])
@@ -162,8 +192,9 @@ def stellar_mass(flux, flux_err, z_hel, z_cmb=None, z_err=0.0, system="south", n
             m.append(taylor11(a - b, b))
     out["sig_phot"] = float(np.std(m)) if len(m) >= 20 else np.nan
     t = []
-    for _ in range(8):
-        k = fit_templates(A, y, s, subset=np.sort(rng.choice(12, 8, replace=False)))
+    n_templates = A.shape[1]
+    for _ in range(8 if n_templates > 1 else 0):
+        k = fit_templates(A, y, s, subset=np.sort(rng.choice(n_templates, 2 * n_templates // 3, replace=False)))
         if (k > 0).any():
             a, _, b, _ = rest(k)
             t.append(taylor11(a - b, b))
@@ -181,10 +212,10 @@ def mass_from_tractor(row, z_hel, z_cmb=None, **kw):
     f, e = {}, {}
     for b in ("g", "r", "i", "z", "w1"):
         try:
-            v, iv, t, n = (float(row[k]) for k in (f"flux_{b}", f"flux_ivar_{b}", f"mw_transmission_{b}", f"nobs_{b}"))
+            v, iv, t, n = (floats(row[k]).item() for k in (f"flux_{b}", f"flux_ivar_{b}", f"mw_transmission_{b}", f"nobs_{b}"))
         except (KeyError, TypeError, ValueError):
             continue
-        if iv > 0 and t > 0 and n > 0:
+        if iv > 0 and t > 0 and n > 0 and np.isfinite([v, iv, t, n]).all():
             f[b], e[b] = v / t, 1 / np.sqrt(iv) / t
     return stellar_mass(f, e, z_hel, z_cmb, system="north" if int(row["release"]) in LS_NORTH_RELEASES else "south", **kw)
 
@@ -202,26 +233,48 @@ def convert_mass(logm, source, target):
 
     Own masses at a survey's threshold: prob_above(convert_mass(logm, 'hostsed', 'ztf_dr2'), sigma) is P(ZTF DR2 would say > 10).
     """
-    return np.asarray(logm, float) + MASS_SCALES[source] - MASS_SCALES[target]
+    return floats(logm) + MASS_SCALES[source] - MASS_SCALES[target]
 
 
 def prob_above(logm, sigma, threshold=10.0, tail=True, prior=None):
     """P(true log M > threshold).
 
-    tail     adds the wide component measured on held-out galaxies: 4 % at 0.4 dex, or 5 % at 0.8 dex below 9.5.
-    prior    (mean, sd) of the sample's true masses, for shrinkage; None uses a flat prior.
+    tail     adds the wide component measured on held-out galaxies: 4 % at 0.4 dex, or 5 % at 0.8 dex below measured 9.5.
+    prior    (mean, sd) of a Gaussian prior on true log mass. Each error component is updated separately,
+             including its probability given the measurement. None uses a flat prior.
+    Invalid mass or uncertainty (including sigma <= 0) gives nan. Replace survey missing-mass codes with nan first.
+    A single-column table paired with a vector is matched row by row. To evaluate a grid give both axes explicitly,
+    for example masses of shape (n, 1) and thresholds of shape (1, k).
     Use this instead of a hard cut: hosts near the threshold otherwise dilute a step.  Values below .05 or above .95
     are not calibrated; do not read them as odds.
     """
-    m, s = np.broadcast_arrays(np.asarray(logm, float), np.asarray(sigma, float))
+    args = [floats(v) for v in (logm, sigma, threshold, *(() if prior is None else prior))]
+    if any(a.ndim == 1 for a in args) and all(a.ndim < 2 or (a.ndim == 2 and a.shape[1] == 1) for a in args):
+        args = [column(a) for a in args]
+    m, s, threshold, *hyper = args
+    m = np.where(np.isfinite(m), m, np.nan)
+    s = np.where(np.isfinite(s) & (s > 0), s, np.nan)
+
+    def component(err):
+        if prior is None:
+            return ndtr((m - threshold) / err), 0.
+        mean, sd = hyper
+        mean = np.where(np.isfinite(mean), mean, np.nan)
+        sd = np.where(np.isfinite(sd) & (sd > 0), sd, np.nan)
+        total = np.hypot(sd, err)
+        weight = sd / total
+        post = mean + weight ** 2 * (m - mean)
+        evidence = -np.log(total) - .5 * ((m - mean) / total) ** 2
+        return ndtr((post - threshold) / (weight * err)), evidence
+
+    p, score = component(s)
+    if not tail:
+        return p
+    eps, wide = np.where(m < 9.5, 0.05, 0.04), np.where(m < 9.5, 0.8, 0.4)
+    p_wide, score_wide = component(np.hypot(s, wide))
     if prior is not None:
-        k = prior[1] ** 2 / (prior[1] ** 2 + s ** 2)
-        m, s = prior[0] + k * (m - prior[0]), np.sqrt(k) * s
-    p = ndtr((m - threshold) / s)
-    if tail:
-        eps, wide = np.where(m < 9.5, 0.05, 0.04), np.where(m < 9.5, 0.8, 0.4)
-        p = (1 - eps) * p + eps * ndtr((m - threshold) / np.hypot(s, wide))
-    return p
+        eps = expit(np.log(eps / (1 - eps)) + score_wide - score)
+    return (1 - eps) * p + eps * p_wide
 
 
 # ------------------------------------------------------------------ structure
@@ -233,19 +286,25 @@ def escape_speed(logm, r_half_kpc, sersic_n, x):
 
     It leaves out dark matter and gas, so it is a label of the stellar potential, not the true escape speed.
     """
-    n = np.clip(np.asarray(sersic_n, float), 0.6, 8.0)
-    x = np.maximum(np.asarray(x, float), 1e-4)
+    m, n, x, r = map(floats, (logm, sersic_n, x, r_half_kpc))
+    m = np.where(np.isfinite(m), m, np.nan)
+    n = np.where((n > 0) & np.isfinite(n), np.clip(n, 0.6, 8.0), np.nan)
+    x = np.where((x >= 0) & np.isfinite(x), np.maximum(x, 1e-4), np.nan)
+    r = np.where((r > 0) & np.isfinite(r), r, np.nan)
     p = 1 - 0.6097 / n + 0.05463 / n ** 2
     b = 2 * n - 1 / 3 + 0.009876 / n
     a3, a2, s = n * (3 - p), n * (2 - p), b * x ** (1 / n)
-    phi = G_KPC * 10 ** np.asarray(logm, float) / np.asarray(r_half_kpc, float) * (gammainc(a3, s) / x + b ** n * gamma(a2) / gamma(a3) * gammaincc(a2, s))
+    phi = G_KPC * 10 ** m / r * (gammainc(a3, s) / x + b ** n * gamma(a2) / gamma(a3) * gammaincc(a2, s))
     return np.sqrt(2 * phi)
 
 
 def sersic_index(type_, sersic):
     """The index Tractor's model type stands for.  Only SER carries a fitted value."""
     t = str(type_).strip()
-    return {"DEV": 4.0, "EXP": 1.0, "REX": 1.0, "PSF": 1.0}.get(t, float(sersic) if np.isfinite(sersic) and sersic > 0 else 1.0)
+    if t in ("DEV", "EXP", "REX", "PSF"):
+        return 4.0 if t == "DEV" else 1.0
+    s = floats(sersic).item()
+    return s if np.isfinite(s) and s > 0 else 1.0
 
 
 # ------------------------------------------------------------------ light at the transient's position
@@ -264,7 +323,12 @@ def local_flux(image, variance, x, y, radius_arcsec, pixscale, fwhm, fwhm_target
 
     Use the same fwhm_target (the worst band) for every band of a colour.  The variance ignores correlated noise:
     scale it with empty apertures.  If late images still hold the supernova, its light is in this number too.
+    Masked pixels in either plane are excluded. With no usable weight the result is (nan, nan, 1).
     """
+    if image.ndim != 2 or image.shape != variance.shape:
+        raise ValueError("image and variance must be matching 2D arrays")
+    if not (radius_arcsec > 0 and pixscale > 0 and fwhm >= 0 and fwhm_target >= 0):
+        raise ValueError("use positive radius and pixel scale and nonnegative FWHM")
     s2 = (fwhm_target ** 2 - fwhm ** 2) / 2.354820045 ** 2
     if s2 < -1e-9:
         raise ValueError("fwhm_target must be at least as wide as every band's fwhm")
@@ -274,9 +338,13 @@ def local_flux(image, variance, x, y, radius_arcsec, pixscale, fwhm, fwhm_target
     ny, nx = image.shape
     ya, yb, xa, xb = max(iy - h, 0), min(iy + h + 1, ny), max(ix - h, 0), min(ix + h + 1, nx)
     if yb > ya and xb > xa:
-        pad[:, ya - iy + h:yb - iy + h, xa - ix + h:xb - ix + h] = image[ya:yb, xa:xb], variance[ya:yb, xa:xb]
+        for target, plane in zip(pad, (image, variance)):
+            cut = np.ma.asarray(plane[ya:yb, xa:xb], dtype=float)
+            target[ya - iy + h:yb - iy + h, xa - ix + h:xb - ix + h] = cut.filled(np.nan)
     ok = np.isfinite(pad).all(axis=0) & (pad[1] > 0)
-    return float((w * pad[0])[ok].sum()), float((w ** 2 * pad[1])[ok].sum()), float(w[~ok].sum() / w.sum())
+    if not np.any(ok & (w > 0)):
+        return np.nan, np.nan, 1.
+    return float((w[ok] * pad[0][ok]).sum()), float((w[ok] ** 2 * pad[1][ok]).sum()), float(w[~ok].sum() / w.sum())
 
 
 def local_radius(kpc, z, fwhm_target):

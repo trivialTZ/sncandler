@@ -3,6 +3,21 @@ from __future__ import annotations
 
 import numpy as np
 from scipy.special import expit
+from .samples import floats
+
+
+def _separated(x, sign):
+    """Does a direction improve some fitted labels without hurting any?"""
+    from scipy.optimize import linprog
+    margin = -sign[:, None] * x
+    # Bounding the direction fixes its scale. Redundant columns alone
+    # cannot give a positive objective, even with tied observations.
+    result = linprog(-margin.mean(0), A_ub=-margin, b_ub=np.zeros(len(x)),
+                     bounds=(-1., 1.), method="highs",
+                     options={"primal_feasibility_tolerance": 1.e-10})
+    if not result.success:
+        raise ValueError("could not verify overlap support")
+    return np.max(margin @ result.x) > 1.e-8
 
 
 def overlap_weights(features, group, weights=None):
@@ -14,27 +29,38 @@ def overlap_weights(features, group, weights=None):
     The scores balance the group means of the supplied columns. Inspect effective
     sizes and support separately. No regularization or trimming is applied.
 
-    Reject a missing group or
-    separation instead of returning a spurious comparison with vanishing overlap.
+    Reject a missing group or separation, including quasi-separation where
+    only ties keep the total overlap positive as the coefficients diverge.
     """
-    f, g = np.asarray(features, float), np.asarray(group, float)
-    if f.ndim != 2 or g.shape != (len(f),) or not np.isfinite(f).all() or not np.isin(g, [0, 1]).all():
+    f, labels = floats(features), floats(group)
+    if f.ndim != 2 or labels.shape != (len(f),) or not np.isfinite(f).all() or not np.isin(labels, [0, 1]).all():
         raise ValueError("need finite 2D features and a matching binary group")
-    w = np.ones_like(g) if weights is None else np.asarray(weights, float)
-    if w.ndim not in (1, 2) or w.shape[-1] != len(g) or not np.isfinite(w).all() or (w < 0).any():
+    w = np.ones_like(labels) if weights is None else floats(weights)
+    if w.ndim not in (1, 2) or w.shape[-1] != len(labels) or not np.isfinite(w).all() or (w < 0).any():
         raise ValueError("invalid multiplicities")
-    if not len(g) or not w.size:
+    if not len(labels) or not w.size:
         raise ValueError("empty sample")
-    sd = f.std(axis=0)
-    x = np.column_stack([np.ones(len(g)), (f - f.mean(axis=0)) / np.where(sd > 0, sd, 1)])
-    sign = 1 - 2 * g
-    start = np.zeros(x.shape[1])
-    out = np.empty_like(np.atleast_2d(w))
-    for j, m in enumerate(np.atleast_2d(w)):
-        if m @ g <= 0 or m @ (1 - g) <= 0:
+    start = None
+    out = np.zeros_like(np.atleast_2d(w))
+    for j, row in enumerate(np.atleast_2d(w)):
+        on = row > 0
+        g, m, data = labels[on], row[on], f[on]
+        if not (g == 1).any() or not (g == 0).any():
             raise ValueError(f"missing group in draw {j}")
+        # An omitted extreme value must not set the tolerance for this draw.
+        mean, sd = data.mean(axis=0), data.std(axis=0)
+        scale = np.where(sd > 0, sd, 1.)
+        x = np.column_stack([np.ones(len(g)), (data - mean) / scale])
+        sign = 1 - 2 * g
         u = m / m.sum()
-        b = start.copy()
+        b = np.zeros(x.shape[1])
+        if start is not None:
+            # Express the first solution in this draw's coordinates.
+            intercept, origin, slope = start
+            b[0] = intercept + (mean - origin) @ slope
+            b[1:] = scale * slope
+            if u @ np.logaddexp(0, sign * (x @ b)) > np.log(2.):
+                b.fill(0.)
         for _ in range(60):
             p = expit(x @ b)
             score = x.T @ (u * (g - p))
@@ -53,9 +79,11 @@ def overlap_weights(features, group, weights=None):
         a = expit(sign * (x @ b))
         if u @ a < 1e-7:
             raise ValueError(f"negligible overlap in draw {j}")
-        out[j] = m * a
+        if ((a < 1.e-7).any() or (u*a < 1.e-9).any()) and _separated(x, sign):
+            raise ValueError(f"separated groups in draw {j}")
+        out[j, on] = m * a
         if j == 0:
-            start = b
+            start = b[0], mean, b[1:] / scale
     return out.reshape(w.shape)
 
 
@@ -68,7 +96,7 @@ class CommonBalance:
     on the same rows. Check effective sizes in the original clustering units.
     """
     def __init__(self, groups):
-        f = tuple(np.asarray(z, float) for z in groups)
+        f = tuple(floats(z) for z in groups)
         if (len(f) < 2 or any(z.ndim != 2 or not z.size or
                               z.shape[1] != f[0].shape[1] or not np.isfinite(z).all()
                               for z in f)):
@@ -92,7 +120,7 @@ class CommonBalance:
             raise ValueError("one base vector per group required")
         ls = []
         for x, w in zip(self.x, base):
-            w = np.asarray(w, float)
+            w = floats(w)
             if (w.shape != (len(x),) or not np.isfinite(w).all() or
                     (w < 0.).any() or not 0. < w.sum() < np.inf):
                 raise ValueError("invalid base weights or empty group")

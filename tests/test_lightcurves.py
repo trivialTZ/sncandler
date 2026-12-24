@@ -1,6 +1,6 @@
 """Offline tests of lightcurves: SALT fits, forced-photometry cleaning, readers.  Every light curve and file here is SYNTHETIC.
 Run: python -m pytest -q tests/test_lightcurves.py"""
-import sys, tempfile, unittest, warnings
+import importlib.util, json, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np, pandas as pd
@@ -9,17 +9,14 @@ from sncandler import lightcurves as L
 T0, Z, EBV = 59000.3, 0.05, 0.03
 
 
+@unittest.skipUnless(importlib.util.find_spec("sncosmo") and importlib.util.find_spec("iminuit"), "requires sncandler[salt]")
 class FitSalt(unittest.TestCase):
     """The truth is the SALT2 model itself, so whatever goes wrong here is the fit's own doing."""
 
     @classmethod
     def setUpClass(cls):
-        try:
-            import sncosmo
-            cls.m = sncosmo.Model("salt2", effects=[sncosmo.F99Dust(r_v=3.1)], effect_names=["mw"], effect_frames=["obs"])
-        except Exception as e:                    # not installed, or the model file is not on this machine and no network
-            raise unittest.SkipTest(f"sncosmo: {e}")
-        warnings.simplefilter("ignore")
+        import sncosmo
+        cls.m = sncosmo.Model("salt2", effects=[sncosmo.F99Dust(r_v=3.1)], effect_names=["mw"], effect_frames=["obs"])
 
     def curve(self, bands=("ztfg", "ztfr"), first=-14, last=42, step=4, seed=0, noise=0.02, quoted=1.0, **par):
         self.m.set(**dict(z=Z, mwebv=EBV, t0=T0, x0=1e-3, x1=0.3, c=0.05) | par)
@@ -40,6 +37,132 @@ class FitSalt(unittest.TestCase):
             self.assertFalse(r["converged"], b)
             self.assertIn("one band", r["reason"])
             self.assertNotIn("mB", r)
+
+    def test_aliases_of_one_passband_do_not_measure_colour(self):
+        t = self.curve(("ztfg",))
+        t.loc[::2, "band"] = "ZTFG"
+        r = self.fit(t)
+        self.assertFalse(r["converged"])
+        self.assertIn("one band", r["reason"])
+        self.assertNotIn("mB", r)
+
+    def test_dust_law_and_fit_settings_are_explicit(self):
+        t = self.curve()
+        for choices, reason in ((dict(mw_law="anything"), "mw_law"), (dict(mw_rv=-1.), "mw_rv"),
+                                (dict(phase=(30., -10.)), "phase"), (dict(min_points=0), "min_points")):
+            with self.assertRaisesRegex(ValueError, reason):
+                self.fit(t, **choices)
+        for law in ("f99", "ccm89"):
+            r = L.fit_salt(t, Z, 0., model="salt2", mw_law=law, mw_rv=3.3)
+            self.assertEqual((r["mw_law"], r["mw_rv"], r["ebv_sf11"]), (law, 3.3, 0.))
+            self.assertTrue(r["converged"])
+            if law == "f99":
+                expected = r["mB"]
+            else:
+                self.assertAlmostEqual(r["mB"], expected, places=6)  # no extinction in either case
+
+    def test_missing_model_inputs_are_not_an_empty_sky(self):
+        for z, ebv, reason in ((np.nan, EBV, "z_hel"), (-1., EBV, "z_hel"), (Z, np.nan, "ebv_sf11")):
+            with self.assertRaisesRegex(ValueError, reason):
+                L.fit_salt(self.curve(), z, ebv, model="salt2")
+
+    def test_observer_frame_extinction_applied_once(self):
+        import sncosmo
+        t = self.curve()
+        for law, dust in (("ccm89", sncosmo.CCM89Dust()), ("f99", sncosmo.F99Dust(r_v=2.5))):
+            m = sncosmo.Model("salt2", effects=[dust], effect_names=["mw"], effect_frames=["obs"])
+            m.set(z=Z, mwebv=0.2, t0=T0, x0=1.e-3, x1=0.3, c=0.05)
+            if law == "ccm89":
+                m.set(mwr_v=2.5)
+            t["flux"] = m.bandflux(t.band.to_numpy(str), t.mjd.to_numpy(), 25., "ab")
+            r = L.fit_salt(t, Z, 0.2, model="salt2", mw_law=law, mw_rv=2.5)
+            self.assertTrue(r["converged"])
+            np.testing.assert_allclose([r["c"], r["x1"], r["x0"] * 1.e3], [.05, .3, 1.], atol=1.e-3)
+
+    def test_bad_fit_covariance_does_not_become_a_measurement(self):
+        from unittest.mock import patch
+        import sncosmo
+        fit = sncosmo.fit_lc
+
+        def broken_fit(*args, **kwargs):
+            result, fitted = fit(*args, **kwargs)
+            result.covariance[1, 1] = -1.e-12
+            return result, fitted
+
+        with patch("sncosmo.fit_lc", broken_fit):
+            r = self.fit(self.curve(), t0=T0)
+        self.assertFalse(r["converged"])
+        self.assertIn("covariance", r["reason"])
+        self.assertNotIn("mB", r)
+
+    def test_partial_band_map_renames_without_losing_points(self):
+        t = self.curve()
+        mapped = t.replace({"band": {"ztfg": "g"}})
+        r = self.fit(mapped, band_map={"g": "ztfg"})
+        self.assertEqual(r["n"], len(t))
+        self.assertEqual(r["cov_order"], ("mB", "x1", "c"))
+        self.assertEqual(r["cov_fit_order"], ("t0", "x0", "x1", "c"))
+        self.assertAlmostEqual(r["c"], self.fit(t)["c"], places=6)
+        dropped = self.fit(mapped, band_map={"g": None})
+        self.assertEqual(dropped["rows_dropped"], {"excluded by band_map": (mapped.band == "g").sum()})
+
+    def test_same_light_in_mixed_magnitude_systems(self):
+        """SYNTHETIC 0.2 mag offset, including different systems within one band. No external standard to download."""
+        import sncosmo
+        name = "sncandler-synthetic-offset"
+        sncosmo.register(sncosmo.CompositeMagSystem(bands={"ztfg": ("ab", 0.2)}, name=name), force=True)
+        t = self.curve()
+        want = self.fit(t)
+        k = (t.index % 3 != 0) & (t.band == "ztfg")
+        other = t.assign(zpsys=np.where(k, name, "AB"))
+        other.loc[k, ["flux", "flux_err"]] *= 10 ** (-0.4 * 0.2)
+        got = self.fit(other)
+        for key in ("mB", "x1", "c", "t0"):
+            self.assertAlmostEqual(got[key], want[key], delta=1e-4)
+        np.testing.assert_allclose(got["cov"], want["cov"], rtol=5e-3, atol=1e-7)
+        np.testing.assert_allclose(other.flux * L.ab_flux_scale(other), t.flux)
+        with self.assertRaisesRegex(ValueError, "magsys"):
+            self.fit(other, magsys="ab")
+
+    def test_equivalent_ab_and_vega_epochs_have_the_same_salt_fit(self):
+        """SYNTHETIC observations through real passbands. Use the cached Vega spectrum when available."""
+        import sncosmo
+        original = self.curve()
+        mixed = original.assign(zpsys="ab")
+        ab, vega = sncosmo.get_magsystem("ab"), sncosmo.get_magsystem("vega")
+        band = sncosmo.get_bandpass("ztfr")
+        scale = ab.zpbandflux(band) / vega.zpbandflux(band)
+        rows = mixed.band.eq("ztfr")
+        mixed.loc[rows, "zpsys"] = "vega"
+        mixed.loc[rows, ["flux", "flux_err"]] *= scale
+        reference = self.fit(original)
+        fitted = self.fit(mixed)
+        self.assertTrue(reference["converged"] and fitted["converged"])
+        for key in ("mB", "x1", "c", "t0"):
+            self.assertAlmostEqual(fitted[key], reference[key], delta=1.e-4)
+        np.testing.assert_allclose(fitted["cov"], reference["cov"], rtol=5.e-3, atol=1.e-7)
+        sigma = np.sqrt(np.diag(reference["cov_fit"]))
+        error = np.abs(fitted["cov_fit"] - reference["cov_fit"]) / np.outer(sigma, sigma)
+        self.assertLess(np.max(error), 5.e-3)
+
+    def test_salt_uses_shared_baseline_once_per_group(self):
+        """Check sncosmo's input, including its ordering after phase cuts and removal of the baseline epochs."""
+        from unittest.mock import patch
+        import sncosmo
+        t = self.curve().sample(frac=1, random_state=4).reset_index(drop=True)
+        t = t.assign(group=t.band, baseline_err=30., flux_err_independent=t.flux_err,
+                     flux_err=np.hypot(t.flux_err, 30.), is_baseline=False)
+        t.loc[0, "is_baseline"] = True
+        t.loc[1, "mjd"] = T0 - 100
+        with patch.object(sncosmo, "fit_lc", wraps=sncosmo.fit_lc) as fit:
+            r = self.fit(t, t0=T0)
+        self.assertTrue(r["converged"], r["reason"])
+        self.assertEqual(r["rows_dropped"], {"baseline": 1})
+        k = t.iloc[2:]
+        tab = fit.call_args_list[0].args[0]
+        np.testing.assert_allclose(tab["time"], k.mjd)
+        want = np.diag(k.flux_err_independent ** 2) + 30. ** 2 * np.equal.outer(k.band.to_numpy(), k.band.to_numpy())
+        np.testing.assert_allclose(tab["fluxcov"], want)
 
     def test_a_parameter_at_its_limit_is_named_and_has_no_error(self):
         r = self.fit(self.curve(c=2.6))
@@ -147,9 +270,26 @@ class FitSalt(unittest.TestCase):
         r = self.fit(pd.concat([t, bad]))
         self.assertEqual((r["n_bad_rows"], r["rows_dropped"]), (4, {"not finite": 2, "error not positive": 2}))
         self.assertEqual((r["n"], r["x1"], r["c"]), (want["n"], want["x1"], want["c"]))
+        self.assertEqual((r["n_eligible"], r["rows_used"]), (len(t), list(range(len(t)))))
         self.assertEqual(self.fit(t)["x1"], want["x1"])
         t = pd.concat([t.assign(usable=True), bad.assign(flux=5.0, flux_err=1.0, usable=False)])
         self.assertEqual(self.fit(t)["rows_dropped"], {"flagged unusable": 4})
+
+    def test_final_epoch_positions_survive_row_cuts_and_repeated_labels(self):
+        t = self.curve(bands=("ztfg", "ztfr", "ztfi")).sample(frac=1, random_state=7)
+        t.index = np.zeros(len(t), int)
+        t["usable"] = np.arange(len(t)) % 7 != 0
+        r = self.fit(t, phase=(-10., 30.), band_map={"ztfi": None})
+        eligible = (t.usable & t.band.ne("ztfi")).to_numpy()
+        used = np.isin(np.arange(len(t)), r["rows_used"])
+        p = (t.mjd - r["t0"]) / (1 + Z)
+        inside = p.between(*r["phase"]).to_numpy()
+        self.assertEqual((used.sum(), eligible.sum()), (r["n"], r["n_eligible"]))
+        self.assertEqual(r["n"], r["ndof"] + 4)
+        self.assertFalse((used & ~eligible).any())
+        self.assertEqual((p.iloc[r["rows_used"]].min(), p.iloc[r["rows_used"]].max()), (r["first_phase"], r["last_phase"]))
+        self.assertEqual(((used & ~inside).sum(), (eligible & inside & ~used).sum()), (r["n_outside_phase"], r["n_missing_phase"]))
+        self.assertNotIn("_sncandler_row", t)
 
     def test_an_unknown_band_is_an_error_that_names_it(self):
         with self.assertRaisesRegex(ValueError, "does not know: g, r;.*band_map"):
@@ -169,6 +309,83 @@ def raw_forced(rng, n_base, ghost=0.0, dzp=0.0, scatter=0.0, code="0"):
 
 
 class Forced(unittest.TestCase):
+    def test_ipac_header_variants_and_malformed_rows(self):
+        from sncandler import dossier
+        for label in ("index", "sindex"):
+            header = f"# SYNTHETIC\n{label}, filter, forcediffimflux, procstatus\n"
+            text = header + "0 ZTF_g -3 0\n1 ZTF_r 7 61, 62\n"
+            _, _, raw = L.read_ztf_forced(text)
+            self.assertEqual(raw[label].tolist(), [0, 1])
+            self.assertEqual(raw.forcediffimflux.tolist(), [-3, 7])
+            self.assertEqual(raw.procstatus.tolist(), ["0", "61, 62"])
+            with self.assertRaisesRegex(ValueError, "line 5"):
+                L.read_ztf_forced(text + "2 ZTF_g 10\n")
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "SYNTHETIC.txt"
+                path.write_text(text)
+                with self.assertRaisesRegex(ValueError, "discovery date"):
+                    dossier.read_lc(path)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            L.read_ztf_forced("sindex, filter, filter\n0 ZTF_g ZTF_r\n")
+
+    def test_invalid_ipac_status_or_time_cannot_enter_the_baseline(self):
+        raw, _ = raw_forced(np.random.default_rng(5), 30)
+        raw.loc[:2, "procstatus"] = [None, "62, unknown", "null"]
+        raw.loc[3, "procstatus"] = "61, 62"
+        raw.loc[4, "exptime"] = -99.
+        raw.loc[5, "jd"] = -99.
+        raw.loc[6, "exptime"] = np.nan
+        raw["infobitssci"] = raw.infobitssci.astype("Int64")
+        raw.loc[7, "infobitssci"] = pd.NA
+        t, rep = L.clean_ztf_forced(raw, 58985.)
+        self.assertEqual((len(t), rep["lost_invalid"], rep["lost_quality"], rep["lost_procstatus"]), (43, 5, 1, 1))
+        self.assertEqual((rep["lost_invalid_status"], rep["assumed_exptime"], rep["groups"][0]["n_base"]), (3, 1, 23))
+        self.assertEqual(rep["lost_codes"], {61: 1})
+        with self.assertRaisesRegex(ValueError, "base_days"):
+            L.clean_ztf_forced(raw, 58985., base_days=-10)
+
+    def test_ipac_impossible_zero_point_is_counted(self):
+        raw, _ = raw_forced(np.random.default_rng(1), 30)
+        raw.loc[:1, "zpdiff"] = [-99999., 99999.]
+        t, rep = L.clean_ztf_forced(raw, 58985.)
+        self.assertEqual((rep["lost_invalid"], len(t)), (2, 48))
+        self.assertTrue(np.isfinite(t.flux_err).all())
+
+    def test_ipac_unknown_warnings_and_negative_image_diagnostics(self):
+        raw, _ = raw_forced(np.random.default_rng(7), 30)
+        raw.loc[:3, "procstatus"] = ["999", "0, 999", "57, 62", "59,60"]
+        for i, key in enumerate(("infobitssci", "scisigpix", "sciinpseeing"), 4):
+            raw.loc[i, key] = -99
+        t, rep = L.clean_ztf_forced(raw, 58985.)
+        self.assertEqual((len(t), rep["lost_invalid_status"], rep["lost_quality"]), (45, 2, 3))
+        self.assertEqual(rep["unknown_codes"], {999: 2})
+        self.assertEqual(rep["kept_warnings"], {57: 1, 59: 1, 60: 1, 62: 1})
+        json.dumps(rep, allow_nan=False)
+
+    def test_ipac_shared_error_is_included_once(self):
+        raw, _ = raw_forced(np.random.default_rng(0), 30)
+        t, rep = L.clean_ztf_forced(raw, 58985.)
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            L.flux_covariance(t)
+        x = L.without_baseline(t)
+        self.assertEqual(len(x), 20)
+        C = L.flux_covariance(x)
+        np.testing.assert_allclose(np.diag(C), x.flux_err ** 2)
+        self.assertAlmostEqual(C[1, 2], rep["groups"][0]["base_err"] ** 2)
+
+    def test_nightly_preserves_ztfimg_shared_uncertainty(self):
+        """Two visits per night. The independent variance halves, the common variance does not."""
+        t = pd.DataFrame(dict(mjd=[1., 1.1, 2., 2.1, 2.2, 1.3], band="ztfg", flux=-2., flux_err=4., zp=25.,
+                              field=[10, 10, 10, 10, 20, 10], ccdid=1, qid=2, filtercode="zg", baseline_err=3.,
+                              is_baseline=["False", "0", "False", "0", "false", "True"]))
+        n = L.nightly(t)
+        self.assertEqual(n.n.tolist(), [2, 2, 1])
+        self.assertEqual(n.attrs["rows_dropped"], {"baseline": 1})
+        np.testing.assert_allclose(n.flux_err ** 2, [17., 17., 25.])
+        np.testing.assert_allclose(L.flux_covariance(n), [[17., 9., 0.], [9., 17., 0.], [0., 0., 25.]])
+        with self.assertRaisesRegex(ValueError, "group"):
+            L.nightly(t.drop(columns="field"))
+
     def test_errors_from_few_baseline_epochs(self):
         """With 10 epochs the errors were 2.5-4 times too small: the scatter factor fell to .2, and the baseline's own error was left out."""
         for n, most in ((10, 1.25), (30, 1.2), (150, 1.15)):
@@ -194,13 +411,87 @@ class Forced(unittest.TestCase):
         self.assertLess(rep["groups"][0]["k_scatter"], 1.2)
 
     def test_a_reset_start_date_is_not_a_bad_epoch(self):
-        for code, kept, lost in (("62", 220, {}), ("0", 220, {}), ("61,62", 0, {61: 220})):
+        for code, kept, lost in (("62", 220, {}), ("0", 220, {}), ("61,62", 0, {61: 220}), (61., 0, {61: 220})):
             t, rep = L.clean_ztf_forced(raw_forced(np.random.default_rng(0), 200, code=code)[0], 58985.0)
             self.assertEqual(len(t), kept, code)
             self.assertEqual(rep["lost_codes"], lost)
 
+    def test_nonfinite_forced_rows_cannot_poison_the_baseline(self):
+        raw, _ = raw_forced(np.random.default_rng(0), 30)
+        raw.loc[0, "forcediffimflux"] = np.inf
+        raw.loc[1, "forcediffimfluxunc"] = np.inf
+        raw.loc[2, "ccdid"] = np.nan
+        raw.loc[3, "forcediffimflux"] = 1e8   # clipped from the baseline estimate
+        t, rep = L.clean_ztf_forced(raw, 58985.)
+        self.assertEqual((len(t), rep["lost_invalid"], rep["groups"][0]["n_base"]), (47, 3, 27))
+        self.assertLess(rep["groups"][0]["n_base_used"], 27)
+        self.assertTrue(np.isfinite(t[["flux", "flux_err"]]).all().all())
+        json.dumps(rep, allow_nan=False)
+
+    def test_empty_forced_curve_keeps_baseline_columns(self):
+        raw, _ = raw_forced(np.random.default_rng(2), 5)
+        t, rep = L.clean_ztf_forced(raw, 58985.)
+        self.assertEqual(rep["kept"], 0)
+        self.assertEqual(len(t[~t.is_baseline].flux_err_independent), 0)
+        self.assertIn("baseline_err", t)
+        with self.assertRaisesRegex(ValueError, "min_base"):
+            L.clean_ztf_forced(raw, 58985., min_base=0)
+
 
 class Tables(unittest.TestCase):
+    def test_dr2_published_scatter_is_opt_in_and_keeps_the_input_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp, "synthetic.csv")
+            p.write_text("mjd filter flux flux_err ZP flag\n"
+                         "58000 ztfg -100 3 30 0\n58001 ztfr 100 3 30 32\n58002 ztfi 100 3 30 1024\n"
+                         "58003 ztfg 100 3 30 2\n58004 ztfi 100 0 30 0\n")
+            _, raw = L.read_ztf_dr2(p)
+            _, total = L.read_ztf_dr2(p, error_floor="rigault25")
+            np.testing.assert_array_equal(raw.flux, [-100., 100., 100., 100.])
+            np.testing.assert_array_equal(raw.flux_err, [3., 3., 3., 0.])
+            np.testing.assert_array_equal(total.flux_err_released, raw.flux_err)
+            np.testing.assert_allclose(total.flux_err[:3], np.hypot(3., [2.5, 3.5, 6.]))
+            self.assertEqual(len(L.good_rows(total)[0]), 3)  # a floor cannot rescue a missing statistical error
+            self.assertEqual(total.attrs["error_floor"], "rigault25")
+            self.assertEqual(total.attrs["rows_read"], 5)
+            with self.assertRaisesRegex(ValueError, "error_floor"):
+                L.read_ztf_dr2(p, error_floor="auto")
+            p.write_text("mjd filter flux flux_err ZP flag\n58000 other 100 3 30 0\n")
+            with self.assertRaisesRegex(ValueError, "other"):
+                L.read_ztf_dr2(p, error_floor="rigault25")
+
+    def test_dr2_flag_cannot_be_rounded_into_a_good_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp, "synthetic.csv")
+            for flag in (".9", "-32", "nan"):
+                p.write_text(f"mjd filter flux flux_err ZP flag\n58000 ztfg -5 2 29 {flag}\n")
+                with self.assertRaisesRegex(ValueError, "flag"):
+                    L.read_ztf_dr2(p)
+
+    def test_atlas_keeps_negative_flux_but_counts_invalid_rows(self):
+        text = ("###MJD F uJy duJy maj min mag5sig Sky err\n59000 c -3 1 2 2 20 20 0\n"
+                "59002 c nan 1 2 2 20 20 0\n59003 c 3 inf 2 2 20 20 0\n")
+        t = L.read_atlas_forced(text)
+        self.assertEqual(t.flux.tolist(), [-3.])
+        self.assertEqual((t.attrs["rows_read"], t.attrs["rows_kept"]), (3, 1))
+        self.assertEqual(len(L.read_atlas_forced(text, good_only=False)), 3)
+
+    def test_nightly_does_not_merge_magnitude_systems(self):
+        t = pd.DataFrame(dict(mjd=[1.0, 1.1, 1.2], band="g", flux=[-2., 1., -4.], flux_err=1., zp=25., magsys=["AB", "vega", " ab "]))
+        n = L.nightly(t)
+        self.assertEqual(len(n), 2)
+        self.assertEqual(dict(zip(n.zpsys, n.flux)), {"ab": -3., "vega": 1.})
+        with self.assertRaisesRegex(ValueError, "magsys"):
+            L.nightly(t.assign(zpsys="vega"))
+        with self.assertRaisesRegex(ValueError, "magsys"):
+            L.nightly(t.assign(magsys=["ab", None, "ab"]))
+
+    def test_good_rows_counts_missing_band_and_nullable_values(self):
+        t = pd.DataFrame(dict(mjd=1., flux=pd.array([-3., 2., 1., None], dtype="Float64"), flux_err=1., zp=25., band=["g", "", None, "r"]))
+        kept, lost = L.good_rows(t)
+        self.assertEqual(kept.flux.tolist(), [-3.])
+        self.assertEqual(lost, {"missing band": 2, "not finite": 1})
+
     def test_nightly(self):
         t = pd.DataFrame(dict(mjd=[1.0, 1.1, 1.2], band="g", flux=[100.0, np.nan, 100.0], flux_err=5.0, zp=25.0))
         n = L.nightly(t)
@@ -237,6 +528,84 @@ class Tables(unittest.TestCase):
                 self.assertEqual(s.lightcurve(1).zp.unique().tolist(), [want], tag)
                 self.assertEqual(s.lightcurve(1).flag.tolist(), [2, 3])
                 self.assertEqual(s.lightcurve(1, zp=25.0).zp.iloc[0], 25.0)                # yours wins
+                s.phot["MAGSYS"] = np.array(["AB", "AB", "Vega", "AB"])
+                self.assertEqual(L.magnitude_systems(s.lightcurve(1)).tolist(), ["vega", "ab"])
+                s.head["ZPSYS"] = np.array(["AB", "AB"])
+                with self.assertRaisesRegex(ValueError, "disagree"):
+                    s.lightcurve(1)
+                s.head["SNID"] = np.array([101, 102])
+                self.assertEqual(s.index("102"), 1)
+                s.head["SNID"][0] = 102
+                with self.assertRaisesRegex(ValueError, "SNID"):
+                    s.index(102)
+                s.head["PTROBS_MAX"][1] = 7
+                with self.assertRaisesRegex(ValueError, "PTROBS"):
+                    s.lightcurve(1)
+
+    def test_snana_header_and_cutflow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp, "a.DAT")
+            rows = "VARLIST: MJD BAND FLUXCAL FLUXCALERR # comment\nOBS: 59000 g -3 2\nOBS: 59001 r # short\nEND:\n"
+            p.write_text("ZP_FLUXCAL: 31.4\n" + rows)
+            hdr, t = L.read_snana(p)
+            self.assertEqual((t.flux.tolist(), hdr["_rows_too_short"]), ([-3.], 1))
+            for invalid in ("", "oops", "nan"):
+                p.write_text("ZP_FLUXCAL: " + invalid + "\n" + rows)
+                with self.assertRaisesRegex(ValueError, "ZP_FLUXCAL"):
+                    L.read_snana(p)
+
+    def test_snana_explicit_magnitude_system(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp, "synthetic.dat")
+            text = "VARLIST: MJD FLT FLUXCAL FLUXCALERR ZPSYS\nOBS: 59000 g -3 1 VEGA\nOBS: 59000 r 40 2 AB\nEND:\n"
+            p.write_text(text)
+            self.assertEqual(L.magnitude_systems(L.read_snana(p)[1]).tolist(), ["vega", "ab"])
+            p.write_text("MAGSYS: AB\n" + text)
+            with self.assertRaisesRegex(ValueError, "disagree"):
+                L.read_snana(p)
+            p.write_text("ZPSYS: VEGA\nVARLIST: MJD FLT FLUXCAL FLUXCALERR\nOBS: 59000 g -3 1\nEND:\n")
+            self.assertEqual(L.magnitude_systems(L.read_snana(p)[1]).tolist(), ["vega"])
+
+    def test_salt_covariance_does_not_square_a_sentinel(self):
+        t = pd.DataFrame(dict(x0=[0.001, 0.001, 0., -0.001], mBERR=[.03, -9, .03, .03], x1ERR=.15,
+                              cERR=.02, COV_x1_c=1.e-5, COV_x1_x0=1.e-6, COV_c_x0=-1.e-7))
+        with self.assertWarnsRegex(UserWarning, "3.*rows"):
+            cov = L.salt_covariance(t)
+        self.assertTrue(np.isnan(cov[1:]).all())
+        self.assertAlmostEqual(cov[0, 0, 0], 0.03 ** 2)
+        self.assertAlmostEqual(cov[0, 0, 1], -2.5e-3 / np.log(10))
+        self.assertAlmostEqual(cov[0, 0, 2], 2.5e-4 / np.log(10))
+
+    def test_fitres_exact_ids_at_float_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp, "a.fitres")
+            p.write_text("VARNAMES: CID HOST_OBJID HOST_ID\nSN: A 9007199254740992 00024\n"
+                         "SN: B 9007199254740993 00025\nSN: C NULL gal\nSN: D 1\n")
+            t = L.read_fitres(p)
+        self.assertEqual(t.HOST_OBJID[:2].tolist(), [2 ** 53, 2 ** 53 + 1])
+        self.assertEqual(t.HOST_ID.tolist(), ["00024", "00025", "gal"])
+        self.assertEqual((t.attrs["rows_read"], t.attrs["rows_too_short"]), (4, 1))
+
+    def test_fitres_covariance_checks_the_full_matrix_and_keeps_row_order(self):
+        # A correlation beyond 1, three individually plausible but impossible correlations,
+        # and a zero variance coupled to a nonzero covariance.
+        gain = -2.5 / np.log(10) / .001
+        t = pd.DataFrame(dict(x0=.001, mBERR=.03, x1ERR=.15, cERR=[.02, .02, .02, 0., .02],
+                              COV_x1_c=np.array([.1, .1, -.9, .05, .2]) * .15 * .02,
+                              COV_x1_x0=np.array([.1, 1.1, .9, .1, .2]) * .03 * .15 / gain,
+                              COV_c_x0=np.array([.1, .1, .9, 0., .2]) * .03 * .02 / gain))
+        with self.assertWarnsRegex(UserWarning, "3.*rows"):
+            c = L.salt_covariance(t)
+        self.assertTrue(np.isnan(c[1:4]).all())
+        np.testing.assert_allclose(c[[0, 4], 0, 2], [.1 * .03 * .02, .2 * .03 * .02])
+
+    def test_fitres_unsigned_ids_preserve_missing_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp, "a.fitres")
+            p.write_text("VARNAMES: CID HOST_OBJID\nSN: a 18446744073709551615\nSN: b 18446744073709551614\nSN: c NULL\n")
+            t = L.read_fitres(p)
+        self.assertEqual(t.HOST_OBJID[:2].astype(str).tolist(), ["18446744073709551615", "18446744073709551614"])
+        self.assertTrue(pd.isna(t.HOST_OBJID[2]))
 
     def test_fitres_keeps_large_ids_apart(self):
         rows = ["1237648720693755918 nan 11", "1237648720693755919 nan 12", "NULL 0.5 NULL"]

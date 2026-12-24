@@ -1,10 +1,11 @@
-"""Offline tests of the project close-out tools, on a small made-up tree."""
+"""Offline tests of the project close-out tools, on a small SYNTHETIC tree."""
+import importlib.util
 import os, sys, tempfile, unittest; from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from sncandler import closeout as C
 
 
-class CloseOut(unittest.TestCase):
+class _Project(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.TemporaryDirectory(); self.root = Path(self.t.name, "proj"); self.out = Path(self.t.name, "arch"); e = self.root / "exp/lane_one"
         (e / "sub").mkdir(parents=True); (e / "__pycache__").mkdir(); (self.root / "exp/lane_two").mkdir()
@@ -14,6 +15,216 @@ class CloseOut(unittest.TestCase):
         (self.root / "exp/lane_two/bad.py").write_text("open(__file__ + '.out', 'w')\n")
 
     def tearDown(self): self.t.cleanup()
+
+
+class PathsAndTrace(_Project):
+    def test_only_relative_folders_inside_the_project(self):
+        sibling = Path(self.t.name, "other")
+        sibling.mkdir()
+        (sibling / "note").write_text("SYNTHETIC")
+        for folder in ("../other", str(sibling), "exp/../exp/lane_one"):
+            with self.subTest(folder=folder):
+                self.assertRaises(ValueError, C.pack, self.root, folder, self.out)
+        self.assertFalse(self.out.exists())
+        self.assertRaises(ValueError, C.pack, self.root, "exp/lane_one", self.out, only=["../lane_two/use.py"])
+
+    def test_archive_never_goes_inside_its_source(self):
+        from unittest import mock
+        source = self.root / "exp/lane_one"
+        alias = self.root / "alias"
+        alias.symlink_to(source)
+        with mock.patch.object(C, "_left_out", side_effect=AssertionError("must stop before scanning the source")):
+            for out in (source / "archive", alias / "archive"):
+                with self.subTest(out=out):
+                    self.assertRaises(ValueError, C.pack, self.root, "exp/lane_one", out)
+        self.assertFalse((source / "archive").exists())
+
+    def test_trace(self):
+        f, rc, text = C.trace(self.root / "exp/lane_two/use.py", self.root); self.assertEqual((f, rc, text.strip()), (["exp/lane_one/a.txt", "exp/lane_two/use.py"], 0, "Hello"))
+        f, rc, text = C.trace(self.root / "exp/lane_two/bad.py", self.root); self.assertEqual(rc, 1); self.assertIn("may not change", text); self.assertFalse((self.root / "exp/lane_two/bad.py.out").exists())
+
+    def test_trace_guards_the_project_against_every_way_of_writing(self):
+        top = self.root / "exp/lane_one"; out = Path(self.t.name, "elsewhere"); out.mkdir(); os.symlink(out, self.root / "outlink")
+        ways = {"replace": f"open({str(out / 'x')!r}, 'w').write('new'); os.replace({str(out / 'x')!r}, {str(top / 'a.txt')!r})", "truncate": f"os.truncate({str(top / 'a.txt')!r}, 0)",
+                "symlink": f"os.symlink('a.txt', {str(top / 'l2')!r})", "link": f"os.link({str(out / 'y')!r}, {str(top / 'l3')!r})", "mkdir": f"os.mkdir({str(top / 'd')!r})",
+                "remove a link that leads out": f"os.remove({str(self.root / 'outlink')!r})", "move": f"import shutil; shutil.move({str(out / 'y')!r}, {str(top / 'l4')!r})"}
+        (out / "y").write_text("y"); before = {p: os.lstat(self.root / p).st_mtime_ns for p in C.walk(self.root)}
+        s = out / "s.py"; s.write_text("import os\nfor how, code in " + repr(ways) + ".items():\n    try: exec(code); print('DONE', how)\n    except PermissionError as e: print(how, e)\n")
+        f, rc, text = C.trace(s, self.root); self.assertEqual((rc, text.count("may not change"), "DONE" in text), (0, len(ways), False), text)
+        self.assertEqual({p: os.lstat(self.root / p).st_mtime_ns for p in C.walk(self.root)}, before); self.assertFalse((top / "d").exists())
+        s.write_text(f"import os, tempfile, pathlib\nos.chdir({str(top)!r})\npathlib.Path({str(top / 'sub')!r}).mkdir(exist_ok=True)\nwith tempfile.TemporaryDirectory() as d: open(d + '/a.txt', 'w').close(); os.mkdir(d + '/sub')\n")
+        self.assertEqual(C.trace(s, self.root)[1], 0, "work outside the project and an existing folder are allowed")
+        s.write_text(f"import subprocess\nsubprocess.run(['cp', '/dev/null', {str(top / 'a.txt')!r}])\n")                  # a child process stands for a compiled writer: not refused, but reported
+        with self.assertWarnsRegex(UserWarning, "a.txt"): f, rc, text = C.trace(s, self.root)
+        self.assertIn("exp/lane_one/a.txt", text)
+
+    def test_graph(self): self.assertEqual(C.code_graph(self.root, lambda p: p.rsplit("/", p.count("/") - 1)[0]), {"exp/lane_two": {"exp/lane_one": 1}})
+
+
+@unittest.skipUnless(importlib.util.find_spec("zstandard"), "compressed archive tests require sncandler[archive]")
+class CloseOut(_Project):
+    def test_clear_refuses_an_archive_moved_under_the_source(self):
+        src = self.root / "exp/lane_one"
+        C.pack(self.root, "exp/lane_one", self.out)
+        moved = self.out.rename(src / "__pycache__/archive")
+        self.assertRaises(ValueError, C.clear, self.root, "exp/lane_one", moved)
+        self.assertTrue(C.bundle_path(moved, "exp/lane_one").is_file())
+        self.assertTrue((src / "a.txt").is_file())
+
+    def test_project_folder_now_links_elsewhere(self):
+        src, elsewhere = self.root / "exp/lane_one", Path(self.t.name, "other")
+        C.pack(self.root, "exp/lane_one", self.out)
+        src.rename(elsewhere)
+        src.symlink_to(elsewhere)
+        self.assertRaises(ValueError, C.clear, self.root, "exp/lane_one", self.out)
+        self.assertTrue((elsewhere / "a.txt").is_file())
+        self.assertRaises(ValueError, C.restore, "exp/lane_one", self.out, self.root)
+
+    def test_restore_reports_conflicts_without_following_a_link(self):
+        src, dst = self.root / "exp/lane_one", Path(self.t.name, "into")
+        (src / "plots").mkdir()
+        C.pack(self.root, "exp/lane_one", self.out)
+        (dst / "a.txt").mkdir(parents=True)
+        (dst / "plots").write_text("keep")
+        elsewhere = Path(self.t.name, "elsewhere")
+        elsewhere.mkdir()
+        (dst / "sub").symlink_to(elsewhere)
+        n, alone = C.restore("exp/lane_one", self.out, self.root, to=dst)
+        self.assertEqual((n, sorted(alone)), (3, ["a.txt", "plots", "sub/空 b.bin"]))
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertEqual((dst / "plots").read_text(), "keep")
+        self.assertTrue((dst / "a.txt").is_dir() and (dst / "sub").is_symlink())
+
+    def test_restore_keeps_existing_empty_destination_and_empty_top_folder(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        C.pack(self.root, "empty", self.out)
+        self.assertEqual(C.clear(self.root, "empty", self.out), [])
+        self.assertFalse(empty.exists())
+        self.assertEqual(C.restore("empty", self.out, self.root), (0, []))
+        self.assertTrue(empty.is_dir())
+        C.pack(self.root, "exp/lane_one", self.out)
+        self.assertEqual(C.restore("exp/lane_one", self.out, self.root, only="no_such_file", to=empty), (0, []))
+        self.assertTrue(empty.is_dir())
+
+    def test_unreadable_empty_archive_is_not_an_empty_success(self):
+        (self.root / "empty").mkdir()
+        C.pack(self.root, "empty", self.out)
+        C.bundle_path(self.out, "empty").write_bytes(b"")
+        self.assertRaises(OSError, C.restore, "empty", self.out, self.root)
+        self.assertTrue((self.root / "empty").is_dir())
+
+    def test_clear_requires_a_complete_compression_frame(self):
+        src = self.root / "exp/lane_one"
+        C.pack(self.root, "exp/lane_one", self.out)
+        bundle = C.bundle_path(self.out, "exp/lane_one")
+        bundle.write_bytes(bundle.read_bytes()[:-1])
+        self.assertTrue(C.clear(self.root, "exp/lane_one", self.out))
+        self.assertTrue((src / "a.txt").is_file())
+
+    def test_interrupted_manifest_names_the_problem_before_clearing(self):
+        C.pack(self.root, "exp/lane_one", self.out)
+        man = self.out / "manifests/exp/lane_one.tsv.gz"
+        for data in (man.read_bytes()[:-2], b""):
+            with self.subTest(size=len(data)):
+                man.write_bytes(data)
+                self.assertRaisesRegex(OSError, "manifest", C.clear, self.root, "exp/lane_one", self.out)
+                self.assertTrue((self.root / "exp/lane_one/a.txt").is_file())
+
+    def test_clear_stops_before_removing_an_incomplete_source(self):
+        src = self.root / "exp/lane_one"
+        C.pack(self.root, "exp/lane_one", self.out)
+        (src / "empty").unlink()
+        self.assertIn("empty", C.clear(self.root, "exp/lane_one", self.out))
+        self.assertTrue((src / "hard").is_file())
+        C.restore("exp/lane_one", self.out, self.root)
+        self.assertEqual(C.clear(self.root, "exp/lane_one", self.out), [])
+
+    def test_explicitly_packed_cache_files_are_checked_too(self):
+        src = self.root / "exp/lane_one"
+        r = C.pack(self.root, "exp/lane_one", self.out, skip_litter=False)
+        self.assertEqual(r["left_out"]["litter"], 0)
+        (src / "__pycache__/x.pyc").write_bytes(b"changed")
+        self.assertIn("__pycache__/x.pyc", C.clear(self.root, "exp/lane_one", self.out))
+        self.assertTrue((src / "a.txt").is_file())
+
+    def test_partial_pack_takes_a_single_filename(self):
+        C.pack(self.root, "./exp/lane_one/", self.out, only="a.txt")
+        self.assertEqual([r[0] for r in C.manifest(self.out, "exp/lane_one")], ["a.txt"])
+        self.assertEqual(C.clear(self.root, "exp/lane_one", self.out, leave_others=True), [])
+        self.assertTrue((self.root / "exp/lane_one/empty").is_file())
+
+    def test_restore_preserves_a_file_created_during_verification(self):
+        from unittest import mock
+        src = self.root / "exp/lane_one"
+        C.pack(self.root, "exp/lane_one", self.out)
+        (src / "a.txt").unlink()
+        real = C._sha
+        def meanwhile(path):
+            digest = real(path)
+            if Path(path).name == "a.txt" and Path(path).parent != src:
+                (src / "a.txt").write_text("a result of today")
+            return digest
+        with mock.patch.object(C, "_sha", meanwhile):
+            self.assertEqual(C.restore("exp/lane_one", self.out, self.root), (0, ["a.txt"]))
+        self.assertEqual((src / "a.txt").read_text(), "a result of today")
+
+    def test_pack_cannot_replace_a_bundle_published_while_it_was_running(self):
+        from unittest import mock
+        bundle = C.bundle_path(self.out, "exp/lane_one")
+        check = C._differences
+        def meanwhile(*args):
+            result = check(*args)
+            bundle.write_bytes(b"SYNTHETIC other writer")
+            return result
+        with mock.patch.object(C, "_differences", meanwhile):
+            self.assertRaises(FileExistsError, C.pack, self.root, "exp/lane_one", self.out)
+        self.assertEqual(bundle.read_bytes(), b"SYNTHETIC other writer")
+        self.assertEqual(C.folders(self.out), [])
+
+    def test_clear_checks_the_parent_before_removing_the_source_tree(self):
+        from unittest import mock
+        src = self.root / "exp/lane_one"
+        C.pack(self.root, "exp/lane_one", self.out)
+        access = os.access
+        with mock.patch.object(C.os, "access", lambda p, mode: Path(p) != src.parent and access(p, mode)):
+            self.assertIn("(read-only folder: ..)", C.clear(self.root, "exp/lane_one", self.out))
+        self.assertTrue((src / "a.txt").exists())
+
+    def test_clear_checks_nested_empty_folders_before_unlinking_files(self):
+        from unittest import mock
+        src = self.root / "exp/lane_one"
+        (src / "refs/heads").mkdir(parents=True)
+        C.pack(self.root, "exp/lane_one", self.out)
+        access = os.access
+        with mock.patch.object(C.os, "access", lambda p, mode: Path(p) != src / "refs" and access(p, mode)):
+            self.assertIn("(read-only folder: refs)", C.clear(self.root, "exp/lane_one", self.out))
+        self.assertTrue((src / "a.txt").exists())
+
+    def test_interrupted_fetch_does_not_remove_an_existing_partial_copy(self):
+        from unittest import mock
+        C.pack(self.root, "exp/lane_one", self.out)
+        b = C.bundle_path(self.out, "exp/lane_one")
+        (self.out / "SHA256SUMS").write_text(f"{C._sha(b)}  {b.relative_to(self.out)}\n")
+        (self.out / "COPIES.txt").write_text(f"{self.t.name}/other-disk\n")
+        part = b.rename(str(b) + ".part")
+        with mock.patch.object(C.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="interrupted")):
+            self.assertRaises(FileNotFoundError, C.fetch, "exp/lane_one", self.out)
+        self.assertTrue(part.is_file())
+
+    def test_text_cache_rebuild_preserves_other_work_in_progress(self):
+        C.pack(self.root, "exp/lane_one", self.out)
+        part = self.out / "texts.tar.zst.part"
+        part.write_bytes(b"SYNTHETIC other writer")
+        C.keep_text(self.out, workers=1)
+        self.assertTrue(part.exists())
+        self.assertEqual(part.read_bytes(), b"SYNTHETIC other writer")
+
+    def test_grep_respects_the_size_limit_with_or_without_kept_text(self):
+        C.pack(self.root, "exp/lane_one", self.out)
+        self.assertEqual(C.grep("Hello", self.out, max_bytes=12), [])
+        C.keep_text(self.out, workers=1)
+        self.assertEqual(C.grep("Hello", self.out, max_bytes=12), [])
 
     def test_round_trip(self):
         before = {p: (self.root / "exp/lane_one" / p).read_bytes() for p in C.walk(self.root / "exp/lane_one") if not C.LITTER.search(p)}
@@ -95,10 +306,6 @@ if __name__ == "__main__":
     def test_damaged_bundle_is_noticed(self):
         C.pack(self.root, "exp/lane_one", self.out); rows = {r[0]: r for r in C.manifest(self.out, "exp/lane_one")}
         rows["a.txt"] = (*rows["a.txt"][:3], "0" * 64); self.assertEqual(C._differences(C.bundle_path(self.out, "exp/lane_one"), rows), (["a.txt"], set()))
-
-    def test_trace(self):
-        f, rc, text = C.trace(self.root / "exp/lane_two/use.py", self.root); self.assertEqual((f, rc, text.strip()), (["exp/lane_one/a.txt", "exp/lane_two/use.py"], 0, "Hello"))
-        f, rc, text = C.trace(self.root / "exp/lane_two/bad.py", self.root); self.assertEqual(rc, 1); self.assertIn("may not change", text); self.assertFalse((self.root / "exp/lane_two/bad.py.out").exists())
 
     # ---------------------------------------------------- nothing is lost and nothing damaged is handed out
     def damaged(self, folder="exp/lane_one"):
@@ -187,7 +394,7 @@ if __name__ == "__main__":
         """Bundles made by version 0.8 hold no empty folders, and one may be new since packing: clear() must not lose them."""
         e = self.root / "exp/lane_one"; (e / "bare.git/refs/heads").mkdir(parents=True); (e / "bare.git/HEAD").write_text("x"); real = C._left_out
         from unittest import mock
-        with mock.patch.object(C, "_left_out", lambda src: (real(src)[0], [])): C.pack(self.root, "exp/lane_one", self.out)
+        with mock.patch.object(C, "_left_out", return_value=(real(e)[0], [])): C.pack(self.root, "exp/lane_one", self.out)
         self.assertEqual(C.clear(self.root, "exp/lane_one", self.out), []); self.assertEqual(sorted(str(p.relative_to(e)) for p in e.rglob("*")), ["bare.git", "bare.git/refs", "bare.git/refs/heads"])
         self.assertEqual(C.restore("exp/lane_one", self.out, self.root), (6, [])); self.assertTrue((e / "bare.git/HEAD").exists())
 
@@ -218,23 +425,6 @@ if __name__ == "__main__":
         env = {**os.environ, "PYTHONPATH": str(Path(C.__file__).resolve().parents[1]), "LC_ALL": "en_US.ISO8859-1", "PYTHONUTF8": "0"}
         r = subprocess.run([sys.executable, "-c", "import sys; from sncandler import closeout as C; C.pack(*sys.argv[1:4])", str(self.root), "exp/lane_one", str(self.out)], capture_output=True, text=True, timeout=60, env=env)
         self.assertEqual(r.returncode, 0, r.stderr[-500:]); self.assertEqual(C.find("b.bin", self.out), [("exp/lane_one", "sub/空 b.bin")])
-
-    def test_trace_guards_the_project_against_every_way_of_writing(self):
-        top = self.root / "exp/lane_one"; out = Path(self.t.name, "elsewhere"); out.mkdir(); os.symlink(out, self.root / "outlink")
-        ways = {"replace": f"open({str(out / 'x')!r}, 'w').write('new'); os.replace({str(out / 'x')!r}, {str(top / 'a.txt')!r})", "truncate": f"os.truncate({str(top / 'a.txt')!r}, 0)",
-                "symlink": f"os.symlink('a.txt', {str(top / 'l2')!r})", "link": f"os.link({str(out / 'y')!r}, {str(top / 'l3')!r})", "mkdir": f"os.mkdir({str(top / 'd')!r})",
-                "remove a link that leads out": f"os.remove({str(self.root / 'outlink')!r})", "move": f"import shutil; shutil.move({str(out / 'y')!r}, {str(top / 'l4')!r})"}
-        (out / "y").write_text("y"); before = {p: os.lstat(self.root / p).st_mtime_ns for p in C.walk(self.root)}
-        s = out / "s.py"; s.write_text("import os\nfor how, code in " + repr(ways) + ".items():\n    try: exec(code); print('DONE', how)\n    except PermissionError as e: print(how, e)\n")
-        f, rc, text = C.trace(s, self.root); self.assertEqual((rc, text.count("may not change"), "DONE" in text), (0, len(ways), False), text)
-        self.assertEqual({p: os.lstat(self.root / p).st_mtime_ns for p in C.walk(self.root)}, before); self.assertFalse((top / "d").exists())
-        s.write_text(f"import os, tempfile, pathlib\nos.chdir({str(top)!r})\npathlib.Path({str(top / 'sub')!r}).mkdir(exist_ok=True)\nwith tempfile.TemporaryDirectory() as d: open(d + '/a.txt', 'w').close(); os.mkdir(d + '/sub')\n")
-        self.assertEqual(C.trace(s, self.root)[1], 0, "work outside the project and an existing folder are allowed")
-        s.write_text(f"import subprocess\nsubprocess.run(['cp', '/dev/null', {str(top / 'a.txt')!r}])\n")                  # a child process stands for a compiled writer: not refused, but reported
-        with self.assertWarnsRegex(UserWarning, "a.txt"): f, rc, text = C.trace(s, self.root)
-        self.assertIn("exp/lane_one/a.txt", text)
-
-    def test_graph(self): self.assertEqual(C.code_graph(self.root, lambda p: p.rsplit("/", p.count("/") - 1)[0]), {"exp/lane_two": {"exp/lane_one": 1}})
 
 
 if __name__ == "__main__": unittest.main()

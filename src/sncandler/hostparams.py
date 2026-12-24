@@ -28,8 +28,10 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from scipy.special import gamma, gammainc, gammaincinv
+from scipy.special import expit, gamma, gammainc, gammaincinv
 
+from ._arrays import column, floats, strings
+from ._redshifts import Z_MIN, positive_flag
 from .measure import escape_speed
 from .sky import COSMO, ellipse_radius, offsets, tractor_ellipse
 
@@ -41,13 +43,22 @@ NMGY_JY = 3.631e-6
 # ------------------------------------------------------------------ star-forming or passive
 def age_universe_gyr(z):
     """Age of a flat LCDM universe (H0 70, Om 0.3) at z, Gyr."""
-    ol, a = 1 - OM0, 1 / (1 + np.asarray(z, float))
+    z = floats(z)
+    ol, a = 1 - OM0, 1 / np.where((z > -1) & np.isfinite(z), 1 + z, np.nan)
     return 977.792 / H0 * 2 / (3 * np.sqrt(ol)) * np.arcsinh(np.sqrt(ol / OM0) * a ** 1.5)
 
 
 def passive_threshold(z, frac=0.2):
     """log10 sSFR (1/yr) below which a host counts as passive: frac / t_U(z) (Pacifici+2016)."""
-    return np.log10(frac / (age_universe_gyr(np.maximum(z, 1e-4)) * 1e9))
+    z = floats(z)
+    z = np.where(np.isfinite(z) & (z > Z_MIN), np.maximum(z, 1e-4), np.nan)
+    return np.log10(frac / (age_universe_gyr(z) * 1e9))
+
+
+def _flag(values):
+    """Read scalar or array detection flags without interpreting NaN or 'False' as a detection."""
+    x = np.where(np.ma.getmask(values), None, np.asarray(values, object))
+    return positive_flag(pd.Series(x.ravel())).to_numpy(bool).reshape(x.shape)
 
 
 def p_passive(lssfr_draws, z, uv_detected=None):
@@ -55,21 +66,30 @@ def p_passive(lssfr_draws, z, uv_detected=None):
 
     lssfr_draws  array (..., n_draws).  uv_detected: FUV or NUV at S/N >= 3; without it p is
     flagged 'prior_limited', because the SED's sSFR floor then comes from the prior (floors -9.83 griz, -10.32 with WISE, -11.5 with UV).
-    A draw without star formation (-inf) counts as passive; nan draws are left out, and p is nan if all are.
+    A draw without star formation (-inf) counts as passive. NaN and +inf draws are left out. A missing
+    redshift or no usable draws gives p = nan.
     Returns (p, flag).  Use host_class for the label; p is a ranking (see the module lessons), not odds.
     """
-    d = np.asarray(lssfr_draws, float)
-    thr = np.asarray(passive_threshold(z), float)[..., None]
-    ok = ~np.isnan(d)
+    d = floats(lssfr_draws)
+    if d.ndim == 0:
+        raise ValueError("lssfr_draws needs a final axis for the posterior draws")
+
+    def per_host(a):
+        if a.shape == d.shape[:-1] + (1,):
+            a = a[..., 0]
+        return np.broadcast_to(a, d.shape[:-1])
+
+    thr = per_host(passive_threshold(z))[..., None]
+    ok = (np.isfinite(d) | np.isneginf(d)) & np.isfinite(thr)
     p = np.where(ok.sum(-1) > 0, ((d < thr) & ok).sum(-1) / np.maximum(ok.sum(-1), 1), np.nan)
-    flag = None if uv_detected is None else np.where(np.asarray(uv_detected, bool), "ok", "prior_limited")
+    flag = None if uv_detected is None else np.where(per_host(_flag(uv_detected)), "ok", "prior_limited")
     return p, flag
 
 
 def host_class(p, lo=1 / 3, hi=2 / 3):
-    """'passive' if p >= 2/3, 'star-forming' if p < 1/3, else 'unclear'; '' where p is nan."""
-    p = np.asarray(p, float)
-    return np.where(~np.isfinite(p), "", np.where(p >= hi, "passive", np.where(p < lo, "star-forming", "unclear")))
+    """'passive' if p >= 2/3, 'star-forming' if p < 1/3, else 'unclear'. Invalid probabilities give ''."""
+    p = floats(p)
+    return np.where((p >= 0) & (p <= 1), np.where(p >= hi, "passive", np.where(p < lo, "star-forming", "unclear")), "")
 
 
 # Logistic colour rule for massive hosts without an SED fit.  Features
@@ -85,20 +105,24 @@ def p_passive_colour(g_r, z, north=False):
     0.20 (SDSS) and 0.29 (PS1).  Weak: in cross-validation it agrees with the spectral class for 0.89 of 211 hosts, where
     calling every host star-forming gives 0.84.  Below z 0.1 it fails: it called none of 19 massive hosts passive, GSWLC
     called 53 % passive."""
-    g, z = np.broadcast_arrays(np.asarray(g_r, float), np.asarray(z, float))
-    F = np.stack([np.ones_like(g), g, z, z ** 2, g * z, np.broadcast_to(np.asarray(north, float), g.shape)], -1)
-    return 1 / (1 + np.exp(-F @ COLOUR_RULE))
+    g, z, north = np.broadcast_arrays(column(g_r), column(z), column(north))
+    g = np.where(np.isfinite(g), g, np.nan)
+    z = np.where((z > Z_MIN) & np.isfinite(z), z, np.nan)
+    F = np.stack([np.ones_like(g), g, z, z ** 2, g * z, north], -1)
+    return expit(F @ COLOUR_RULE)
 
 
 def nuv_r_class(nuv_r, detected, nuv_r_lower=np.nan, covered=True):
     """GALEX NUV - r (observed, AB) categories: < 4 star-forming-like, 4-5 between, > 5 passive-like; an undetected
     host counts as passive-like only if its lower limit exceeds 5.
     Diagnostic only: NUV already enters the SED fit."""
-    c, det, lim = np.asarray(nuv_r, float), np.asarray(detected, bool), np.asarray(nuv_r_lower, float)
-    cov = np.broadcast_to(np.asarray(covered, bool), c.shape)
+    c, det, lim, cov = np.broadcast_arrays(floats(nuv_r), _flag(detected), floats(nuv_r_lower), _flag(covered))
+    # An unknown detection flag supplies no evidence of a non-detection.
+    cov = cov & (det | np.isin(np.char.lower(strings(detected)), ["false", "f", "0", "0.0"]))
     out = np.full(c.shape, "nodata", dtype=object)
     out[cov & ~det] = "undecided_limit"
     out[cov & ~det & np.isfinite(lim) & (lim > 5.0)] = "passive_like_limit"
+    det = cov & det & np.isfinite(c)
     out[det & (c < 4.0)] = "sf_like"
     out[det & (c >= 4.0) & (c <= 5.0)] = "between"
     out[det & (c > 5.0)] = "passive_like"
@@ -108,13 +132,13 @@ def nuv_r_class(nuv_r, detected, nuv_r_lower=np.nan, covered=True):
 # ------------------------------------------------------------------ star-formation rates
 def nu_l_nu(flux_nmgy, z_dist, wavelength_um):
     """nu L_nu (erg/s) at the OBSERVED wavelength: 4 pi D_L^2 (c / lambda) f_nu, no K correction, no dust correction."""
-    dl_cm = COSMO.luminosity_mpc(np.asarray(z_dist, float)) * 3.0857e24
-    return 4 * np.pi * dl_cm ** 2 * (C_CGS / (wavelength_um * 1e-4)) * np.asarray(flux_nmgy, float) * NMGY_JY * JY_CGS
+    dl_cm = COSMO.luminosity_mpc(floats(z_dist)) * 3.0857e24
+    return 4 * np.pi * dl_cm ** 2 * (C_CGS / (wavelength_um * 1e-4)) * floats(flux_nmgy) * NMGY_JY * JY_CGS
 
 
 def _log(x):
-    x = np.asarray(x, float)
-    return np.where(x > 0, np.log10(np.where(x > 0, x, 1.0)), np.nan)
+    x = floats(x)
+    return np.log10(np.where((x > 0) & np.isfinite(x), x, np.nan))
 
 
 def sfr_fuv(flux_nmgy, z_dist, allowance_dex=0.0):
@@ -137,9 +161,9 @@ def sfr_w3(flux_w3, z_dist, flux_w1=None, old_w3_per_w1=OLD_W3_PER_W1):
 
     With flux_w1 the old-star W3 (old_w3_per_w1 x W1) is removed first; it is still an upper bound.
     """
-    f = np.asarray(flux_w3, float)
+    f = floats(flux_w3)
     if flux_w1 is not None:
-        f = np.clip(f - old_w3_per_w1 * np.asarray(flux_w1, float), 0, None)
+        f = np.clip(f - old_w3_per_w1 * floats(flux_w1), 0, None)
     return 0.889 * _log(nu_l_nu(f, z_dist, 12.08) * 1e-7 / LSUN_W) - 7.76
 
 
@@ -148,9 +172,9 @@ def sfr_halpha(flux_1e17, z_dist, balmer=None):
     with Case B 2.86 and CCM89 k(Ha) 2.535, k(Hb) 3.609, E(B-V) clipped at 0; a missing ratio
     then gives nan.  Only for BPT star-forming spectra.  A fibre sees only the fibre.
     From a fitted spectrum use hostspec.sfr_halpha, which also propagates the error."""
-    L = 4 * np.pi * (COSMO.luminosity_mpc(np.asarray(z_dist, float)) * 3.0857e24) ** 2 * np.asarray(flux_1e17, float) * 1e-17
+    L = 4 * np.pi * (COSMO.luminosity_mpc(floats(z_dist)) * 3.0857e24) ** 2 * floats(flux_1e17) * 1e-17
     if balmer is not None:
-        ebv = 2.5 / (3.609 - 2.535) * _log(np.asarray(balmer, float) / 2.86)
+        ebv = 2.5 / (3.609 - 2.535) * _log(floats(balmer) / 2.86)
         L = L * 10 ** (0.4 * 2.535 * np.clip(ebv, 0, None))
     return _log(L) - 41.27
 
@@ -159,22 +183,26 @@ def sfr_halpha(flux_1e17, z_dist, balmer=None):
 def is_disc(type_, sersic, q, shape_r, min_r_arcsec=0.5):
     """Disc host: Tractor EXP, or SER with n < 2.5, and 0.15 <= b/a <= 1; require
     shape_r > 0.5" yourself where the seeing matters."""
-    t = np.char.strip(np.asarray(type_, dtype=str))
-    n, q, r = (np.asarray(v, float) for v in (sersic, q, shape_r))
+    t = strings(type_)
+    n, q, r = (floats(v) for v in (sersic, q, shape_r))
     res = np.isfinite(q) & (q >= 0.15) & (q <= 1.0) & np.isfinite(r) & (r > min_r_arcsec)
-    return res & ((t == "EXP") | ((t == "SER") & (n < 2.5)))
+    return res & ((t == "EXP") | ((t == "SER") & (n > 0) & (n < 2.5)))
 
 
 def tilt(q):
     """Inclination term ln(0.8 / q) / ln(0.8 / 0.3): 0 at b/a 0.8, 1 at 0.3."""
-    return np.log(0.8 / np.asarray(q, float)) / np.log(0.8 / 0.3)
+    q = floats(q)
+    return np.log(0.8 / np.where((q > 0) & (q <= 1), q, np.nan)) / np.log(0.8 / 0.3)
 
 
 def inclination(q, q0=0.2):
     """(i in degrees, sec i) for a thin disc of intrinsic axis ratio q0 (Hubble 1926).  i is 90 for q <= q0; sec i is capped at 5
     (i above 78.5 deg).  Meaningful for discs only: a round elliptical is not face-on."""
-    q = np.asarray(q, float)
-    cosi = np.sqrt((np.clip(q, q0, 1.0) ** 2 - q0 ** 2) / (1 - q0 ** 2))
+    q = floats(q)
+    if not 0 <= q0 < 1:
+        raise ValueError("intrinsic axis ratio q0 must be in [0, 1)")
+    q = np.where((q > 0) & (q <= 1), q, np.nan)
+    cosi = np.sqrt((np.maximum(q, q0) ** 2 - q0 ** 2) / (1 - q0 ** 2))
     return np.degrees(np.arccos(cosi)), 1 / np.maximum(cosi, 0.2)
 
 
@@ -182,7 +210,7 @@ def inclination(q, q0=0.2):
 def size_kpc(shape_r_arcsec, z):
     """Tractor half-light semi-major axis in kpc at the redshift you give.  Recompute it whenever the redshift changes:
     a stored kpc column went stale by up to 98 % once."""
-    return np.asarray(shape_r_arcsec, float) * COSMO.kpc_per_arcsec(z)
+    return floats(shape_r_arcsec) * COSMO.kpc_per_arcsec(z)
 
 
 def density(logm, re_kpc, q=None):
@@ -191,7 +219,7 @@ def density(logm, re_kpc, q=None):
 
     re_kpc is the semi-major axis (size_kpc, sn_position) and q the axis ratio b/a.  Without q the galaxy is taken as round, so
     logS then needs the circularised R_e: with the semi-major axis it is too low by -log10(q), 0.3 dex at b/a 0.5."""
-    m, lr = np.asarray(logm, float), np.log10(np.asarray(re_kpc, float))
+    m, lr = floats(logm), _log(re_kpc)
     lq = 0.0 if q is None else _log_q(q)
     out = {"X": m - lr, "logS": m - 2 * lr - lq - np.log10(2 * np.pi)}
     if q is not None:
@@ -201,18 +229,24 @@ def density(logm, re_kpc, q=None):
 
 def _log_q(q):
     """log10 b/a; nan outside (0, 1]."""
-    q = np.asarray(q, float)
+    q = floats(q)
     return np.log10(np.where((q > 0) & (q <= 1), q, np.nan))
+
+
+def _index(n, lo, hi):
+    n = floats(n)
+    return np.where(np.isfinite(n) & (n > 0), np.clip(n, lo, hi), np.nan)
 
 
 def sigma1(logm, re_kpc, n, q):
     """log Sigma_1 (Msun/kpc^2): stellar mass inside 1 kpc / (pi kpc^2) for a Sersic profile with constant M/L and the
     circularised R_e; n clipped to [0.3, 6.5], exact b_n."""
-    n = np.clip(np.asarray(n, float), 0.3, 6.5)
-    qq = np.asarray(q, float)
-    rc = np.asarray(re_kpc, float) * np.sqrt(np.where((qq > 0) & (qq <= 1), qq, np.nan))
+    n = _index(n, 0.3, 6.5)
+    qq = floats(q)
+    re = floats(re_kpc)
+    rc = np.where(re > 0, re, np.nan) * np.sqrt(np.where((qq > 0) & (qq <= 1), qq, np.nan))
     f1 = gammainc(2 * n, gammaincinv(2 * n, 0.5) * (1.0 / rc) ** (1.0 / n))
-    return np.asarray(logm, float) + _log(f1) - np.log10(np.pi)
+    return floats(logm) + _log(f1) - np.log10(np.pi)
 
 
 def sersic_density(logm, re_kpc, n, r_kpc, q=1.0):
@@ -221,19 +255,31 @@ def sersic_density(logm, re_kpc, n, r_kpc, q=1.0):
     it measures the stars under the supernova.
     q is the axis ratio b/a of the isophotes, for semi-major radii.  The default 1 is right for a round galaxy, or when R_e and r
     are circularised; with semi-major radii it leaves out -log10(q), 0.5 dex at b/a 0.3."""
-    M, Re, r = 10 ** np.asarray(logm, float), np.asarray(re_kpc, float), np.asarray(r_kpc, float)
-    n = np.clip(np.asarray(n, float), 0.6, 8.0)
+    m, Re, r = floats(logm), floats(re_kpc), floats(r_kpc)
+    Re = np.where((Re > 0) & np.isfinite(Re), Re, np.nan)
+    r = np.where((r >= 0) & np.isfinite(r), r, np.nan)
+    n = _index(n, 0.6, 8.0)
     b = 2 * n - 1 / 3 + 0.009876 / n
-    return np.log10(M * b ** (2 * n) / (2 * np.pi * n * Re ** 2 * gamma(2 * n))) - b * (r / Re) ** (1 / n) / np.log(10) - _log_q(q)
+    return m + np.log10(b ** (2 * n) / (2 * np.pi * n * Re ** 2 * gamma(2 * n))) - b * (r / Re) ** (1 / n) / np.log(10) - _log_q(q)
 
 
 def mass_trend_residual(y, logm, degree=2, weights=None, pivot=10.0):
     """Residual of y about a polynomial in (log M - pivot): degree 2 and pivot 10 make a quadratic mass control.
-    Returns (residual, coef).
+    Returns (residual, coef). Only finite positive weights enter the fit. Predict at all finite masses.
     A residual at fixed mass is only as good as the mass: propagate the mass error before reading a slope."""
-    y, x = np.asarray(y, float), np.asarray(logm, float) - pivot
+    y, x = column(y), column(logm) - pivot
+    if y.ndim != 1 or y.shape != x.shape:
+        raise ValueError("give one measurement and one mass per host")
     ok = np.isfinite(y) & np.isfinite(x)
-    w = None if weights is None else np.sqrt(np.asarray(weights, float)[ok])
+    w = None
+    if weights is not None:
+        weights = np.broadcast_to(column(weights), x.shape)
+        if np.any(weights < 0):
+            raise ValueError("negative mass control weights")
+        ok &= np.isfinite(weights) & (weights > 0)
+        w = np.sqrt(weights[ok])
+    if np.unique(x[ok]).size <= degree:
+        raise ValueError("a degree-d mass control needs at least d+1 distinct masses with positive weights")
     c = np.polyfit(x[ok], y[ok], degree, w=w)
     return y - np.polyval(c, x), c
 
@@ -241,8 +287,9 @@ def mass_trend_residual(y, logm, degree=2, weights=None, pivot=10.0):
 # ------------------------------------------------------------------ the supernova inside its host
 def light_fraction(d, n):
     """Share of a Sersic-n profile's projected light inside d half-light radii (elliptical), exact b_n, n in [0.5, 6]."""
-    n = np.clip(np.asarray(n, float), 0.5, 6.0)
-    return gammainc(2 * n, gammaincinv(2 * n, 0.5) * np.clip(np.asarray(d, float), 0, None) ** (1 / n))
+    n = _index(n, 0.5, 6.0)
+    d = floats(d)
+    return gammainc(2 * n, gammaincinv(2 * n, 0.5) * np.where(d >= 0, d, np.nan) ** (1 / n))
 
 
 def escape_terms(logm, re_kpc, n, d_dlr):
@@ -252,7 +299,7 @@ def escape_terms(logm, re_kpc, n, d_dlr):
     d_dlr is that radius in units of the SAME re_kpc, as in sn_position.  A d_DLR with a floor on the size gives a v_SN that is too
     high (136 instead of 86 km/s for log M 9.5, R_e 0.2", z 0.1, 2" away)."""
     v = escape_speed(logm, re_kpc, n, d_dlr)
-    h = escape_speed(logm, re_kpc, n, np.ones_like(np.asarray(d_dlr, float)))
+    h = escape_speed(logm, re_kpc, n, np.ones_like(floats(d_dlr)))
     return v, h, v - h
 
 
@@ -263,7 +310,7 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
     Returns a DataFrame: sep_arcsec, sep_kpc, d_dlr (separation over the fitted half-light ellipse radius toward the SN; no floor
     on the size), re_kpc, r_sn_kpc = d_DLR R_e (semi-major axis of the ellipse through the SN: the radius in the disc plane, no
     3-D deprojection; no size enters it, and it is never below sep_kpc), q, measured (ellipse
-    fitted), angle_major (0 = along the major axis, 90 = minor; nan unless measured), angle_plane (in the
+    fitted), angle_major (0 = along the major axis, 90 = minor; nan unless measured and off-centre), angle_plane (in the
     disc plane, tan = tan(angle)/q; meaningful for discs), n, light_inside (light_fraction at d_DLR) and, with logm,
     v_sn, v_re, dv.  Everything in kpc or km/s is nan where z <= 0.  With n_mc > 0 adds *_err columns (SD over draws of SN
     position, log R_e and e1/e2).  Defaults for the errors are zero; sigma(log R_e) is 0.075 dex against Euclid at z < 0.1, and Tractor's ivar is
@@ -272,10 +319,16 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
     PSF and DUP hosts get nan here; hosts.dlr_vote floors them at 0.5" instead.  A catalogued R_e below 0.5" is itself uncertain:
     r_sn_kpc does not use it and v_sn hardly depends on it well outside the galaxy, but v_re does.
     """
-    dx, dy = offsets(np.asarray(sn_ra, float), np.asarray(sn_dec, float), host_ra, host_dec)
-    t = np.char.strip(np.atleast_1d(np.asarray(type_, dtype=str)))
-    num = [np.atleast_1d(np.asarray(v, float)) for v in (dx, dy, z, shape_r, e1, e2, sersic)]
-    shape = np.broadcast_shapes(t.shape, *(v.shape for v in num))
+    dx, dy = offsets(*map(column, (sn_ra, sn_dec, host_ra, host_dec)))
+    t = np.atleast_1d(strings(type_))
+    if t.ndim == 2 and t.shape[1] == 1:
+        t = t[:, 0]
+    if logm is not None:
+        logm = column(logm)
+    num = [np.atleast_1d(column(v)) for v in (dx, dy, z, shape_r, e1, e2, sersic)]
+    shape = np.broadcast_shapes(t.shape, *(v.shape for v in num), np.shape(logm))
+    if len(shape) != 1:
+        raise ValueError("sn_position needs scalar or single-column inputs")
     dx, dy, z, r, a1, a2, s = (np.array(np.broadcast_to(v, shape), float) for v in num)
     t = np.broadcast_to(t, shape)
     n = np.where(t == "DEV", 4.0, np.where(np.isin(t, ["EXP", "REX", "PSF"]) | ~(s > 0), 1.0, s))     # = measure.sersic_index
@@ -283,11 +336,11 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
 
     def one(dx, dy, r, a1, a2):
         q, pa, meas = tractor_ellipse(t, r, a1, a2)[1:]
-        good = np.isfinite(r) & (r > 0) & ~np.isin(t, ["PSF", "DUP", ""])
+        good = np.isfinite(r) & (r > 0) & np.isin(t, ["EXP", "DEV", "SER", "REX"])
         arc = np.where(good, ellipse_radius(dx, dy, 1.0, q, pa), np.nan)       # semi-major axis of the ellipse through the SN, arcsec
         ux, uy = np.sin(pa), np.cos(pa)
         u, v = dx * ux + dy * uy, -dx * uy + dy * ux
-        ang = np.where(meas, np.degrees(np.arctan2(np.abs(v), np.abs(u))), np.nan)
+        ang = np.where(meas & ((dx != 0) | (dy != 0)), np.degrees(np.arctan2(np.abs(v), np.abs(u))), np.nan)
         plane = np.degrees(np.arctan(np.tan(np.radians(ang)) / np.where(meas, q, np.nan)))
         return arc, q, meas, ang, plane
     arc, q, meas, ang, plane = one(dx, dy, r, a1, a2)
@@ -308,8 +361,10 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
 def _mc_errors(out, rng, one, dx, dy, r, a1, a2, kpa, n, logm, sp, sr, se, n_mc):
     with np.errstate(all="ignore"):
         sh = (n_mc,) + dx.shape
+        # An ellipse aligned with an axis has a zero *measured* component, not a zero error.
+        # tractor_ellipse already keeps REX and other fixed round models round.
         arc, _, _, A, _ = one(dx + rng.normal(0, sp, sh), dy + rng.normal(0, sp, sh), r * 10 ** (dr := rng.normal(0, sr, sh)),
-                            a1 + rng.normal(0, se, sh) * (a1 != 0), a2 + rng.normal(0, se, sh) * (a2 != 0))
+                              a1 + rng.normal(0, se, sh), a2 + rng.normal(0, se, sh))
         D, R = arc / (r * 10 ** dr), r * 10 ** dr * kpa
         cols = [("d_dlr", D), ("r_sn_kpc", arc * kpa), ("angle_major", A), ("light_inside", light_fraction(D, n))]
         if logm is not None:

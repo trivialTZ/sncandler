@@ -48,6 +48,73 @@ class Merge(unittest.TestCase):
         np.testing.assert_allclose(s, [.5, np.nan, np.nan], atol=1e-6)
 
 
+    def test_missing_coordinates_and_survey_are_not_evidence(self):
+        t = table(["101", "101", "a", "b"], [10, 90, -999, -999], [0, 0, -999, -999], sv=[None] * 4)
+        out, report = S.merge_supernovae(t, survey="sv")
+        self.assertEqual(report["supernovae"], 4)
+        np.testing.assert_array_equal(S.crossmatch(t, t)[0], [0, 1, -1, -1])
+        self.assertEqual(list(out.name), list(t.name))
+        with self.assertRaisesRegex(ValueError, "radius"):
+            S.crossmatch(t, t, radius=-1)
+        with self.assertRaisesRegex(ValueError, "radius"):
+            S.merge_supernovae(t, radius=-1)
+        with self.assertRaisesRegex(ValueError, "sn_id"):
+            S.merge_supernovae(t.assign(sn_id="original"))
+
+    def test_name_column_as_string_and_fits_bytes(self):
+        t = table([b"SN 2011fe ", "2011fe", b"N/A", b"N/A"], [np.nan] * 4)
+        out, _ = S.merge_supernovae(t, names="name")
+        self.assertEqual(list(out.sn_id), [0, 0, 1, 2])
+
+
+class ValidationGroups(unittest.TestCase):
+    def test_large_and_missing_identifiers(self):
+        i = 2 ** 60
+        for v in (pd.Series([i, i + 1, pd.NA], dtype="Int64"), [i, i + 1, np.nan]):
+            with self.assertWarns(UserWarning):
+                h = S.host_key(v)
+            self.assertEqual(list(h[:2]), [str(i), str(i + 1)])
+        with self.assertWarns(UserWarning):
+            h = S.host_key(["~no id, row 1", None, b"galaxy  ", "galaxy"])
+        self.assertNotEqual(h[0], h[1])
+        self.assertEqual(h[2], h[3])
+
+    def test_components_keep_both_duplicates_and_siblings_together(self):
+        # One SN in two releases, two different host assignments and a missing one.
+        sn = [0, 0, 1, 2, 2, 3, None, None]
+        host = ["a", "b", "a", "b", None, "c", None, None]
+        with self.assertWarns(UserWarning):
+            g = S.validation_groups(sn, host)
+        self.assertEqual(len(set(g)), 4)
+        self.assertEqual(len(set(g[:5])), 1)
+        self.assertEqual(len(set(S.host_folds(g, n_folds=4))), 4)
+        with self.assertRaises(ValueError):
+            S.validation_groups(sn, host[:3])
+        for f in (0, 1, 2.5, -2):
+            with self.assertRaisesRegex(ValueError, "n_folds"):
+                S.host_folds(g, n_folds=f)
+        with self.assertRaisesRegex(ValueError, "at least two"):
+            S.host_folds(["a"] * 10)
+
+    def test_matching_numeric_ids_across_inputs(self):
+        identifiers = [1, 1., 2, np.float32(2), 3, "001", "002"]
+        np.testing.assert_array_equal(S.host_key(identifiers), ["1", "1", "2", "2", "3", "001", "002"])
+        g = S.validation_groups(identifiers, ["a", "b", "c", "d", "a", "x", "y"])
+        assert g[0] == g[1] == g[4] and g[2] == g[3] and len(set(g)) == 4
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            k = S.host_key([0] * 7 + [1], zero_is_missing=False)
+            np.testing.assert_array_equal(S.host_key(k), k)
+            assert len(set(S.host_folds(k, 2)[:7])) == 1
+
+    def test_known_zero_convention(self):
+        g = S.validation_groups(np.arange(8), [0] * 7 + [1], zero_is_missing=False)
+        self.assertEqual(len(set(g)), 2)
+        with self.assertWarns(UserWarning):
+            g = S.validation_groups(np.arange(4), ["0", "0", "a", "a"], zero_is_missing=True)
+        self.assertEqual(len(set(g)), 3)
+
+
 class Hosts(unittest.TestCase):
     def test_missing_ids_are_hosts_of_their_own(self):
         h = np.r_[np.arange(100.0), np.full(100, np.nan)]
@@ -91,6 +158,18 @@ class Hosts(unittest.TestCase):
     def test_floats(self):
         for v in ([1.0, None], pd.Series([1, pd.NA], dtype="Int64"), np.ma.masked_array([1, 99], mask=[0, 1]), pd.array([1.0, None], "Float64")):
             np.testing.assert_array_equal(S.floats(v), [1.0, np.nan])
+
+    def test_nullable_labels_and_astropy_masks(self):
+        from astropy.utils.masked import Masked
+        for dtype in ("string", "Int64"):
+            np.testing.assert_array_equal(S.row_labels(pd.Series([1, 2], dtype=dtype), 2, "survey").astype(str), ["1", "2"])
+            with self.assertRaisesRegex(ValueError, "survey"):
+                S.row_labels(pd.Series([1, pd.NA], dtype=dtype), 2, "survey")
+        v = Masked(np.array([7, 7, 7]), mask=[0, 1, 0])
+        np.testing.assert_array_equal(S.floats(v), [7., np.nan, 7.])
+        with self.assertWarns(UserWarning):
+            self.assertEqual(len(set(S.host_key(v))), 2)
+        self.assertEqual(len(set(S.validation_groups(v, ["a", "b", "c"]))), 2)
 
 
 if __name__ == "__main__":

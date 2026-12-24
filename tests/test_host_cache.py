@@ -139,6 +139,28 @@ def test_refresh_reaches_lookup_workers_mirrors_and_host_centre(tmp_path):
         assert Q.fetch(url) == b"3"
 
 
+def test_two_threads_can_finish_the_same_reply_without_losing_one(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from threading import Barrier
+
+    barrier, replace = Barrier(2, timeout=5), Path.replace
+
+    def same_time(path, destination):
+        barrier.wait()
+        return replace(path, destination)
+
+    monkeypatch.setattr(Q, "cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(Q, "_turn", lambda *args: None)
+    monkeypatch.setattr(Q, "_read", lambda *args: b"SYNTHETIC reply")
+    monkeypatch.setattr(Q, "_down", {})
+    monkeypatch.setattr(Path, "replace", same_time)
+    url = "https://synthetic.invalid/catalogue"
+    with ThreadPoolExecutor(2) as pool:
+        replies = list(pool.map(lambda _: Q.fetch(url, tries=1, refresh=True), range(2)))
+    assert replies == [b"SYNTHETIC reply"] * 2 and Q.fetch(url) == replies[0]
+
+
 def test_cli_forwards_refresh_and_row_errors(tmp_path):
     src, out = tmp_path / "synthetic.csv", tmp_path / "cards"
     src.write_text("name,ra,dec,z,z_err\nA,150,4,.05,.001\nB,151,4,.06,\n")

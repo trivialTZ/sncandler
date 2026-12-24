@@ -41,6 +41,53 @@ def test_dust_map_one_value_per_position(tmp_path):
     dec = np.array([-60.0, 0.0, 60.0])
     np.testing.assert_allclose(get(40.0, dec, scale="sfd"), [hand(40.0, d) for d in dec])
     np.testing.assert_allclose(get(RA, 5.0, scale="sfd"), [hand(a, 5.0) for a in RA])
+    grid = np.array([[hand(a, d) for a in RA] for d in DEC])
+    np.testing.assert_allclose(get(RA, DEC[:, None], scale="sfd"), grid)
+
+
+def test_icrs_apex_and_grids():
+    from astropy.coordinates import SkyCoord
+    ref = SkyCoord(RA, DEC[:, None], unit="deg").galactic
+    l, b = F.galactic(RA, DEC[:, None])
+    np.testing.assert_allclose(l, ref.l.deg, rtol=0., atol=2.e-5)
+    np.testing.assert_allclose(b, ref.b.deg, rtol=0., atol=2.e-5)
+    z = np.linspace(.01, .1, 9).reshape(3, 3)
+    cmb = F.zcmb(z, RA, DEC[:, None])
+    np.testing.assert_allclose(F.zhel(cmb, RA, DEC[:, None]), z, atol=5.e-16)
+    assert np.isnan(F.zcmb(.05, [12, 15], [91, -999])).all()
+    assert np.isnan(F.zcmb(np.ma.array([.05, .03], mask=[1, 0]), 10., 3.)[0])
+
+
+def test_offsets_across_poles_and_ra_wrap():
+    from astropy.coordinates import SkyCoord
+    ra0 = [0., 10., 359.99, 14., 93., 180.]
+    dec0 = [89.9999, -89.999, 80., 1., 89.5, -87.]
+    ra = [180., 100., .01, 14., 48., 120.]
+    dec = [89.9999, -89.999, 80., 1., 84., 82.]
+    p, centre = SkyCoord(ra, dec, unit="deg"), SkyCoord(ra0, dec0, unit="deg")
+    sep, pa = centre.separation(p).arcsec, centre.position_angle(p).rad
+    np.testing.assert_allclose(sky.separation(ra, dec, ra0, dec0), sep, atol=1.e-8)
+    np.testing.assert_allclose(sky.offsets(ra, dec, ra0, dec0), [sep*np.sin(pa), sep*np.cos(pa)], atol=1.e-8)
+    np.testing.assert_array_equal(sky.unit_vectors([0, 360], [56, 56])[0], sky.unit_vectors(0, 56)[0])
+    np.testing.assert_array_equal(sky.unit_vectors(360, 56)[0], sky.unit_vectors(0, 56)[0])
+    assert np.isnan(sky.separation(1, -999, 1, 0))
+
+
+def test_distances_distinguish_blueshift_and_bad_distance():
+    from astropy.cosmology import FlatLambdaCDM
+    zdist = np.array([.001, .0108, .0543, .405, 1.94, 3.])
+    zhel = zdist - .002
+    cosmo = FlatLambdaCDM(70., .3)
+    ref = cosmo.distmod(zdist).value + 5*np.log10((1 + zhel)/(1 + zdist))
+    np.testing.assert_allclose(sky.COSMO.mu(zdist, zhel), ref, atol=2.e-6, rtol=0.)
+    with np.errstate(all="raise"):
+        assert np.isnan(sky.COSMO.mu([-99, -.0003, 0., 5.2])).all()
+        assert np.isnan(sky.COSMO.mu(.01, -99))
+        assert np.isnan(sky.COSMO.comoving_mpc(-99.))
+        assert np.isnan(sky.COSMO.mu(np.ma.array([.05], mask=[1]))[0])
+        assert np.isnan(F.sigma_mu_from_velocity([-.0004, 0., np.nan])).all()
+    with pytest.raises(ValueError, match="non-negative"):
+        F.sigma_mu_from_velocity(.04, -100.)
 
 
 def test_missing_redshift_has_no_scale():

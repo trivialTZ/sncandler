@@ -5,6 +5,22 @@ from sncandler.dust_transport import screen_coordinates,intrinsic_limit,level_in
 
 
 class Tests(unittest.TestCase):
+    def test_no_cross_noise_for_an_exact_color(self):
+        from sncandler.dust_transport import gaussian_color_tilt
+        with self.assertRaises(ValueError):
+            gaussian_color_tilt(.1,.02,0.,.01,10.)
+
+    def test_common_color_within_each_draw(self):
+        # Equal numbers of draws and groups used to hide a swap of the axes.
+        y=np.array([[.1,.2],[.3,.7],[.2,.5]])
+        c=np.array([[.05,.01],[.2,.14],[.1,.1]])
+        for n in (2,3):
+            q=intrinsic_limit(y[:n],c[:n],2.,4.)
+            result=level_interval(y[:n],c[:n],q,2.,4.)
+            expected=[level_interval(y[i],c[i],v,2.,4.) for i,v in enumerate(q)]
+            np.testing.assert_allclose(result,expected)
+            np.testing.assert_allclose(result[...,0].max(1),result[...,1].min(1))
+
     def test_example_exact_mixed(self):
         rng=np.random.default_rng(18331)
         N=700

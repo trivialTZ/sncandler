@@ -34,6 +34,35 @@ def both(sn, z, votes, cands, cat, specz=None, **kw):
 
 
 class NearbyReview(unittest.TestCase):
+    def test_excluding_leda_prevents_nearby_rescue(self):
+        cat = big([dict(name="G", ra=150., dec=0., a_arcsec=20., z=.02, z_kind="spec")])
+        d = H.decide_nearby(150., 0., .02, [], big=cat, exclude=["LEDA"])
+        self.assertIsNone(d.host)
+
+    def test_a_glade_holdout_also_removes_its_leda_redshift(self):
+        cat = big([dict(name="G", ra=150., dec=0., a_arcsec=20., z=.02, z_kind="spec", z_src="GLADE+")])
+        d = H.decide_nearby(150., 0., .02, [], big=cat, exclude=["GLADE"])
+        self.assertEqual(d.host.name, "G")
+        self.assertTrue(np.isnan(d.host.zspec))
+        self.assertEqual(cat.z_kind.iat[0], "spec")
+
+    def test_nearby_spectra_use_the_final_image_centre_in_keep_and_rescue(self):
+        cat = big([dict(name="G", ra=150., dec=0., a_arcsec=20., z=.02, z_kind="spec", z_src="2MRS")])
+        for off in (0., 7.):
+            ls = pd.DataFrame([dict(ra=150.+off*A, dec=0., type="EXP", shape_r=1., shape_e1=0., shape_e2=0., flux_r=100.)])
+            d = Q.decide_tables(150., 0., .02, dict(ls=ls, leda=cat))
+            self.assertEqual(d.host.ra, 150.+off*A)
+            self.assertEqual(d.evidence["spec"], "yes" if off == 0 else "none")
+            self.assertEqual(np.isfinite(d.host.zspec), off == 0)
+
+    def test_nearby_spectra_are_checked_even_when_the_image_vote_is_kept(self):
+        cat = big([dict(name="G", ra=150., dec=0., a_arcsec=20., z=.14, z_kind="spec", z_src="2MRS")])
+        ls = pd.DataFrame([dict(ra=150., dec=0., type="EXP", shape_r=1., shape_e1=0., shape_e2=0., flux_r=100.)])
+        for spec in (None, pd.DataFrame([dict(ra=150., dec=0., z=.02)])):
+            d = Q.decide_tables(150., 0., .02, dict(ls=ls, leda=cat, desi=spec))
+            self.assertIn("z_inconsistent" if spec is None else "discordant_spectra", d.review_flags)
+            self.assertTrue(np.isnan(d.p_host))
+
     def test_knot_inside_the_d25_ellipse_is_folded(self):
         c = tractor([dict(ra=150.0, dec=0.0, shape_r=20.0, flux_r=1e4), dict(ra=150.0 + 50 * A, dec=0.0, type="REX", shape_r=0.6, flux_r=20.0)])
         sn = (150.0 + 50.3 * A, 0.0)
@@ -76,8 +105,14 @@ class NearbyReview(unittest.TestCase):
         c = tractor([dict(ra=150.0, dec=0.0, shape_r=20.0, flux_r=1e4), dict(ra=150.0 + 30 * A, dec=0.0, type="REX", shape_r=0.6, flux_r=20.0)])
         sn = (150.0 + 30.2 * A, 0.0)
         v, _ = H.dlr_vote(*sn, c, 0.01)
+        # Without the catalogue spectrum the image rule promotes the bright galaxy.
         old, new = both(sn, 0.01, [v], [c], big([dict(name="BG", ra=150.0, dec=0.0, a_arcsec=60.0, z=0.05, z_kind="spec")]))
-        self.assertEqual((new.host.ra, new.klass, new.score), (old.host.ra, old.klass, old.score))
+        self.assertEqual(old.host.ra, 150.)
+        self.assertEqual(new.host.ra, 150.+30*A)
+        # Supplying the same spectrum directly must rule out the same background galaxy.
+        spec = H.SpecZ(pd.DataFrame([dict(ra=150., dec=0., z=.05, src="2MRS")]))
+        direct = H.decide(*sn, .01, [v], [c], spec, z_err=.001, tried={"CAT"})
+        self.assertEqual((new.host.ra, new.klass, new.score), (direct.host.ra, direct.klass, direct.score))
 
     def test_no_vote_left_names_the_catalogued_galaxy(self):
         sn = (150.0 + 20 * A, 0.0)
@@ -124,6 +159,21 @@ class NearbyReview(unittest.TestCase):
 
 
 class NearbyCatalogue(unittest.TestCase):
+    def test_duplicate_entries_for_a_centre_are_not_rival_galaxies(self):
+        rows = pd.DataFrame(dict(ra=150., dec=0., name=["small", "large"], a_arcsec=[20., 30.], z=-99.))
+        b = H.catalogued(150.+A, 0., .01, rows)
+        self.assertEqual(b.name.tolist(), ["large"])
+        self.assertEqual(b.zstate.tolist(), ["none"])
+        self.assertTrue(np.isnan(b.zspec[0]))
+        d = H.decide_nearby(150.+A, 0., .01, [], big=rows)
+        self.assertIsNone(d.runner_up)
+        self.assertNotIn("same redshift", d.row()["reasons"])
+
+    def test_a_blueshift_is_not_a_distance(self):
+        b = H.catalogued(150.+A, 0., -.001, pd.DataFrame([dict(ra=150., dec=0., a_arcsec=30., z=-.001)]))
+        self.assertEqual(b.zstate[0], "consistent")
+        self.assertTrue(np.isnan(b.kpc[0]))
+
     def test_sizes_and_redshifts_are_joined(self):
         leda = pd.DataFrame(dict(PGC=[54809, 54817, 1018861, 99], OType="G", logD25=[1.21, 1.25, 0.64, np.nan], logR25=[0.2, 0.55, 0.13, 0.1],
                                  PA=[120.0, np.nan, 58.0, 0.0], ANames=["NGC5917 MCG-1-39-002", "MCG-1-39-003", "", "X"],

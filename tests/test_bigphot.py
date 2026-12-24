@@ -21,6 +21,29 @@ def disc(n=401, ps=1.0, h=15.0, q=0.5, pa_deg=30.0, total=1e4, sky_level=0.3, gr
 
 
 class SyntheticDisc(unittest.TestCase):
+    def test_mirror_fill_and_partial_annulus_remove_the_same_sky_plane(self):
+        """SYNTHETIC: missing western pixels sample the sky unevenly and mirror light from the east."""
+        yy, xx = np.mgrid[-120:121, -120:121]
+        R, th = np.hypot(xx, yy), np.arctan2(yy, xx)
+        obj = 10 * np.exp(-R / 6)
+        cov = xx >= -30
+        for tilt in (-.02, 0., .02):
+            im = obj + 10 + tilt * xx + np.random.default_rng(127).normal(0, .01, R.shape)
+            sk = BP.sky_level(im, cov, R, 80, 110, th)
+            self.assertAlmostEqual(sk["level"], 10., delta=.001)
+            m = BP.measure_band(im, cov, np.zeros_like(cov), R, sk, 1., 30., 80., centre=(120., 120.))
+            f = BP.flux_at(m, 60.)
+            self.assertAlmostEqual(f["flux"], obj[R < 60].sum(), delta=10.)
+            self.assertGreater(f["nodata_frac"], .15)
+
+    def test_too_few_sky_sectors_after_outlier_removal(self):
+        yy, xx = np.mgrid[-60:61, -60:61]
+        R, th = np.hypot(xx, yy), np.arctan2(yy, xx)
+        sec = np.floor((th % (2*np.pi)) * 16 / (2*np.pi))
+        im = np.random.default_rng(2).normal(1., .01, R.shape)
+        im[(sec == 2) & (xx % 3 == 0)] += 10.
+        self.assertIsNone(BP.sky_level(im, sec < 6, R, 35., 55., th))
+
     def measure(self, img, R, TH, mask, a25=60.0, ps=1.0):
         cov = np.ones_like(img, bool)
         sk = BP.sky_level(img, cov & ~mask, R, BP.SKY_IN * a25, 0.98 * 200, TH)
@@ -93,6 +116,16 @@ class SyntheticDisc(unittest.TestCase):
         self.assertTrue(sk["sparse"])
         self.assertLess(abs(sk["level"] - 0.15), 0.02)                                # a median would give 0
 
+    def test_a_blank_tile_is_not_a_perfect_noise_estimate(self):
+        yy, xx = np.mgrid[-40:41, -40:41]
+        img = np.zeros_like(xx, dtype=float)
+        self.assertIsNone(BP.sky_level(img, np.ones_like(img, bool), np.hypot(xx, yy), 20, 39, np.arctan2(yy, xx)))
+        # A very short exposure has real single photons. Clipping them all would turn it into the case above.
+        img = np.random.default_rng(21).poisson(0.02, xx.shape)
+        sk = BP.sky_level(img, np.ones_like(img, bool), np.hypot(xx, yy), 20, 39, np.arctan2(yy, xx))
+        self.assertIsNotNone(sk)
+        self.assertAlmostEqual(sk["pix_sd"], np.sqrt(0.02), delta=0.03)
+
     def test_extent_and_tail(self):
         img, R, TH, dx, dy, truth = disc(seed=5)
         fa, m = self.measure(img, R, TH, np.zeros_like(img, bool))
@@ -102,6 +135,29 @@ class SyntheticDisc(unittest.TestCase):
 
 
 class Catalogues(unittest.TestCase):
+    def test_fallback_shapes_and_realistic_missing_codes(self):
+        sga = pd.DataFrame([dict(galaxy="SYNTHETIC", pgc=1, ra=20., dec=0., d25_leda=2., ba=-99., ba_leda=.55,
+                                 pa=-99., pa_leda=70., d26=2.1, r_sma50=12., r_cog_params_mtot=13., group_name="")])
+        s4 = pd.DataFrame([dict(object="SECOND", ra=20.02, dec=0., logd25=1, logr25=1, pa=45)])
+        with mock.patch.object(BP, "sga2020", return_value=sga), mock.patch.object(BP, "sga_parent", side_effect=query.SourceDown("offline")), \
+                mock.patch.object(query, "nearby_galaxies", return_value=pd.DataFrame()), mock.patch.object(BP, "s4g", return_value=s4):
+            c = BP.candidates(20., 0., deep=True)
+        self.assertEqual(c.name.tolist(), ["SYNTHETIC", "SECOND"])
+        np.testing.assert_allclose(c.a25, [60., 30.])
+        np.testing.assert_allclose(c.q, [.55, .1])
+        np.testing.assert_allclose(c.pa_deg, [70., 45.])
+        self.assertTrue(c.attrs["down"])
+
+    def test_absence_and_outage_differ(self):
+        with mock.patch.object(BP, "sga2020", side_effect=query.SourceDown("offline")), \
+                mock.patch.object(BP, "sga_parent", side_effect=query.SourceDown("offline")), \
+                mock.patch.object(query, "nearby_galaxies", side_effect=query.SourceDown("offline")), \
+                mock.patch.object(BP, "s4g", return_value=pd.DataFrame()) as s4g:
+            self.assertEqual(len(BP.candidates(20., 0.)), 0)
+            s4g.side_effect = query.SourceDown("offline")
+            with self.assertRaises(query.SourceDown):
+                BP.candidates(20., 0.)
+
     def cands(self):
         """SYNTHETIC pair like NGC 5194 / 5195 and a background galaxy."""
         return pd.DataFrame({"name": ["BIG", "COMP", "BG"], "pgc": [1, 2, 3], "ra": [202.4696, 202.4983, 202.40], "dec": [47.1952, 47.2661, 47.10],
@@ -136,6 +192,15 @@ class Catalogues(unittest.TestCase):
 
 
 class Distances(unittest.TestCase):
+    def test_invalid_catalogue_distance_errors_are_not_precise_measurements(self):
+        """SYNTHETIC distance table. Preserve the documented fallback instead of propagating a sentinel."""
+        for error in (0., -99., np.nan, np.inf):
+            cat = pd.DataFrame([dict(pgc_name="SYNTHETIC", dist_mpc=20., e_dist_dex=error)])
+            with mock.patch.object(BP, "z0mgs", return_value=cat):
+                d = BP.distance(0., 0., sources=("z0mgs",))
+            self.assertAlmostEqual(d["mu_err"], .5)
+            self.assertIn("0.1 dex", d["note"])
+
     def test_cf4_offline(self):
         c = BP.cf4(210.8023, 54.3488, pgc=50063)              # M101: Cepheid modulus in Cosmicflows-4
         self.assertEqual(c["kind"], "ladder")
@@ -143,6 +208,41 @@ class Distances(unittest.TestCase):
         d = BP.distance(210.8023, 54.3488, 0.0008, pgc=50063, sources=("cf4",))
         self.assertAlmostEqual(d["mpc"], 10 ** ((29.178 - 25) / 5), places=3)
         self.assertIsNone(BP.cf4(0.0, -89.9, radius=5.0))
+
+    def test_cf4_zero_group_placeholders_are_not_precise_distances(self):
+        """REAL, shipped CF4: group-table zeros must not replace a measured modulus with 10 pc."""
+        t, _ = BP._cf4_table()
+        rows = t[(t.dm_group == 0) & (t.e_dm_group == 0)]
+        self.assertIn(20264, rows.pgc.values)
+        for r in rows.itertuples():
+            d = BP.cf4(r.ra, r.dec, pgc=r.pgc)
+            self.assertNotEqual(d["kind"], "group")
+            self.assertGreater(d["mu_err"], 0)
+            if r.pgc == 20264:
+                self.assertEqual((d["mu"], d["mu_err"]), (30.21, 0.43))
+                self.assertIn("trgb", d["note"].lower())
+
+    def test_explicit_pgc_prevents_a_neighbour_replacing_the_host(self):
+        """Different PGC number at a nearby position: never take M101's distance for that galaxy."""
+        self.assertIsNone(BP.cf4(210.8023, 54.3488, pgc=99999999))
+        # SYNTHETIC z0MGS cone, ordered by angular separation, the second entry is the host.
+        cat = pd.DataFrame(dict(pgc=[1, 2], pgc_name=["near", "host"], dist_mpc=[80, 20], e_dist_dex=0.1,
+                                flux_wise3=[0.9, 0.2], std_flux_wise3=0.03))
+        with mock.patch.object(BP, "z0mgs", return_value=cat):
+            d = BP.distance(0, 0, pgc=2, sources=("z0mgs",))
+            self.assertAlmostEqual(d["mpc"], 20.0)
+            self.assertIsNone(BP.distance(0, 0, pgc=3, sources=("z0mgs",)))
+            meas, used = BP._fallback_z0mgs(HS.missing(["wise_w3"], "not_covered", "SYNTHETIC"),
+                                           dict(ra=0, dec=0, pgc=2, a25=60))
+        self.assertEqual(used, ["wise_w3"])
+        self.assertAlmostEqual(meas[0].flux, 2e5)
+
+    def test_twomass_rows_are_not_in_separation_order(self):
+        """SYNTHETIC unordered IRSA result: the closest source is the second one."""
+        cat = pd.DataFrame(dict(ra=[0.002, 0.0001], dec=[2, 2], j_m_ext=[10, 15]))
+        with mock.patch.object(query, "tap", return_value=cat):
+            row, _ = BP._twomass(dict(ra=0, dec=2, a25=20))
+        self.assertEqual(row.j_m_ext, 15)
 
     def test_hubble_fallback(self):
         d = BP.distance(0.0, -89.9, 0.02, sources=())
@@ -157,8 +257,51 @@ class Distances(unittest.TestCase):
             zc = BP.z_cmb_for_distance(D, zh)
             self.assertAlmostEqual(float(sky.COSMO.luminosity_mpc(zc, zh)), D, delta=1e-3 * D)
 
+    def test_invalid_distances_do_not_clip_to_the_grid(self):
+        for d in (-5, np.nan, 1e8):
+            with self.assertRaisesRegex(ValueError, "distance"):
+                BP.z_cmb_for_distance(d, 0.005)
+        self.assertEqual(BP.distance(0, 0, 1e-6, sources=(), sigma_v=0)["mu_err"], 0.0)
+        with self.assertRaisesRegex(ValueError, "sigma_v"):
+            BP.distance(0, 0, 0.02, sources=(), sigma_v=-300)
+
 
 class PhotometryContract(unittest.TestCase):
+    def test_complete_catalogue_fallback_preserves_the_image_failure(self):
+        gal = self.fake_measure()["galaxy"]
+        z0 = pd.DataFrame([dict(pgc_name="SYNTHETIC", flux_wise1=.04, std_flux_wise1=.002, flux_wise2=.03, std_flux_wise2=.002)])
+        tm = pd.Series(dict(j_m_ext=12., h_m_ext=11., k_m_ext=10.9))
+        with mock.patch.object(BP, "z0mgs", return_value=z0), mock.patch.object(BP, "_twomass", return_value=(tm, "2MASS_LGA")), \
+                mock.patch.object(BP, "gaia_stars", return_value=None), mock.patch.object(BP, "cutout", side_effect=query.SourceDown("SYNTHETIC")):
+            p = BP.assemble(150., 2., .01, g=gal, bands=("g", "r", "W1", "W2"), ebv_sfd=0., dist=None)
+        self.assertEqual(p.table.fit.sum(), 5)
+        self.assertEqual(p.table.set_index("band").loc["decam_g", "status"], "source_down")
+        self.assertFalse(p.checks["bad"])
+        self.assertIn("no_images", [f["code"] for f in p.checks["flags"] if f["level"] == "check"])
+
+    def test_distance_does_not_supply_a_missing_wavelength_redshift(self):
+        d = dict(mpc=20., mu_err=.05, source="SYNTHETIC", kind="ladder")
+        p = self.assembled(None, dist=d)
+        for dist in (d, None):
+            out = BP.fit(p, None, dist=dist)
+            self.assertEqual(out["grade_logm"], "bad")
+            self.assertIn("no_redshift", [f["code"] for f in out["flags"]])
+            self.assertNotIn("logm_p50", out)
+
+    def test_northern_bands_keep_their_identity_even_without_images(self):
+        g = dict(self.fake_measure()["galaxy"], dec=58.0)
+        with mock.patch.object(BP, "gaia_stars", return_value=None), mock.patch.object(BP, "cutout") as cutout:
+            p = BP.assemble(g["ra"], g["dec"], g=g, bands=("i",), ebv_sfd=0.02, dist=None, fallback=False)
+            cutout.assert_not_called()
+            self.assertEqual(list(p.table.status), ["not_covered"])
+            self.assertTrue(p.checks["bad"])
+        with mock.patch.object(BP, "gaia_stars", return_value=None), mock.patch.object(BP, "cutout", side_effect=query.SourceDown("SYNTHETIC")):
+            p = BP.assemble(g["ra"], g["dec"], g=g, bands=("W1",), ebv_sfd=0.02, dist=None, fallback=False)
+            self.assertEqual(list(p.table.status), ["source_down"])
+        with mock.patch.object(BP, "gaia_stars", return_value=None):
+            with self.assertRaisesRegex(ValueError, "bands"):
+                BP.assemble(g["ra"], g["dec"], g=g, bands=(), ebv_sfd=0.02, dist=None, fallback=False)
+
     def fake_measure(self, *a, **k):
         """SYNTHETIC measure() result: a 10^10 Msun-like disc at ~20 Mpc in AB nanomaggies (unWISE in Vega)."""
         g = dict(name="SYN", pgc=np.nan, ra=150.0, dec=2.0, a25=120.0, q=0.6, pa_deg=40.0, source="SYNTHETIC", parent=None, others=pd.DataFrame(), down=[], r50_r=np.nan)
@@ -224,6 +367,15 @@ class PhotometryContract(unittest.TestCase):
         self.assertAlmostEqual(o["dist_mpc"], float(sky.COSMO.luminosity_mpc(frames.zcmb(0.01, 168.0, -7.0), 0.01)), places=6)
         self.assertGreater(o["dist_dex_in_mass"], 0.05)
 
+    def test_fit_discloses_an_unused_distance_and_rejects_invalid_uncertainty(self):
+        d = dict(mpc=20.0, err_mpc=1.0, mu=31.5, mu_err=0.1, source="SYNTHETIC", kind="ladder", note="")
+        p = self.assembled(0.01, dist=d)
+        o = BP.fit(p, 0.01, n_sfh=300, systematics=False)
+        self.assertIn("unused_distance", [f["code"] for f in o["flags"]])
+        self.assertNotAlmostEqual(o["dist_mpc"], d["mpc"])
+        with self.assertRaisesRegex(ValueError, "mu_err"):
+            BP.fit(p, 0.01, dict(d, mu_err=np.nan), n_sfh=300, systematics=False)
+
     def test_distance_error_is_in_every_interval_and_draw(self):
         """SYNTHETIC: a Tully-Fisher distance (0.4 mag = 0.16 dex) must widen the interval with systematics too, and the draws."""
         p = self.assembled(0.005, dist=None)
@@ -244,6 +396,15 @@ class PhotometryContract(unittest.TestCase):
             self.assertGreater(o["log_ldust_p84"] - o["log_ldust_p16"], base["log_ldust_p84"] - base["log_ldust_p16"])
             self.assertAlmostEqual(np.std(D.logm), np.hypot(np.std(D0.logm), s), delta=0.02)
             np.testing.assert_allclose(D.log_ssfr, D0.log_ssfr)
+            # One luminosity distance per galaxy and draw. The same shift must scale every extensive quantity.
+            delta = (D.logm - D0.logm).to_numpy()
+            for k in ("logm_formed", "log_sfr", "log_ldust"):
+                np.testing.assert_allclose(D[k] - D0[k], delta, atol=1.e-12)
+            # At fixed redshift and angular radius, R scales with D, M with D^2 and stellar escape speed with sqrt(D).
+            from sncandler.measure import escape_speed
+            v0 = escape_speed(D0.logm, 3., 1., 1.)
+            v = escape_speed(D.logm, 3. * 10**(.5 * delta), 1., 1.)
+            np.testing.assert_allclose(v / v0, 10**(.25 * delta))
 
     def test_failed_bands_are_rows_with_status(self):
         def fm(*a, **k):
@@ -263,6 +424,35 @@ class PhotometryContract(unittest.TestCase):
         self.assertEqual(t.loc["decam_z", "status"], "rejected")
         self.assertFalse(t.loc["decam_z", "fit"])
         self.assertTrue(any(f["code"] == "impossible_colour" for f in p.checks["flags"]))
+        self.assertNotIn("r50_z_arcsec", p.host)
+
+    def test_low_sn_and_negative_measurements_stay_in_flux(self):
+        res = self.fake_measure()
+        for b, f in (("NUV", -3.0), ("W2", 2.0)):
+            res["bands"][b].update(status="limit", flux_nmgy=f, err_nmgy=2.0)
+        with mock.patch.object(BP, "measure", return_value=res):
+            p = BP.assemble(150.0, 2.0, 0.005, ebv_sfd=0.0, dist=None, fallback=False)
+        t = HS.Photometry.from_json(p.to_json()).table.set_index("band")
+        self.assertAlmostEqual(t.loc["galex_nuv", "flux"], -3 * HS.UJY_PER_NMGY)
+        self.assertAlmostEqual(t.loc["galex_nuv", "err"], 2 * HS.UJY_PER_NMGY)
+        self.assertAlmostEqual(t.loc["wise_w2", "flux"], 2 * HS.UJY_PER_NMGY * 10 ** (-0.4 * 3.339))
+        self.assertEqual(t.loc["galex_nuv", "status"], "ok")
+        self.assertTrue(t.loc["galex_nuv", "fit"] and t.loc["decam_r", "detected"])
+        self.assertFalse(t.loc["galex_nuv", "detected"] or t.loc["wise_w2", "detected"])
+
+    def test_mw_failure_never_looks_like_zero_dust(self):
+        with mock.patch.object(BP, "measure", self.fake_measure):
+            p = BP.assemble(150.0, 2.0, 0.005, ebv_sfd=np.nan, dist=None, fallback=False)
+        self.assertTrue(p.checks["bad"])
+        self.assertIn("no_mw_dust", [x["code"] for x in p.checks["flags"]])
+        self.assertFalse(p.table.fit.any())
+        self.assertTrue(p.table.mw_mag.isna().all())
+        self.assertFalse(any(x.get("mw", {}).get("ebv_sfd") == 0 for x in p.ledger))
+
+    def test_fallback_false_never_queries_twomass(self):
+        with mock.patch.object(BP, "measure", self.fake_measure), mock.patch.object(BP, "_twomass", return_value=(None, None)) as tm:
+            BP.assemble(150.0, 2.0, 0.005, ebv_sfd=0.02, dist=None, bands=("W1", "W2"), fallback=False)
+        tm.assert_not_called()
 
 
 class BackgroundFilter(unittest.TestCase):
@@ -276,6 +466,29 @@ class BackgroundFilter(unittest.TestCase):
         yy, xx = np.mgrid[0:npix, 0:npix] - (npix - 1) / 2
         im = 100 * np.exp(-np.hypot(xx, yy) * ps / (self.a25 / 4)) + np.random.default_rng(1).normal(0, 0.1, (npix, npix))
         return dict(image=np.array([im] * len(bands)), bands=list(bands), wcs=w, pixscale=ps, layer=layer)
+
+    def test_companion_crossing_the_nucleus_was_not_masked(self):
+        """SYNTHETIC equal discs, first inseparable, then far enough apart for the existing mirror fill."""
+        self.a25 = 30.
+        g = dict(name="SYN", pgc=1, ra=150., dec=2., a25=self.a25, q=1., pa_deg=0., source="SYNTHETIC")
+
+        def pair(ra, dec, layer, bands, ps, npix):
+            c = self.viewer(ra, dec, layer, bands, ps, npix)
+            yy, xx = np.mgrid[0:npix, 0:npix] - (npix - 1) / 2
+            c["image"] += 100 * np.exp(-np.hypot(xx * ps, yy * ps - sep) / (self.a25 / 4))
+            return c
+
+        for sep in (12., 43.):
+            neighbour = dict(g, name="SYN2", pgc=2, dec=2. + sep/3600.)
+            g["others"] = pd.DataFrame([{k: neighbour[k] for k in ("name", "pgc", "ra", "dec", "a25", "q", "pa_deg")}])
+            with mock.patch.object(BP, "cutout", pair), mock.patch.object(BP, "gaia_stars", return_value=None):
+                p = BP.assemble(150., 2., g=g, bands=("r", "i", "z"), ebv_sfd=0., dist=None, fallback=False, max_pixels=201)
+            codes = {x["code"] for x in p.checks["flags"]}
+            masked = p.checks["bands"]["r"]["mask_frac"] > 0
+            self.assertEqual(masked, sep == 43.)
+            self.assertEqual("companion_masked" in codes, masked)
+            self.assertEqual(p.checks["bad"], not masked)
+            self.assertEqual("r50_r_arcsec" in p.host, masked)
 
     def assemble(self, a25, z0):
         self.a25 = a25

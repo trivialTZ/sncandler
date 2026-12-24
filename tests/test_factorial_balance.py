@@ -34,6 +34,10 @@ class TestBalance(unittest.TestCase):
         np.testing.assert_allclose(w,fit(t,self.m)[0],atol=1.e-9)
         with self.assertRaises(ValueError):fit(f,(f.group!=0).astype(float))
 
+    def test_masked_cell_label(self):
+        with self.assertRaises(ValueError):
+            layout(np.ma.array([[0],[1]],mask=[[1],[0]]),np.ones((2,1)))
+
     def test_repeat(self):
         t=layout(self.b,self.v)
         w=fit(t,self.m)[0]
@@ -41,6 +45,14 @@ class TestBalance(unittest.TestCase):
         from dataclasses import replace
         obj=replace(t,group=t.group[idx],design=t.design[idx])
         np.testing.assert_allclose(w,np.bincount(idx,weights=fit(obj)[0]),atol=1.e-8)
+
+    def test_units(self):
+        # A small physical flux still carries the same information as its rescaled value.
+        p=self.v*[1.e-14,1.,1.e-16]
+        w,_=fit(layout(self.b,self.v,[-1,0,1]))
+        z,_=fit(layout(self.b,p,[-1,0,1]))
+        np.testing.assert_allclose(w,z,atol=1.e-10)
+
     def test_target(self):
         from sncandler.factorial_balance import fit_target
         x=self.v

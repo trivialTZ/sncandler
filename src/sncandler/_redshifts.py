@@ -1,5 +1,11 @@
 """Which catalogue redshifts can serve as independent host spectra?"""
+import numpy as np
 import pandas as pd
+
+
+# Keep nearby blueshifts, reject missing-value codes such as -9 and -99.
+Z_MIN = -0.005
+DESI_DELTACHI2_MIN = 40
 
 
 # Below this limit GLADE+ zhelio can track a flow-corrected distance even for flag 3.
@@ -40,12 +46,30 @@ def host_spec_mask(table, *, default=False):
     A native flag can veto an old is_spec=True. An explicit False always stays False.
     Only a table known to contain spectra exclusively should default to True.
     """
+    src = table.src.astype("string").str.strip().str.upper() if "src" in table else None
     if "is_spec" in table:
         use = positive_flag(table.is_spec)
+        if default and src is not None:
+            # Concatenating a compilation with a direct survey creates empty
+            # is_spec cells on the direct rows. Preserve an explicit opt-out.
+            use |= table.is_spec.isna() & src.isin(["SDSS", "DESI"])
     else:
         use = pd.Series(default or "zflag" in table or "f_dL" in table, index=table.index, dtype=bool)
+    if "z" in table:
+        z = pd.to_numeric(table.z, errors="coerce")
+        use &= (np.isfinite(z) & z.gt(Z_MIN)).fillna(False)
+    # Saved or externally supplied survey rows may predate the online SQL cuts.
+    for col in table:
+        key = str(col).lower()
+        if key in ("spectype", "class"):
+            use &= ~table[col].astype("string").str.strip().str.upper().eq("STAR").fillna(False)
+        elif key in ("zwarn", "zwarning"):
+            use &= table[col].isna() | pd.to_numeric(table[col], errors="coerce").eq(0).fillna(False)
+        elif src is not None and key in ("deltachi2", "zcat_primary"):
+            ok = (positive_flag(table[col]) if key == "zcat_primary" else
+                  pd.to_numeric(table[col], errors="coerce").gt(DESI_DELTACHI2_MIN).fillna(False))
+            use &= ~src.eq("DESI").fillna(False) | table[col].isna() | ok
     # Direct SpecZ input can combine several archives. A native flag applies to its own rows.
-    src = table.src.astype("string").str.upper() if "src" in table else None
     if "zflag" in table:
         ok = ned_spectroscopic(table.zflag, host=True)
         if src is not None:

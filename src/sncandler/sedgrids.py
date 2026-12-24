@@ -21,11 +21,15 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import sys
+import time
 import zipfile
+import zlib
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
 
 import numpy as np
 
@@ -56,6 +60,8 @@ EAZY_SHA = ("aaf6ef4c75e7e2ce3e2fcdfba97b09302cd29fdd91d4a0e613b1b66aa2fd2cb4", 
 
 METALS = np.array([0.005, 0.02, 0.2, 0.4, 1.0, 2.5, 5.0])       # Z / Zsun of the seven grids
 LOG_U = np.arange(-4.0, 0.01, 0.5)                              # ionisation parameters of the nebular grids
+SIGMAS = (0.0, 75.0, 150.0, 225.0, 300.0)
+_DN_UNITS = "mean F_lambda * lam^2 (c * F_nu with c in Angstrom/s)"
 
 
 class Missing(FileNotFoundError):
@@ -68,15 +74,49 @@ def cache_folder():
     return query.cache_dir() / "templates"
 
 
+def _file_key(filename):
+    """Path and inexpensive change indicator for one in-memory template entry."""
+    p = Path(filename).expanduser().resolve()
+    s = p.stat()
+    return p, (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+
+def _grid_key(what, filename=None):
+    """Identify an SSP or index grid, including grids supplied by explicit filename."""
+    p, stamp = _file_key(path(what) if filename is None else filename)
+    _check_cached(what, p, None, stamp)
+    return p, stamp
+
+
 def find(what):
-    """Path of a set ('ssp', 'index', 'eazy') if it is on this machine, else None."""
+    """Path of a set if present, else None. Reject an incompatible local copy before using its spectra."""
     from . import _env
     env = _env("SED")
-    for d in ([Path(env).expanduser()] if env else []) + [cache_folder()]:
-        p = d / SETS[what]
-        if (all((p / eazy_name(i)).is_file() for i in range(1, 13)) if what == "eazy" else p.is_file()):
+    for d in (env, None) if env else (None,):
+        p = (Path(d).expanduser() if d else cache_folder()) / SETS[what]
+        files = [(p / eazy_name(i), sha) for i, sha in enumerate(EAZY_SHA, 1)] if what == "eazy" else [(p, None)]
+        if all(f.is_file() for f, _ in files):
+            for f, sha in files:
+                filename, stamp = _file_key(f)
+                _check_cached(what, filename, sha, stamp)
             return p
     return None
+
+
+@lru_cache(maxsize=64)
+def _check_cached(what, filename, sha, stamp):
+    """Check a copied grid once per file revision. EAZY has no model metadata, so use its pinned file digests."""
+    try:
+        if what == "eazy":
+            if hashlib.sha256(filename.read_bytes()).hexdigest() != sha:
+                raise ValueError("template version or order differs")
+        else:
+            with np.load(filename, allow_pickle=False) as a:
+                _check_bc03(what, a)
+    except (ValueError, OSError, KeyError, TypeError, EOFError, zipfile.BadZipFile, zlib.error) as e:
+        from . import query
+        raise query.SourceDown(f"{filename}: invalid {what} template ({e}). Replace this copy or move it aside and run "
+                               "`sncandler data --sed --get`") from e
 
 
 def path(what, download=True):
@@ -95,6 +135,9 @@ def path(what, download=True):
             print(f"sncandler: first use of the '{what}' templates, fetching them once ({size})", file=sys.stderr, flush=True)
             _fetch_eazy() if what == "eazy" else _fetch_bc03()
             p = find(what)
+            if p is None:
+                from . import query
+                raise query.SourceDown(f"incomplete {what} templates after download")
     return p
 
 
@@ -118,10 +161,21 @@ def eazy_name(i):
 
 def _get(url, sha, timeout):
     from . import query
-    try:
-        b = query._read(url, timeout)
-    except Exception as e:
-        raise query.SourceDown(f"{url}: {type(e).__name__}: {e}") from e
+    # Short gateway outages can interrupt a single member of the EAZY set.
+    # Leave an explicit Retry-After to the caller instead of retrying too soon.
+    for delay in (2, 8, None):
+        try:
+            b = query._read(url, timeout)
+            break
+        except Exception as e:
+            if isinstance(e, HTTPError):
+                e.close()
+                if e.headers and e.headers.get("Retry-After"):
+                    raise query.SourceDown(f"{url}: {e} (Retry-After: {e.headers['Retry-After']})") from e
+                if delay and e.code in (502, 503, 504):
+                    time.sleep(delay)
+                    continue
+            raise query.SourceDown(f"{url}: {type(e).__name__}: {e}") from e
     if hashlib.sha256(b).hexdigest() != sha:
         raise query.SourceDown(f"{url}: the content is not the expected version (checksum differs)")
     return b
@@ -135,9 +189,14 @@ def _fetch_eazy():
 
 
 def _write(dst, how):
-    tmp = dst.with_name(f"{dst.stem}.tmp{os.getpid()}{dst.suffix}")
-    how(tmp)
-    tmp.replace(dst)
+    with TemporaryDirectory(dir=dst.parent) as d:
+        tmp = Path(d) / dst.name
+        how(tmp)
+        tmp.replace(dst)
+
+
+def _expected_version(raw):
+    return all(n in raw and hashlib.sha256(raw[n]).hexdigest() == h for n, h in GRID_SHA.items())
 
 
 def _installed_grids():
@@ -151,7 +210,7 @@ def _installed_grids():
         raw = {n: (d / n).read_bytes() for n in GRID_SHA}
     except OSError:
         return None
-    return raw if all(hashlib.sha256(raw[n]).hexdigest() == h for n, h in GRID_SHA.items()) else None
+    return raw if _expected_version(raw) else None
 
 
 def _fetch_bc03():
@@ -159,7 +218,7 @@ def _fetch_bc03():
     if raw is None:
         with zipfile.ZipFile(io.BytesIO(_get(*WHEEL, 1800))) as z:
             raw = {n: z.read(INSIDE + n) for n in GRID_SHA}
-    build(raw, cache_folder())
+    _build_verified(raw, cache_folder())   # verified by _installed_grids or by the wheel checksum
 
 
 # ------------------------------------------------------------------ building the two BC03 files
@@ -217,7 +276,13 @@ class _Raw:
 
 
 def build(raw, folder):
-    """Write both BC03 files into folder.  raw: file name -> bytes of the four Bagpipes grid files."""
+    """Write both BC03 files into folder. raw: name -> bytes of the four Bagpipes 1.3.6 grid files."""
+    if not _expected_version(raw):
+        raise ValueError("expected all four Bagpipes version 1.3.6 grids (checksum mismatch or missing file)")
+    _build_verified(raw, folder)
+
+
+def _build_verified(raw, folder):
     folder, r = Path(folder), _Raw(raw)
     folder.mkdir(parents=True, exist_ok=True)
     ssp, index = _ssp(r), _index(r)
@@ -225,20 +290,28 @@ def build(raw, folder):
     _write(folder / SSP, lambda t: np.savez_compressed(t, **ssp))
 
 
-def _ssp(r, R=200.0, t_bc=1e7):
-    lam = np.exp(np.arange(np.log(912.0), np.log(60000.0) + 1e-9, 1 / R))
-    live = np.stack([np.interp(r.age, r.ages, r.live[:, i]) for i in range(len(METALS))])
-    meta = dict(source="BC03 2016 version (MILES), Kroupa 2001 IMF, from the grids of Bagpipes 1.3.6; Cloudy nebular light at logU -3 below 10 Myr",
-                units="stellar, nebular: Lsun per Angstrom per Msun formed in the age bin; lam: rest Angstrom (log spaced R=200); age: yr; Z: solar units",
+def _wavelengths(R=200.0):
+    return np.exp(np.arange(np.log(912.0), np.log(60000.0) + 1e-9, 1 / R))
+
+
+def _ssp_meta(R=200.0, t_bc=1e7):
+    meta = dict(source=f"BC03 2016 version (MILES), Kroupa 2001 IMF, from the grids of Bagpipes 1.3.6; Cloudy nebular light at logU -3 below {t_bc/1e6:g} Myr",
+                units=f"stellar, nebular: Lsun per Angstrom per Msun formed in the age bin; lam: rest Angstrom (log spaced R={R:g}); age: yr; Z: solar units",
                 mass="live_frac: mass in LIVING stars per formed mass, 0.46 at 10 Gyr for solar Z; remnants are not included (about 0.1 dex more for an old population)",
                 built="by sncandler.sedgrids")
-    return dict(meta=json.dumps(meta), lam=lam.astype(np.float32), age=r.age, age_edges=r.edges, Z=METALS, stellar=r.stars(lam).astype(np.float32),
+    return json.dumps(meta)
+
+
+def _ssp(r, R=200.0, t_bc=1e7):
+    lam = _wavelengths(R)
+    live = np.stack([np.interp(r.age, r.ages, r.live[:, i]) for i in range(len(METALS))])
+    return dict(meta=_ssp_meta(R, t_bc), lam=lam.astype(np.float32), age=r.age, age_edges=r.edges, Z=METALS, stellar=r.stars(lam).astype(np.float32),
                 nebular=r.nebular(lam, t_bc).astype(np.float32), live_frac=live.astype(np.float32))
 
 
-def _index(r, sigmas=(0.0, 75.0, 150.0, 225.0, 300.0)):
+def _index(r, sigmas=SIGMAS):
     """Band integrals of the absorption indices for every age bin and metallicity, at the library's own resolution (2.5 A FWHM)
-    broadened by a velocity dispersion.  They add linearly over populations: for Dn4000 the F_nu means of the two bands; for each
+    broadened by a velocity dispersion. They add linearly over populations: for Dn4000 the means of c * F_nu in each band; for each
     Lick-type index the side-band means of F_lambda and the moments int F (lam - centre)^k over the feature, k 0-2, with
     hostspec's 101-point band rule.  Stars only."""
     from scipy.ndimage import gaussian_filter1d
@@ -267,9 +340,49 @@ def _index(r, sigmas=(0.0, 75.0, 150.0, 225.0, 300.0)):
             F = np.apply_along_axis(lambda f: np.interp(lam, np.exp(lnl), gaussian_filter1d(np.interp(np.exp(lnl), lam, f), s / 10.0, mode="nearest")), 2, F0)
         for k, w in ops.items():
             A[k][i] = F @ w
+    return dict(meta=_index_meta(), sigma=np.asarray(sigmas, float), Z=METALS, age=r.age, **A)
+
+
+def _index_meta():
+    from . import hostspec as H
+    from .hostsed import LICK_NAMES
     meta = dict(source="BC03 2016 version (MILES, 2.5 A FWHM), Kroupa IMF, stars only, in Bagpipes' 42 age bins; rest air wavelengths",
-                units="dn_b, dn_r: hostspec's F_nu band means over the Balogh+99 bands; <idx>_mb, _mr: mean F_lambda (Lsun/A per Msun formed) of the side "
+                units=f"dn_b, dn_r: {_DN_UNITS} over the Balogh+99 bands; <idx>_mb, _mr: mean F_lambda (Lsun/A per Msun formed) of the side "
                       "bands; _s0, _s1, _s2: int F_lambda (lam - lam_c)^k dlam over the feature",
                 sigma="Gaussian broadening in velocity (km/s) on top of the library resolution", indices=list(LICK_NAMES),
                 bands={nm: H.INDEX[nm] for nm in LICK_NAMES}, dn4000=H.DN4000, built="by sncandler.sedgrids")
-    return dict(meta=json.dumps(meta), sigma=np.asarray(sigmas, float), Z=METALS, age=r.age, **A)
+    return json.dumps(meta)
+
+
+def _check_bc03(what, a):
+    """Both libraries use the same mass per age bin. Check the axes, units and band definitions."""
+    age, edges = age_bins()
+    axes = dict(age=age, Z=METALS)
+    nz, nt = len(METALS), len(age)
+    expected = json.loads(_ssp_meta() if what == "ssp" else _index_meta())
+    meta = json.loads(str(a["meta"]))
+    if not isinstance(meta, dict):
+        raise ValueError("invalid meta")
+    # Older index grids have the same values. Their description left the factor c implicit.
+    if what == "index" and meta.get("units") == expected["units"].replace(_DN_UNITS, "hostspec's F_nu band means"):
+        meta["units"] = expected["units"]
+    if any(meta.get(k) != v for k, v in expected.items() if k != "built"):
+        raise ValueError("meta differs from the expected model or band definitions")
+    if what == "ssp":
+        axes.update(age_edges=edges, lam=_wavelengths())
+        nw = len(axes["lam"])
+        shapes = dict(stellar=(nz, nt, nw), nebular=(nz, int((edges < 1e7).sum()), nw), live_frac=(nz, nt))
+    else:
+        axes["sigma"] = np.asarray(SIGMAS)
+        keys = ["dn_b", "dn_r"] + [f"{nm}_{k}" for nm in expected["indices"] for k in ("mb", "mr", "s0", "s1", "s2")]
+        shapes = dict.fromkeys(keys, (len(SIGMAS), nz, nt))
+    for key, axis in axes.items():
+        x = a[key]
+        if x.shape != axis.shape or x.dtype.kind not in "fi" or not np.allclose(x, axis, rtol=1e-6, atol=0):
+            raise ValueError(f"{key} axis differs")
+    for key, shape in shapes.items():
+        x = a[key]
+        if x.shape != shape or x.dtype.kind not in "fi" or not np.isfinite(x).all():
+            raise ValueError(f"invalid {key} array")
+        if key == "live_frac" and np.any((x < 0) | (x > 1)):
+            raise ValueError("invalid live_frac mass fraction")

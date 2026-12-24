@@ -70,6 +70,73 @@ def test_selected_fraction_equals_double_integral(window, width, k_c):
         assert np.isclose(lp[0], np.log(q), atol=3e-5 if q > 1e-5 else 3e-3)          # still right for one supernova in 10^10
 
 
+@pytest.mark.parametrize("shape", [1, 2])
+def test_one_sided_colour_selections_and_their_derivatives(shape):
+    """Complementary cuts must partition the population, including in the red tail."""
+    cut = np.array([-.10, .04, .25, 1.8])
+    tau = np.full(len(cut), .04)
+    m = np.zeros((3, len(cut)))
+    V = np.ones((6, len(cut))) * .05 ** 2
+    left, dl = P._colour_only(-np.inf, cut, shape, m, V, tau)
+    right, dr = P._colour_only(cut, np.inf, shape, m, V, tau)
+    assert np.allclose(np.exp(left) + np.exp(right), 1)
+    assert np.allclose(np.exp(left) * dl + np.exp(right) * dr, 0, atol=1e-9)
+    assert np.isfinite(right).all() and np.isfinite(dr).all()
+    if shape == 1:
+        assert np.allclose(right, stats.exponnorm.logsf(cut, tau / .05, scale=.05))
+    both, _ = P._colour_only(cut, cut + .025, shape, m, V, tau)
+    assert np.all(both < right)
+
+
+def test_wide_windows_reproduce_the_magnitude_limit():
+    """A cut past seven standard deviations has negligible effect on selection and derivatives."""
+    f = np.array([-19.3, .15, 2., 0., np.log(.9), -.05, np.log(.04), np.log(.08), 3., np.log(.1)])
+    D, m, V = one_row(f, np.zeros((3, 3)), .1, width=.15)
+    want, grad = P._log_selected(D, m, V, f[8:9], f[7:8])
+    for win in [dict(c_window=(-.4, np.inf)), dict(x1_window=(-10., 10.)), dict(c_window=(-.4, 1.), x1_window=(-10., 10.))]:
+        D, m, V = one_row(f, np.zeros((3, 3)), .1, width=.15, **win)
+        got, d = P._log_selected(D, m, V, f[8:9], f[7:8])
+        assert np.allclose(got, want, atol=1e-5)
+        assert np.allclose(d, grad, atol=.003)
+
+
+@pytest.mark.parametrize("shape,limit", [(1, .05), (10, .25)])
+def test_sharp_limit_with_noisy_colour(shape, limit):
+    """Here brightness and colour are independent at fixed dust, leaving a one-dimensional integral."""
+    D = P._Data([0.], [0.], [0.], np.zeros((1, 3, 3)), [0.], selection=dict(m_lim=limit, c_window=(-.3, .3)))
+    m = np.array([[0., 0., -.05]]).T
+    V = np.array([[.09**2, 0., 0., 1., 0., .12**2]]).T
+
+    def density(e):
+        p = stats.norm.cdf((limit - 5 * e) / .09)
+        return stats.gamma.pdf(e, shape, scale=.08 / shape) * p * np.diff(stats.norm.cdf((np.array([-.25, .35]) - e) / .12))[0]
+
+    def selected(t):
+        return P._log_selected(D, m, V, np.array([5.]), np.array([np.log(.08) + t]), shape)
+
+    lp, g = selected(0.)
+    assert abs(lp[0] - np.log(integrate.quad(density, 0, np.inf)[0])) < 1e-5
+    h = 1e-5
+    assert np.allclose(g[10], (selected(h)[0] - selected(-h)[0]) / (2 * h), atol=1e-4)
+
+
+def test_one_sided_width_keeps_colour_covariance():
+    """A half-line in x1 can be a strong cut even though its length is infinite."""
+    C = np.array([[[.05**2, 0, 0], [0, .25, .0225], [0, .0225, .0025]]])
+    f = np.array([[-19.3, .15, 2., 0., np.log(.5), 0., np.log(.04), np.log(.08), 3., np.log(.1)]]).T
+    D = P._Data([0.], [0.], [0.], C, [20.2], selection=dict(x1_window=(0., np.inf), c_window=(-.3, 0.)))
+    m, V = P._moments(f, D.Cr, D.vr)
+    got = P._log_selected(D, m, V, f[8], f[7])[0]
+    sx, slope = np.sqrt(V[3, 0]), V[4, 0] / V[3, 0]
+    sc = np.sqrt(V[5, 0] - slope * V[4, 0])
+
+    def selected(x):
+        p = stats.exponnorm.cdf([-.3, 0.], .08 / sc, loc=x * slope, scale=sc)
+        return stats.norm.pdf(x, scale=sx) * (p[1] - p[0])
+
+    assert np.allclose(np.exp(got), integrate.quad(selected, 0., np.inf)[0], atol=1e-7)
+
+
 @pytest.mark.parametrize("x1_window,tight", [((-3, 3), False), ((-1, 1), True)])
 def test_selected_fraction_with_width_window_equals_monte_carlo(x1_window, tight):
     rng, N = np.random.default_rng(8), 1_000_000
@@ -203,6 +270,8 @@ def test_two_competing_host_variables():
     assert abs(f["params"]["gamma[mass]"]) < 3 * f["err"]["gamma[mass]"]
     assert abs(f["params"]["gamma[driver]"] - 0.06) < 3 * f["err"]["gamma[driver]"] < 0.06
     assert len(P.decompose(f, h1=(1, 1), h0=(0, 0))["table"]) == 5
+    with pytest.raises(ValueError, match="distinct"):
+        P.fit(**i, host_names=("mass", "mass"), n_start=1)
 
 
 def test_a_noisy_host_variable_keeps_its_effect():
@@ -320,8 +389,25 @@ def test_limit_can_be_fitted():
     f = P.fit(**i, fit_selection=("m_lim", "width"), n_start=1)
     assert abs(f["params"]["m_lim"] - 18.6) < 3.5 * f["err"]["m_lim"] < 0.6
     assert abs(f["params"]["width"] - 0.35) < 3.5 * f["err"]["width"]
+    sample = P.simulate(f)
+    for key in ("m_lim", "width"):
+        assert np.isclose(P.inputs(sample)["selection"]["near"][key], f["params"][key])
+    # Supplying new data gives that survey's selection precedence over fields in a fit's parameter dict.
+    assert np.array_equal(P.simulate(f, data=i)["c"], P.simulate(f["params"], data=i)["c"])
     f["_theta"] = np.where(np.array(f["_layout"].names) == "m_lim", 17.0, f["_theta"])              # a fitted limit belongs to the fitted survey ...
     assert np.nanmedian(P.simulate(f)["mB"]) < np.nanmedian(P.simulate(f, data=i)["mB"]) - 0.2      # ... other data keep the one stated for them
+    with pytest.raises(ValueError, match="positive width"):
+        P.fit(**(i | dict(selection=dict(m_lim=25.))), fit_selection=("m_lim",))
+
+
+def test_magnitude_zero_point_moves_only_the_intercept():
+    d = P.inputs(P.world(180, seed=44, limit=False))
+    a = P.fit(**d, n_start=1)
+    b = P.fit(**(d | dict(mB=d["mB"] + 23)), n_start=1)
+    assert a["converged"] and b["converged"]
+    assert np.isclose(b["params"]["M"] - a["params"]["M"], 23.)
+    assert np.isclose(a["params"]["gamma"], b["params"]["gamma"], atol=1e-7)
+    assert np.isclose(a["nll"], b["nll"])
 
 
 def test_what_the_data_do_not_measure_is_shown():
@@ -377,6 +463,50 @@ def test_copies_of_a_galaxy_do_not_shrink_the_error():
     assert 1.5 < np.median([f["err"][k] / f["err_hessian"][k] for k in keys]) < 2.0
     parts = [P.decompose(q)["table"].err[3] for q in (f, blind)]                # and the parts use the larger error
     assert parts[0] > 1.4 * parts[1]
+    assert P.bootstrap(f, n_boot=4)["draws"].equals(P.bootstrap(f, galaxy, n_boot=4)["draws"])
+    with pytest.raises(ValueError, match="host ids"):
+        P.bootstrap(f, galaxy[:-1], n_boot=2)
+
+
+def test_bootstrap_keeps_hosts_shared_between_surveys_together():
+    """Changing which survey is listed first cannot change how a shared galaxy is sampled."""
+    d = P.inputs(P.world(40, survey=("near", "deep"), seed=53, limit=False, c_window=None, x1_window=None))
+    galaxy = np.r_[np.arange(40), np.arange(20, 60)]
+    fixed = {k: v for k, v in P.TRUTH.items() if k != "gamma"}
+
+    def draws(order):
+        q = {k: (v[order] if k != "selection" else v) for k, v in d.items()}
+        f = P.fit(**q, cluster=galaxy[order], fixed=fixed, per_group=(), n_start=1)
+        return P.bootstrap(f, n_boot=6)["draws"]["gamma"]
+
+    assert np.allclose(draws(slice(None)), draws(slice(None, None, -1)), atol=1e-8)
+
+
+def test_no_host_resampling_when_every_stratum_is_a_singleton():
+    d = P.inputs(P.world(30, survey=("near", "deep"), seed=314, limit=False, c_window=None, x1_window=None))
+    fixed = {k: v for k, v in P.TRUTH.items() if k != "gamma"}
+    with pytest.raises(ValueError, match="two independent"):
+        P.fit(**d, cluster=["one"] * 60, fixed=fixed, per_group=(), n_start=1)
+    f = P.fit(**d, cluster=d["groups"], fixed=fixed, per_group=(), n_start=1)
+    with pytest.raises(ValueError, match="resample"):
+        P.bootstrap(f, n_boot=4)
+    b = P.bootstrap(f, cluster=np.arange(60), n_boot=4)
+    b["draws"] = b["draws"].iloc[[0, 0]]
+    with pytest.raises(ValueError, match="identical"):
+        P.decompose(f, boot=b)
+
+
+def test_simulate_and_transfer_retain_the_host_prior():
+    d = P.inputs(P.world(120, seed=17, host="linear", logm_err=.5, gamma=.15, limit=False, c_window=None, x1_window=None))
+    f = P.fit(**d, fixed={k: v for k, v in P.TRUTH.items() if k != "gamma"}, host_prior="flat", n_start=1)
+    ref = P.simulate(f, seed=11)
+    same = P.simulate(f, data=d, seed=11)
+    assert np.array_equal(same["host_true"], ref["host_true"])
+    assert P.inputs(same)["host_prior"] == "flat"
+    b = P.inputs(P.world(90, seed=18, host="linear", logm_err=.5, limit=False, c_window=None, x1_window=None))
+    t = P.transfer(f, b, n_sim=30)
+    assert t["table"].equals(P.transfer(f, b | dict(host_prior="flat"), n_sim=30)["table"])
+    assert not t["table"].equals(P.transfer(f, b | dict(host_prior="normal"), n_sim=30)["table"])
 
 
 def test_simulate_follows_the_model_and_the_selection():
@@ -393,6 +523,9 @@ def test_simulate_follows_the_model_and_the_selection():
     with pytest.raises(ValueError, match="missing"):
         P.simulate({"M": -19.3}, data=w)
     assert np.allclose(P.simulate(f["params"], data=s, seed=2)["x1"], P.simulate(f, data=s, seed=2)["x1"])     # the parameters as fit returns them
+    custom = P.simulate(f, selection=dict(c_window=(-.05, .05)), seed=2)
+    assert np.abs(custom["c"]).max() <= .05 and custom["selection"]["near"]["c_window"] == (-.05, .05)
+    assert np.array_equal(again["c"], P.simulate(f, seed=2)["c"])               # the override must leave the fit alone
     with pytest.raises(ValueError, match="tau0 and lt0"):
         P.simulate({**f["params"], "tau0": 0.2}, data=s)
     blind = P.fit(**{**P.inputs({k: (v[:200] if isinstance(v, np.ndarray) else v) for k, v in w.items()}), "p_low": np.full(200, 0.5)}, n_start=1)
@@ -424,10 +557,99 @@ def test_shared_and_fixed_parameters():
     i = P.inputs(P.world(n=400, seed=34, limit=False, beta=3.0, R0=3.0))
     f = P.fit(**i, shared={"R0": "beta"}, depends=("width", "colour", "dust", "brightness"), n_start=1)
     assert f["params"]["R0"] == f["params"]["beta"] and "R0" not in f["names"]
+    flagged = P.decompose({**f, "at_bound": ["beta"]})["table"].set_index("part")
+    assert np.isnan(flagged.value["dust"]) and np.isnan(flagged.value["intrinsic colour"])
     g = P.fit(**i, fixed={"beta": 3.0, "gamma": 0.0}, n_start=1)
     assert g["params"]["beta"] == 3.0 and g["err"]["beta"] == 0.0 and g["nll"] > P.fit(**i, warm=g)["nll"] - 1e-6
     with pytest.raises(ValueError, match="parameters of this model"):
         P.fit(**i, fixed={"Rv": 3.1})
+
+
+def test_transfer_with_gamma_dust_and_one_free_parameter():
+    a = P.world(100, seed=314, dust_shape=2, limit=False)
+    fit = P.fit(**P.inputs(a), fixed={k: v for k, v in a["truth"].items() if k != "gamma"}, dust_shape=2)
+    b = P.inputs(P.world(100, seed=315, dust_shape=2, limit=False))
+    t = P.transfer(fit, b, n_sim=32, boot=P.bootstrap(fit, n_boot=6))
+    assert np.isfinite(t["p"])
+    # Var(u) = .04^2 and Var(E) = .08^2 / 2, beta = 2, R = 3.
+    assert np.isclose(t["beta"], (2 + 2 * 3) / 3)
+    with pytest.raises(ValueError, match="n_sim"):
+        P.transfer(fit, b, n_sim=8)
+    single = P.transfer(fit, b | dict(p_low=np.ones(100)), n_sim=32)
+    assert single["dof"] == 6 and np.isfinite(single["p"])
+    assert any("p_low" in q for q in single["notes"])
+
+
+def test_transfer_cannot_relabel_hosts_outside_the_stated_bins():
+    a = P.world(100, seed=2, host="linear", limit=False)
+    fit = P.fit(**P.inputs(a), fixed={k: v for k, v in a["truth"].items() if k != "gamma"})
+    b = P.inputs(P.world(100, seed=13, host="linear", limit=False))
+    with pytest.raises(ValueError, match="cover"):
+        P.transfer(fit, b, bins=[-.1, .1], n_sim=20)
+    with pytest.raises(ValueError, match="fewer than 10"):
+        P.transfer(fit, b, bins=[-10, -9, 10], n_sim=20)
+
+
+@pytest.fixture
+def transfer_pair():
+    kw = dict(limit=False, c_window=None, x1_window=None)
+    d = P.inputs(P.world(100, seed=314, **kw))
+    f = P.fit(**d, fixed={k: v for k, v in P.TRUTH.items() if k != "gamma"}, n_start=1)
+    return f, P.inputs(P.world(80, seed=315, **kw))
+
+
+def test_transfer_requires_supported_host_contrasts(transfer_pair):
+    f, b = transfer_pair
+    with pytest.raises(ValueError, match="fewer than 10"):
+        P.transfer(f, b | dict(p_low=np.arange(80) < 1), n_sim=40)
+    tiny = .5 + 1e-12 * (np.arange(80) % 2 - .5)
+    t = P.transfer(f, b | dict(p_low=tiny), n_sim=40)
+    assert t["dof"] == 6 and np.isclose(t["p"], P.transfer(f, b | dict(p_low=.5), n_sim=40)["p"])
+
+
+def test_transfer_accepts_known_host_classes(transfer_pair):
+    f, b = transfer_pair
+    low = b["p_low"] >= .5
+    binary = P.transfer(f, b | dict(host=low, p_low=None), n_sim=30)
+    probability = P.transfer(f, b | dict(p_low=low), n_sim=30)
+    assert binary["dof"] == probability["dof"] == 12
+    assert np.allclose(binary["table"].observed, probability["table"].observed)
+
+
+@pytest.mark.parametrize("bad_draw", [0, 1])
+def test_transfer_never_compares_different_subsamples(transfer_pair, monkeypatch, bad_draw):
+    f, b = transfer_pair
+    draw, calls = P._draw, []
+
+    def missing(*args):
+        y, h = draw(*args)
+        if len(calls) == bad_draw:  # One rejection sampler exhausted its budget, in the fixed or the varying model.
+            y[:, 0] = np.nan
+        calls.append(1)
+        return y, h
+
+    monkeypatch.setattr(P, "_draw", missing)
+    with pytest.raises(ValueError, match="could not be drawn"):
+        P.transfer(f, b, n_sim=40)
+
+
+def test_transfer_flags_singular_prediction_covariance(transfer_pair, monkeypatch):
+    f, b = transfer_pair
+    monkeypatch.setattr(P, "_draw", lambda *args: (f["_data"].y[:, :80], None))
+    with pytest.raises(ValueError, match="covariance"):
+        P.transfer(f, b, n_sim=40)
+
+
+def test_inputs_respects_masks_and_kept_rows():
+    w = P.world(10, seed=17)
+    w["x1"] = np.ma.array(w["x1"], mask=np.arange(10) == 0)
+    with pytest.raises(ValueError, match="masked"):
+        P._Data(**P.inputs(w))
+    kept = (np.arange(10) != 0).astype(int)
+    assert np.array_equal(P.inputs(w | dict(kept=kept))["x1"], w["x1"][1:])
+    for k in (kept[:-1], kept + 1, np.ma.array(kept, mask=True)):
+        with pytest.raises(ValueError, match="kept"):
+            P.inputs(w | dict(kept=k))
 
 
 def test_bad_input_is_refused():
@@ -449,9 +671,38 @@ def test_bad_input_is_refused():
         P.fit(i["mB"], i["x1"], i["c"], i["cov"], i["mu"], i["p_low"])          # p_low must be named: host comes first in the signature
 
 
+@pytest.mark.parametrize("updates, reason", [
+    (dict(selection=dict(width=-.1, m_lim=18.5)), "width"),
+    (dict(selection=dict(m_lim=np.nan)), "m_lim"),
+    (dict(selection=dict(c_window=(np.nan, .5))), "window"),
+    (dict(sigma_mu=-.1), "sigma_mu"),
+    (dict(host_err=.2), "host_err"),
+    (dict(p_low=None, host=[-1, 1], host_err=-.2), "host_err"),
+    (dict(groups=["a", None]), "groups"),
+    (dict(cov=np.tile([[1., .8, .8], [.8, 1., -.8], [.8, -.8, 1.]], (2, 1, 1))), "covariance"),
+    (dict(cov=np.ma.array(np.zeros((2, 3, 3)), mask=True)), "mask"),
+    (dict(c=np.ma.array([0., 0.], mask=[1, 0])), "mask"),
+])
+def test_invalid_errors_or_selection_cannot_be_used_in_the_likelihood(updates, reason):
+    with pytest.raises(ValueError, match=reason):
+        P._Data(**(P.inputs(P.world(2, seed=17)) | updates))
+
+
 def test_world_options():
     w = P.world(n=(50, 70), survey=("near", "deep"), host="linear", dust_shape=2.0, logistic=True, x1_split=1.0, bend=0.05, pairs=0.2, correlated=False, seed=1)
     assert w["SYNTHETIC"] and len(w["mB"]) == 120 and set(w["groups"]) == {"near", "deep"} == set(w["selection"])
     assert np.all(w["cov"][:, 0, 2] == 0) and len(set(w["galaxy"])) < 120
     with pytest.raises(ValueError, match="unknown"):
         P.world(step=0.05)
+
+
+def test_world_noiseless_and_invalid_options():
+    w = P.world(n=20, logm_err=0., noise=0., sigma_v=0.)
+    assert np.array_equal(w["p_low"], w["host_true"])
+    assert not w["cov"].any() and not w["sigma_mu"].any()
+    with pytest.raises(ValueError, match="host"):
+        P.world(n=20, host="typo")
+    with pytest.raises(ValueError, match="window"):
+        P.world(n=2, c_window=(1., -1.))
+    with pytest.raises(ValueError, match="passed selection"):
+        P.world(n=2, c_window=(50., 51.))

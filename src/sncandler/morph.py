@@ -186,6 +186,12 @@ class Band:
 
     def __init__(self, data, ivar, psf, pad=1.5, psf_oversample=1, psf_has_pixel=True, sampling="fourier"):
         self.data, self.ivar = np.asarray(data, float), np.asarray(ivar, float)
+        if self.data.ndim != 2 or self.ivar.shape != self.data.shape:
+            raise ValueError("image and inverse variance must be matched 2-D arrays")
+        if not isinstance(psf_oversample, (int, np.integer)) or psf_oversample < 1:
+            raise ValueError("psf_oversample must be a positive integer")
+        if sampling not in ("fourier", "pixel", "point"):
+            raise ValueError("sampling must be 'fourier', 'pixel' or 'point'")
         self.ny, self.nx = self.data.shape
         self.k, self.sampling = int(psf_oversample), sampling
         Ny, Nx = sfft.next_fast_len(int(np.ceil(self.ny * pad))), sfft.next_fast_len(int(np.ceil(self.nx * pad)))
@@ -199,6 +205,8 @@ class Band:
     def set_psf(self, psf, psf_has_pixel=True):
         P = np.zeros(self.N)
         p = np.asarray(psf, float)
+        if p.ndim != 2 or any(n % 2 == 0 for n in p.shape) or not np.isfinite(p).all() or not p.sum() > 0:
+            raise ValueError("PSF must be an odd-sized finite 2-D stamp with positive sum")
         p = p / p.sum()
         hy, hx = p.shape[0] // 2, p.shape[1] // 2
         iy, ix = np.arange(-hy, hy + 1) % self.N[0], np.arange(-hx, hx + 1) % self.N[1]
@@ -367,8 +375,13 @@ def scale_psf(psf, s):
 
 def _bands(images, ivars, psfs, masks, k, has_pixel, sampling, bands=None):
     names = _names(images, bands)
+    labels = [f"b{i}" if b is None else b for i, b in enumerate(names)]
+    if not labels or len(set(labels)) != len(labels):
+        raise ValueError("need at least one image and distinct band names")
     out = []
     for im, iv, p, m in zip(*(_per_band(x, names, w) for x, w in ((images, "images"), (ivars, "ivars"), (psfs, "psfs"), (masks, "masks")))):
+        if np.shape(iv) != np.shape(im) or (m is not None and np.shape(m) != np.shape(im)):
+            raise ValueError("image, inverse variance and mask must have the same shape in each band")
         iv = np.where(np.isfinite(im) & np.isfinite(iv) & (iv > 0), iv, 0.0)
         if m is not None:
             iv = np.where(m, 0.0, iv)
@@ -405,8 +418,10 @@ def _ml(bands, x0, y0, re0, n0, q0, th0, kw, max_nfev, n_starts=None):
     best = None
     for ns in ([n0] if prob.n_fixed is not None or n_starts is None else n_starts):
         r = _solve(prob, prob.pack(x0, y0, re0, ns, q0, th0), max_nfev)
-        if best is None or r.cost < best.cost:
+        if best is None or (not r.success, r.cost) < (not best.success, best.cost):
             best = r
+    if best is None:
+        raise ValueError("n_starts is empty")
     return prob, best
 
 
@@ -456,7 +471,7 @@ def _point_chi2(bands, x0, y0, kw, max_nfev):
     k = dict(kw, re_fixed=1e-3, n_fixed=1.0, q_fixed=(1.0, 0.0), n_prior=None)
     prob = _Problem(bands, **{a: b for a, b in k.items() if a in _PKEYS})
     r = least_squares(prob.resid, np.array([x0, y0], float), x_scale="jac", max_nfev=max_nfev, diff_step=1e-3)
-    return 2 * r.cost
+    return 2 * r.cost if r.success else np.nan
 
 
 def _point_chi2_wider(bands, x0, y0, widest, kw, max_nfev):
@@ -520,15 +535,14 @@ def _flux_var_shape(s):
     return np.einsum("ib,ij,jb->b", g, C, g)
 
 
-def _psf_slope(bands, s, kw, h=0.01):
-    """d ln R_e / d ln(PSF width) at the fit, by linearisation: dp = -pinv(J) dr/ds (the other parameters re-adjust)."""
+def _psf_response(bands, s, kw, h=0.01):
+    """Derivative of every fitted parameter with respect to ln(PSF width), by linearisation."""
     sb = [Band(b.data, b.ivar, scale_psf(b.psf, 1 + h), psf_oversample=b.k, sampling=b.sampling) for b in bands]
     for b, b0 in zip(sb, bands):
         b.box = b0.box
     prob = _Problem(sb, **{a: c for a, c in kw.items() if a in _PKEYS})
     dr = (prob.resid(s["p"]) - s["prob"].resid(s["p"])) / h
-    dp = -np.linalg.lstsq(s["jac"], dr, rcond=None)[0]
-    return float(dp[2]) if s["prob"].re_fixed is None else np.nan
+    return -np.linalg.lstsq(s["jac"], dr, rcond=None)[0]
 
 
 def _profile_upper(bands, x0, y0, fw, kw, chi2_min, dchi2, max_nfev, r_lo):
@@ -539,17 +553,23 @@ def _profile_upper(bands, x0, y0, fw, kw, chi2_min, dchi2, max_nfev, r_lo):
         prob = _Problem(bands, **{a: b for a, b in k.items() if a in _PKEYS})
         n0 = k.get("n_fixed") or 1.0
         r = _solve(prob, prob.pack(x0, y0, re, n0, 1.0, 0.0), max_nfev)
-        return 2 * r.cost
+        return 2 * r.cost if r.success else np.nan
     lo, hi = np.log(max(r_lo, 0.05)), np.log(max(r_lo, 0.05))
     for _ in range(12):
         hi += np.log(1.6)
-        if c2(np.exp(hi)) - chi2_min > dchi2:
+        delta = c2(np.exp(hi)) - chi2_min
+        if not np.isfinite(delta):
+            return np.nan
+        if delta > dchi2:
             break
     else:
         return np.nan
     for _ in range(10):
         mid = 0.5 * (lo + hi)
-        if c2(np.exp(mid)) - chi2_min > dchi2:
+        delta = c2(np.exp(mid)) - chi2_min
+        if not np.isfinite(delta):
+            return np.nan
+        if delta > dchi2:
             hi = mid
         else:
             lo = mid
@@ -618,6 +638,8 @@ def _bootstrap(bands, s, fw, kw, psf_fwhm_err, n_sim, seed, max_nfev, n_starts, 
             sims.append(nb)
         try:
             r = _measure(sims, s["x0"], s["y0"], fw, kw, max_nfev, n_starts)
+            if not r["success"] or r["dof"] <= 0:
+                continue
             draws.append([np.log(r["re_circ"]), r["n"], *qtheta_to_e(r["q_ml"], r["theta"])])
         except (ValueError, np.linalg.LinAlgError):
             continue
@@ -651,7 +673,7 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
                          number than one per image raises ValueError
     x0, y0               starting centre in pixels (0-based, x = column); pixscale arcsec per pixel
     masks                True = neighbour / bad pixel (or fold them into ivar = 0)
-    n_fixed / n_range / n_prior   index fixed, its limits (Tractor's 0.5-6), or a Gaussian prior: (mean, sigma) in n, or
+    n_fixed / n_range / n_prior   index fixed, its limits (Tractor's 0.5-6, model grid 0.5-8), or a Gaussian prior: (mean, sigma) in n, or
                          ("log", centre, sigma in dex) in log n
     e_prior              'wall' (default: no pull toward round, a soft wall at q = 0.08), a number (Gaussian width on each
                          softened component, Tractor uses 0.25: it pulls small elongated galaxies round) or None
@@ -670,7 +692,8 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
     Returns a dict (sizes in arcsec, errors in dex):
       re_arcsec          half-light SEMI-MAJOR axis, after the corrections; nan when not resolved
       re_circ_arcsec     circularised R_e sqrt(q)
-      re_err_dex         total error of log10 re (noise, PSF width, calibration); re_circ_err_dex likewise
+      re_err_dex         total error of log10 re (noise, PSF width, calibration). re_circ_err_dex includes the covariance of
+                         size and ellipticity. Use calibrate=True for the nonlinear transformation near a round profile.
       re_upper_arcsec    circularised upper limit of a round profile of index upper_index, when not resolved
       n, n_err, q, q_err, q_ml (before the noise correction), theta_rad (pixel frame, from +x toward +y), pa_deg
       x0, y0, flux, flux_err, sky (dicts by band), chi2, dof, dchi2_resolved, fwhm_arcsec (dict by band)
@@ -686,6 +709,14 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
     """
     from scipy.stats import chi2 as _chi2, norm
     t0 = time.time()
+    if not np.isfinite(pixscale) or pixscale <= 0:
+        raise ValueError("pixscale must be finite and positive")
+    if not 0.5 <= upper_index <= 8 or (n_fixed is not None and not 0.5 <= n_fixed <= 8) or not 0.5 <= n_range[0] < n_range[1] <= 8:
+        raise ValueError("Sersic indices must lie within the model grid [0.5, 8]")
+    if noise not in ("ivar", "measured"):
+        raise ValueError("noise must be 'ivar' or 'measured'")
+    if not 0 <= psf_fwhm_err < 1 or not 0.5 < resolve_level < 1:
+        raise ValueError("require 0 <= psf_fwhm_err < 1 and 0.5 < resolve_level < 1")
     B = _bands(images, ivars, psfs, masks, psf_oversample, psf_has_pixel, sampling, bands)
     names = [f"b{i}" if b is None else b for i, b in enumerate(_names(images, bands))]
     fws = [psf_fwhm(b.psf, psf_oversample) for b in B]
@@ -698,6 +729,10 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
         s = _measure(B, x0, y0, fw, kw, max_nfev, n_starts)
     except (ValueError, np.linalg.LinAlgError) as ex:
         out.update(flags=[f"fit error: {ex}"], seconds=time.time() - t0)
+        return out
+    if not s["success"] or s["dof"] <= 0:
+        why = "fit hit max_nfev" if not s["success"] else "too few unmasked pixels"
+        out.update(flags=[why], nfev=s["nfev"], dof=s["dof"], seconds=time.time() - t0)
         return out
     flux_err = []
     for b, f in zip(B, s["flux"]):
@@ -716,8 +751,6 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
     if wcs is not None:
         xi, eta = wcs.pixel_scale_matrix @ np.array([np.cos(th), np.sin(th)])
         out["pa_deg"] = float(np.degrees(np.arctan2(xi, eta)) % 180.0)
-    if not s["success"] and s["nfev"] >= max_nfev:
-        out["flags"].append("fit hit max_nfev")
     if s["chi2"] > 2 * max(s["dof"], 1):
         out["flags"].append(f"poor fit: chi2/dof {s['chi2'] / max(s['dof'], 1):.1f} (unmasked neighbour or artefact?)")
     if s["prob"].n_fixed is None and min(s["n"] - n_range[0], n_range[1] - s["n"]) < 0.02 * (n_range[1] - n_range[0]):
@@ -735,23 +768,41 @@ def fit_sersic(images, ivars, psfs, x0, y0, pixscale, masks=None, bands=None, re
     kr = dict(kw, n_fixed=upper_index, q_fixed=(1.0, 0.0), n_prior=None)
     rr = _measure(B, s["x0"], s["y0"], fw, kr, max_nfev, start=(max(s["re_circ"], 0.1), upper_index, 1.0, 0.0))
     c_pt = _point_chi2_wider(B, s["x0"], s["y0"], 1 + z * psf_fwhm_err, kw, max_nfev)
+    if not rr["success"] or not np.isfinite(c_pt):
+        out["flags"].append("resolution test did not converge")
+        out.update(seconds=time.time() - t0)
+        return out
     out["dchi2_resolved"] = float(c_pt - rr["chi2"])
     if not out["dchi2_resolved"] >= min_dchi2:
         Bn = _rebanded(B, 1 - psf_fwhm_err) if psf_fwhm_err else B
         rn = _measure(Bn, s["x0"], s["y0"], fw, kr, max_nfev, start=(max(rr["re_ml"], 0.1), upper_index, 1.0, 0.0))
-        ul = _profile_upper(Bn, s["x0"], s["y0"], fw, kr, rn["chi2"], dchi2, max_nfev, rn["re_ml"])
+        ul = _profile_upper(Bn, s["x0"], s["y0"], fw, kr, rn["chi2"], dchi2, max_nfev, rn["re_ml"]) if rn["success"] else np.nan
+        if not np.isfinite(ul):
+            out["flags"].append("no upper limit: profile did not converge or cross the confidence threshold")
+            out.update(seconds=time.time() - t0)
+            return out
         out["re_upper_arcsec"] = ul * pixscale
         if not out["dchi2_resolved"] > dchi2:
             out.update(status="unresolved", seconds=time.time() - t0)
             return out
     out["resolved"] = True
-    slope = _psf_slope(B, s, kw)
+    dp = _psf_response(B, s, kw)
+    slope = float(dp[2])
     e_psf = abs(slope) * psf_fwhm_err / np.log(10)
     e_noise = s["se_lnre"] / np.log(10)
+    # ln R_circ = ln R_major + 0.5 ln q.  With |e| = 1 - exp(-|g|),
+    # d(0.5 ln q)/d|g| = -1/(1 + |e|). Include the covariance with size.
+    grad = np.zeros_like(dp)
+    grad[2] = 1.0
+    g = s["p"][-2:]
+    length = np.linalg.norm(g)
+    if length > 0:
+        grad[-2:] = -g / (length * (2 - np.exp(-length)))
+    var_circ = grad @ s["C"] @ grad + (grad @ dp * psf_fwhm_err) ** 2
     sig_q = 2 * s["sig_e"] / (1 + (1 - s["q"]) / (1 + s["q"])) ** 2
     re_major, re_circ = s["re_major"], s["re_circ"]
     out.update(re_err_dex_noise=e_noise, re_err_dex_psf=e_psf, psf_slope=slope, q_err=float(sig_q),
-               re_err_dex=float(np.hypot(e_noise, e_psf)), re_circ_err_dex=float(np.hypot(e_noise, e_psf)), status="ok")
+               re_err_dex=float(np.hypot(e_noise, e_psf)), re_circ_err_dex=float(np.sqrt(max(var_circ, 0)) / np.log(10)), status="ok")
     if calibrate:
         kern = None
         if noise == "measured":
@@ -907,9 +958,19 @@ def segment_mask(images, ivars, x0, y0, nsig=2.0, smooth=1.5, grow=3, core=5):
     nsig, connected regions; the region holding the brightest smoothed pixel within `core` pixels of (x0, y0) is the target,
     all others are masked and grown by `grow` pixels.  Returns (other_mask, target_mask)."""
     from scipy import ndimage
-    num = sum(np.where(iv > 0, im * iv, 0.0) for im, iv in zip(images, ivars))
-    den = sum(np.clip(iv, 0, None) for iv in ivars)
+    names = _names(images, None)
+    ims = _per_band(images, names, "images")
+    num = np.zeros_like(ims[0], float)
+    den = np.zeros_like(num)
+    for im, iv in zip(ims, _per_band(ivars, names, "ivars")):
+        if np.shape(im) != num.shape or np.shape(iv) != num.shape:
+            raise ValueError("segmentation requires images and inverse variances on the same grid")
+        use = np.isfinite(im) & np.isfinite(iv) & (iv > 0)
+        num[use] += im[use] * iv[use]
+        den[use] += iv[use]
     good = den > 0
+    if not good.any():
+        return good, good.copy()
     sn = np.where(good, num / np.sqrt(np.where(good, den, 1)), 0.0)
     sn -= np.median(sn[good])
     sm = ndimage.gaussian_filter(sn, smooth)
@@ -919,9 +980,10 @@ def segment_mask(images, ivars, x0, y0, nsig=2.0, smooth=1.5, grow=3, core=5):
     smb = sm[max(0, iy - core):iy + core + 1, max(0, ix - core):ix + core + 1]
     tl = box.ravel()[np.argmax(np.where(box > 0, smb, -np.inf).ravel())] if (box > 0).any() else 0
     other = (lab > 0) & (lab != tl)
-    if other.any():
-        other = ndimage.binary_dilation(other, iterations=grow) & ~(lab == tl)
-    return other, (lab == tl) if tl > 0 else np.zeros(lab.shape, bool)
+    target = (lab == tl) if tl > 0 else np.zeros(lab.shape, bool)
+    if grow > 0 and other.any():
+        other = ndimage.binary_dilation(other, iterations=grow) & ~target
+    return other, target
 
 
 def catalogue_mask(cat, wcs, shape, ra0, dec0, fwhm_arcsec, pixscale, keep_arcsec=None, k_fwhm=2.0, k_re=3.0, keep_target=2.0):
@@ -965,7 +1027,8 @@ def psf_scale_from_stars(image, ivar, psf, xys, half=10, scales=np.linspace(0.8,
     for x, y in xys:
         ix, iy = int(round(x)), int(round(y))
         sl = (slice(iy - half, iy + half + 1), slice(ix - half, ix + half + 1))
-        if iy - half < 0 or ix - half < 0 or iy + half >= image.shape[0] or ix + half >= image.shape[1] or not (ivar[sl] > 0).all():
+        if (iy - half < 0 or ix - half < 0 or iy + half >= image.shape[0] or ix + half >= image.shape[1]
+                or not (np.isfinite(image[sl]) & np.isfinite(ivar[sl]) & (ivar[sl] > 0)).all()):
             out.append(np.nan); err.append(np.nan)
             continue
         d, iv = image[sl], ivar[sl]
@@ -1010,11 +1073,15 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
             continue
         sl = (slice(iy - half, iy + half + 1), slice(ix - half, ix + half + 1))
         d, iv = np.asarray(image[sl], float), np.asarray(ivar[sl], float)
-        if (iv <= 0).mean() > 0.02 or (iv[half - 2:half + 3, half - 2:half + 3] <= 0).any():
+        valid = np.isfinite(d) & np.isfinite(iv) & (iv > 0)
+        if (~valid).mean() > 0.02 or not valid[half - 2:half + 3, half - 2:half + 3].all():
             continue
-        pk = max(float(d.max() - np.median(d[0])), 0.0)
-        w = np.where(iv > 0, 1 / np.sqrt(1 / np.where(iv > 0, iv, 1.0) + (floor * pk) ** 2), 0.0)
-        st.append((d, w, x - ix + half, y - iy + half))
+        sky = np.median(d[0, valid[0]]) if valid[0].any() else np.median(d[valid])
+        pk = float(d[valid].max() - sky)
+        if pk <= 0:
+            continue
+        w = np.where(valid, 1 / np.sqrt(1 / np.where(valid, iv, 1.0) + (floor * pk) ** 2), 0.0)
+        st.append((np.where(valid, d, 0.0), w, x - ix + half, y - iy + half))
     if len(st) < min_stars:
         return None
 
@@ -1028,7 +1095,7 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
         q = least_squares(lambda q: one(j, q[1], q[2], q[0], np.log(1.8), 0.0, 0.0), [np.log(3.5), *st[j][2:4]], loss="soft_l1", x_scale="jac")
         alone.append(float(q.x[0]))
     n_dropped = 0
-    while True:
+    while len(st) > 1:
         dev = [abs(a - np.median(alone[:j] + alone[j + 1:])) for j, a in enumerate(alone)]
         if max(dev) <= max_dev:
             break
@@ -1040,6 +1107,8 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
     p0 = np.r_[np.median(alone), np.log(1.8), 0.0, 0.0, np.ravel([a[2:4] for a in st])]
     r = least_squares(lambda p: np.concatenate([one(j, p[4 + 2 * j], p[5 + 2 * j], *p[:4]) for j in range(len(st))]), p0,
                       loss="soft_l1", x_scale="jac", max_nfev=200)
+    if not r.success:
+        return None
     lf, lb, g1, g2 = r.x[:4]
     sc = [float(np.exp(least_squares(lambda q: one(j, q[1], q[2], lf + q[0], lb, g1, g2), [0.0, *r.x[4 + 2 * j:6 + 2 * j]], x_scale="jac").x[0]))
           for j in range(len(st))]
@@ -1055,8 +1124,8 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
             r2 = ((xx - x0) ** 2 + (yy - y0) ** 2).ravel()
             g = np.exp(-0.5 * r2[:, None] / sig ** 2) / (2 * np.pi * sig ** 2)
             sky = np.zeros((m.size, len(st)))
-            sky[:, j] = 1.0 / c[0]
-            rows.append(np.column_stack([g, sky]) * (c[0] * w.ravel())[:, None])
+            sky[:, j] = 1.0
+            rows.append(np.column_stack([c[0] * g, sky]) * w.ravel()[:, None])
             rhs.append((d.ravel() - c[0] * m - c[1]) * w.ravel())
         A, b = np.vstack(rows), np.concatenate(rhs)
         ridge = np.zeros((sig.size, A.shape[1]))

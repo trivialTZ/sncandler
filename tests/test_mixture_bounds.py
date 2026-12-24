@@ -1,7 +1,26 @@
+"""SYNTHETIC contrasts, ratio limits and mixture turnover checks."""
 import unittest
 import numpy as np
 from sncandler.mixture_bounds import binary_floor,endpoint_weights,ratio_upper,turnover
 class TestTurnover(unittest.TestCase):
+    def test_impossible_uncertainties_do_not_imply_a_precise_bound(self):
+        with self.assertRaises(ValueError):
+            ratio_upper([.4,.6],[[.01,.1],[.1,.01]],2.)
+        with self.assertRaises(ValueError):
+            ratio_upper([.4,.6],np.eye(2),np.nan)
+        c=np.eye(6)*.01
+        c[0,3]=c[3,0]=.1
+        with self.assertRaises(ValueError):
+            turnover([[.1,.2,.3],[.7,.6,.4]],c)
+        with self.assertRaises(ValueError):
+            endpoint_weights([0.,np.nan,1.],np.ones((3,1)))
+
+    def test_masked_input_gives_no_bound(self):
+        x=np.ma.array([[.1,.4],[.1,.4]],mask=[[0,1],[0,0]])
+        y=ratio_upper(x,np.zeros((2,2,2)),2.)
+        self.assertTrue(np.isnan(y[0]))
+        self.assertAlmostEqual(y[1],.25)
+
     def test_contrasts(self):
         rng=np.random.default_rng(85)
         x=np.column_stack([np.ones(101),rng.normal(size=(101,3))])
@@ -16,6 +35,16 @@ class TestTurnover(unittest.TestCase):
             np.testing.assert_allclose(g@x,0.,atol=1.e-10)
             self.assertAlmostEqual(g@y/(g@z),ref[0],10)
         with self.assertRaises(ValueError):endpoint_weights(x[:,1],x)
+
+    def test_endpoint_units(self):
+        x=np.arange(10.)
+        z=x%3+.3*x
+        w,r=endpoint_weights(z,np.c_[np.ones(len(x)),x])
+        for scale in (1.e-9,1.e9):
+            u,t=endpoint_weights(z*scale,np.c_[np.ones(len(x)),x*scale])
+            np.testing.assert_allclose(u,w,atol=1.e-10)
+            np.testing.assert_allclose(t/scale,r,atol=1.e-10)
+
     def test_pure(self):
         a=np.array([[[.2,.2,.8],[.7,.7,.3]],[[.1,.1,.9],[.3,.3,.7]]])
         z=turnover(a,np.zeros((2,6,6)))

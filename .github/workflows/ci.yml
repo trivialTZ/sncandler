@@ -19,6 +19,12 @@ concurrency:
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    env:
+      # pytest-xdist already runs independent workers on the available cores.
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
     timeout-minutes: 15       # a hanging test once used the full six hours
     strategy:
       fail-fast: false
@@ -39,7 +45,7 @@ jobs:
       - name: Install package and dev dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[salt,plots,archive,spectra,bounds,dev]"
+          python -m pip install -e ".[salt,plots,archive,spectra,bounds,dev]" dust_extinction
 
       - name: Static checks (ruff)
         run: ruff check src/
@@ -56,7 +62,14 @@ jobs:
         run: |
           sncandler data --sed --get
           python -c "from sncandler import hostspec; print(hostspec.ssp_mini())"
-          python -c "import sncosmo; print(*[sncosmo.Model(m).source.version for m in ('salt2', 'salt3')], *[sncosmo.get_bandpass(b).name for b in ('ztfg', 'ztfr', 'ztfi')])"
+          python - <<'PY'
+          import sncosmo
+          for model in ("salt2", "salt3"):
+              print(model, sncosmo.Model(model).source.version)
+          for band in ("ztfg", "ztfr", "ztfi"):
+              print(sncosmo.get_bandpass(band).name)
+          print("Vega r reference", sncosmo.get_magsystem("vega").zpbandflux(sncosmo.get_bandpass("ztfr")))
+          PY
 
       - name: Run offline unit tests
         run: pytest -q -n auto --dist loadfile --timeout 180 -rs --durations 10

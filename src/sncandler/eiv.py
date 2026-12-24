@@ -39,8 +39,10 @@ because maximising over three means per survey makes the scatters too small and 
 
 import numpy as np
 from scipy.optimize import minimize
-from scipy.special import log_ndtr, ndtr
+from scipy.special import log_ndtr, logsumexp, ndtr
 from scipy.stats import chi2
+
+from .samples import floats, host_key, row_labels
 
 LOG2PI = np.log(2 * np.pi)
 NAMES = ('M', 'alpha', 'beta', 'gamma', 'log_sigma_int', 'mu_x', 'delta_x', 'log_sigma_x', 'mu_c', 'delta_c',
@@ -56,36 +58,55 @@ PAIRS = ((0, 3), (5, 6), (8, 9))          # (value at L = 0, change with L) for 
 
 class EIVData:
     """y (n, 3) observed (mB, x1, c); Sig (n, K, 3, 3) measurement covariance per state; logw (n, K) log state
-    probabilities; mu (n,) mu_th; vpec (n,); L (n,) low-mass indicator; groups (n,) bootstrap groups; trunc (lo, hi) the colour
+    weights (normalised per row, equal if None); mu (n,) mu_th; vpec (n,) distance variance in mag²; L (n,) low-mass
+    indicator; groups (n,) bootstrap groups; trunc (lo, hi) the colour
     window the rows WERE cut to; survey (n,) label: one zero point, mean x1 and mean c each.  Rows with nan, with an impossible
-    covariance or outside the window are refused by number."""
+    covariance or outside the window are refused by number. For multiple surveys and K > 1, the correction for nuisance
+    means uses the state-averaged precision, an approximation to the integral over a mixture."""
 
     def __init__(self, y, Sig, logw, mu, vpec, L, groups=None, trunc=None, survey=None):
-        self.y = np.asarray(y, float)
-        Sig = np.asarray(Sig, float)
+        self.y = floats(y)
+        Sig = floats(Sig)
         if Sig.ndim == 3:
             Sig = Sig[:, None]
+        if Sig.ndim != 4 or Sig.shape[2:] != (3, 3) or not all(Sig.shape[:2]):
+            raise ValueError(f'Sig has shape {Sig.shape}, need (n, 3, 3) or (n, K, 3, 3) with rows and measurement states')
         self.Sig = Sig
-        self.logw = np.zeros(Sig.shape[:2]) if logw is None else np.asarray(logw, float).reshape(Sig.shape[:2])
-        self.mu, self.vpec = np.asarray(mu, float), np.asarray(vpec, float)
-        self.L = np.asarray(L, float)
-        self.groups = np.arange(len(self.mu)).astype(str) if groups is None else np.asarray(groups).astype(str)
-        self.trunc = trunc
-        self.n, self.K = Sig.shape[0], Sig.shape[1]
+        self.n, self.K = Sig.shape[:2]
+        self.logw = np.full((self.n, self.K), -np.log(self.K))
+        if logw is not None:
+            lw = floats(logw)
+            if lw.shape == (self.n,) and self.K == 1:
+                lw = lw[:, None]
+            if lw.shape != self.logw.shape:
+                raise ValueError(f'logw has shape {lw.shape}, need {self.logw.shape}')
+            norm = logsumexp(lw, axis=1)
+            _refuse(~np.isfinite(norm), 'have invalid or all-zero measurement-state weights')
+            self.logw = lw - norm[:, None]
+        self.mu, self.vpec, self.L = floats(mu), floats(vpec), floats(L)
+        self.groups = np.arange(self.n).astype(str) if groups is None else host_key(groups, self.n)
+        if self.y.shape != (self.n, 3) or any(a.shape != (self.n,) for a in (self.mu, self.vpec, self.L)):
+            raise ValueError(f'need y of shape ({self.n}, 3) and mu, vpec, L each of shape ({self.n},)')
         self.surveys, self.sv = (), np.zeros(self.n, int)
         if survey is not None:
-            u, self.sv = np.unique(np.asarray(survey).astype(str), return_inverse=True)
+            u, self.sv = np.unique(row_labels(survey, self.n, 'survey').astype(str), return_inverse=True)
             self.surveys = tuple(map(str, u))
-        if any(len(v) != self.n for v in (self.y, self.mu, self.vpec, self.L, self.sv, self.groups)):
-            raise ValueError(f'the inputs have different lengths; the covariance has {self.n} rows')
-        ok = np.isfinite(self.y).all(1) & np.isfinite(self.mu + self.vpec + self.L) & np.isfinite(Sig).all((1, 2, 3))
-        _refuse(~ok, 'have nan or masked values in mB, x1, c, their covariance, mu, sigma_mu or the host variable')
+        ok = np.isfinite(self.y).all(1) & np.isfinite(self.mu) & np.isfinite(self.vpec) & np.isfinite(self.L)
+        _refuse(~ok, 'have nan or masked values in mB, x1, c, mu, sigma_mu or the host variable')
+        _refuse(self.vpec < 0, 'have negative distance variance')
         check_covariance(Sig)
+        self.trunc = None
         if trunc is not None:
+            window = floats(trunc)
+            if window.shape != (2,) or not window[0] < window[1]:
+                raise ValueError('the colour window must have two limits with lo < hi')
+            if tuple(window) == (-np.inf, np.inf):
+                return
+            self.trunc = tuple(window)
             if self.K != 1:
                 raise ValueError('truncation is implemented for the single-state likelihood only')
-            _refuse((self.y[:, 2] < trunc[0]) | (self.y[:, 2] > trunc[1]),
-                    f'have a colour outside the window {tuple(trunc)}: the window describes a cut, it does not make it; drop them first')
+            _refuse((self.y[:, 2] < window[0]) | (self.y[:, 2] > window[1]),
+                    f'have a colour outside the window {self.trunc}: the window describes a cut, it does not make it; drop them first')
 
     def subset(self, idx):
         o = object.__new__(EIVData)
@@ -99,7 +120,10 @@ class EIVData:
         """The same rows with another host variable."""
         o = object.__new__(EIVData)
         o.__dict__.update(self.__dict__)
-        o.L = np.asarray(L, float)
+        o.L = floats(L)
+        if o.L.shape != (self.n,):
+            raise ValueError(f'L has shape {o.L.shape}, need ({self.n},)')
+        _refuse(~np.isfinite(o.L), 'have nan or masked values in the host variable')
         return o
 
 
@@ -112,13 +136,21 @@ def _refuse(bad, why):
 def check_covariance(Sig):
     """Raise ValueError with the row numbers unless every (..., 3, 3) covariance is possible: no negative variance, no correlation
     above 1, no negative eigenvalue (three correlations below 1 can still contradict each other)."""
+    Sig = floats(Sig)
+    if Sig.shape[-2:] != (3, 3):
+        raise ValueError(f'covariance has shape {Sig.shape}, need (..., 3, 3)')
+    if Sig.ndim == 2:
+        Sig = Sig[None]
     d2 = np.einsum('...ii->...i', Sig)
     over = lambda q: q.any(tuple(range(1, q.ndim)))  # noqa: E731
+    _refuse(over(~np.isfinite(Sig)), 'have a non-finite or masked covariance')
     _refuse(over(d2 < 0), 'have a negative variance')
     d = np.sqrt(d2)
     dd = d[..., :, None] * d[..., None, :]
     r = np.where(dd > 0, Sig / np.where(dd > 0, dd, 1.), np.where(np.abs(Sig) > 0, np.inf, 0.))
     _refuse(over(np.abs(r) > 1 + 1e-6), 'have a correlation above 1: released tables do; drop or repair them')
+    # The likelihood reads the upper triangle.  Never certify a different matrix by averaging inconsistent triangles.
+    _refuse(over(~np.isclose(r, np.swapaxes(r, -1, -2), rtol=1e-7, atol=1e-10)), 'have a covariance that is not symmetric')
     _refuse(over(np.linalg.eigvalsh(.5 * (r + np.swapaxes(r, -1, -2))) < -EIG_TOL),
             'have a covariance that is not positive definite (its correlations contradict each other); drop or repair them')
 
@@ -258,7 +290,8 @@ def nll_grad(theta, D, rho_free=False, want_grad=True):
         ra = np.exp(-.5 * a_ * a_ - .5 * np.log(2 * np.pi) - logP)
         rb = np.exp(-.5 * b_ * b_ - .5 * np.log(2 * np.pi) - logP)
         dlp_dmc = -(rb - ra) / t
-        dlp_dlsc = -(b_ * rb - a_ * ra) * sc2 / (t * t)
+        # At an open end of a one-sided cut, lim x phi(x) = 0.
+        dlp_dlsc = (np.where(np.isfinite(a_), a_, 0.) * ra - np.where(np.isfinite(b_), b_, 0.) * rb) * sc2 / (t * t)
         gc = gc + dlp_dmc
         g[8] = np.sum(gc)
         g[9] = np.sum(L * gc)
@@ -396,6 +429,15 @@ def fit(D, rho_free=False, warm=None, starts=None, maxiter=3000, fixed=None):
     return out
 
 
+def _fit_issue(f):
+    """When a fit is unusable, give the same reason in the estimator, resampling and tests."""
+    if f['failed']:
+        return f['reason']
+    if f['stuck']:
+        return f"{', '.join(f['stuck'])} stopped at a bound"
+    return '' if f['converged'] else 'the fit did not converge'
+
+
 def lr_test(D, names='gamma', value=0., rho_free=False, fixed=None):
     """Likelihood ratio of names free against names held at value (one name or several).
 
@@ -406,9 +448,11 @@ def lr_test(D, names='gamma', value=0., rho_free=False, fixed=None):
     Returns dict(lr, df, p, free, held, reason); lr and p are nan, with the reason, when the rows cannot tell or a fit went wrong.
     """
     names = [names] if isinstance(names, str) else list(names)
+    if not names or len(set(names)) != len(names) or set(names).intersection(fixed or {}):
+        raise ValueError('lr_test requires one or more distinct free parameters')
     f0 = fit(D, rho_free, fixed=dict(fixed or {}, **dict.fromkeys(names, float(value))))
     f1 = f0 if f0['failed'] else fit(D, rho_free, warm=f0['theta'], fixed=fixed)
-    why = [f['reason'] if f['failed'] else f"{', '.join(f['stuck'])} at a bound" for f in (f0, f1) if f['failed'] or f['stuck']]
+    why = list(filter(None, map(_fit_issue, (f0, f1))))
     why += [f"{n}: {f1['cannot'][n]}" for n in names if n in f1.get('cannot', {})]
     lr = np.nan if why else max(2 * (f0['nll'] - f1['nll']), 0.)
     return dict(lr=lr, df=len(names), p=float(chi2.sf(lr, len(names))), free=f1, held=f0, reason='; '.join(why))

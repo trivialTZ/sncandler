@@ -66,8 +66,9 @@ class Registry(unittest.TestCase):
         self.assertEqual(Path(sncandler.__file__).resolve().parents[2], ROOT)
 
     def test_shipped_tables_and_an_empty_answer(self):
-        self.assertTrue(any('5" hides' in x for x in sources.traps().trap))          # quotes in the shipped table are read, not shown twice
-        t = sources.find("ztf", group="nogroup"); self.assertEqual((len(t), list(t.columns)), (0, sources.COLUMNS))
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, SNCANDLER_PRIVATE=d):
+            self.assertTrue(any('5" hides' in x for x in sources.traps().trap))      # quotes in the shipped table are read, not shown twice
+            t = sources.find("ztf", group="nogroup"); self.assertEqual((len(t), list(t.columns)), (0, sources.COLUMNS))
 
     def test_nothing_private_ships(self):
         bad = []
@@ -103,3 +104,66 @@ class Registry(unittest.TestCase):
 
 
 if __name__ == "__main__": unittest.main()
+
+
+def test_synthetic_registry_headers_and_policies(tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.setenv("SNCANDLER_PRIVATE", str(tmp_path))
+    f = tmp_path / "sources.tsv"
+    f.touch()
+    sources.add("first", group="g", what="first entry", policy="internal")
+    assert sources.table().iloc[0].key == "first"
+    f.write_text("group\tkey\tpolicy\twhat\n")
+    sources.add("second", group="g", what="second entry", policy="internal")
+    assert sources.table().iloc[0].key == "second"
+    for contents in ("group\twhat\tpolicy\ng\tw\tp\n", "key\twhat\na\tx\tbad\n", "key\tkey\na\tb\n",
+                     "key\twhat\na\tx\na\ty\n", "key\twhat\n\tx\n"):
+        f.write_text(contents)
+        with pytest.raises(ValueError, match="sources.tsv"):
+            sources.table()
+    f.write_text("key\tgroup\twhat\tpolicy\n")
+    for i, p in enumerate(("publication prohibited", "free to preview", "public after 2030", "public in 2029",
+                           "public, restricted", "public, no publication", "public when approved")):
+        sources.add(f"hold{i}", group="g", what="placeholder", policy=p)
+    with pytest.warns(UserWarning):
+        assert sources.find(publishable=True, group="g").empty
+    monkeypatch.setattr(sources, "DATA", tmp_path)
+    with pytest.raises(ValueError):
+        sources.add("rejected", public=True, group="g", what="w", policy="internal")
+    with pytest.raises(ValueError):
+        sources.add("rejected", public=True, group="g", what="w", policy="public", local_path="local/test")
+    with pytest.raises(ValueError):
+        sources.add(" ", public=True, group="g", what="w", policy="public")
+
+
+def test_public_rows_never_take_private_paths(tmp_path, monkeypatch):
+    """SYNTHETIC public and private registries, including a public table with optional path columns."""
+    import pytest
+    public, private = tmp_path / "public", tmp_path / "private"
+    public.mkdir()
+    monkeypatch.setattr(sources, "DATA", public)
+    monkeypatch.setenv("SNCANDLER_PRIVATE", str(private))
+    f = public / "sources.tsv"
+    f.write_text("\t".join(sources.COLUMNS) + "\n")
+    for field in ("local_path", "remote_paths"):
+        with pytest.raises(ValueError):
+            sources.add("example", public=True, group="g", what="w", policy="public", **{field: "private/location"})
+    assert "private/location" not in f.read_text()
+    sources.add("example", public=True, group="g", what="w", policy="public")
+    assert "example" in sources.show("example", publishable=True)
+    assert not private.exists()
+
+
+def test_conditional_release_is_not_an_unconditional_public_row(tmp_path, monkeypatch):
+    import pytest
+    import warnings
+    monkeypatch.setenv("SNCANDLER_PRIVATE", str(tmp_path))
+    sources.add("conditional", group="g", what="SYNTHETIC", policy="public from each image's ipac_pub_date")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        assert "conditional" not in set(sources.find(publishable=True).key)
+    with pytest.raises(ValueError, match="publishable"):
+        sources.show("conditional", publishable=True)
+    assert "SYNTHETIC" in sources.show("conditional")
+    with pytest.raises(KeyError):
+        sources.show("unknown_key", publishable=True)

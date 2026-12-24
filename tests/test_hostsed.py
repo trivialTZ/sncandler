@@ -1,6 +1,7 @@
 """Offline tests of hostsed: unit conversions, the one-conversion-once ledger, catalogue readers on SYNTHETIC rows, and the
 grid fit on SYNTHETIC galaxies of known answer.  No network.  Run: python -m unittest discover -s tests"""
 import json, math, sys, unittest
+from unittest import mock
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
@@ -9,6 +10,17 @@ from sncandler import hostsed as H
 
 
 class Units(unittest.TestCase):
+    def test_invalid_measurements_never_enter_the_likelihood(self):
+        x = np.ma.array([2., 3.], mask=[0, 1])
+        for val in (H.nmgy_to_ujy(x), H.abmag_to_ujy(x), H.sdss_asinh_to_ujy(x, .02, "r")[0]):
+            self.assertTrue(np.isnan(val[1]))
+        t, _ = H.combine([H.Measurement("decam_g", pd.NA, 1., "LS", "total"),
+                          H.Measurement("decam_r", np.ma.masked, 1., "LS", "total"),
+                          H.Measurement("galex_fuv", np.nan, np.nan, "UV", "limit", status="limit", limit=-1.)], .02)
+        self.assertFalse(t.fit.any())
+        with self.assertRaisesRegex(ValueError, "floor"):
+            H.combine([H.Measurement("decam_g", -1., 1., "LS", "total")], .02, floors={"decam_g": -.1})
+
     def test_nanomaggies_keep_negative(self):
         f, e = H.nmgy_to_ujy([1.0, -2.0], [4.0, 0.0])
         np.testing.assert_allclose(f, [3.631, -7.262])
@@ -176,6 +188,69 @@ class Readers(unittest.TestCase):
         self.assertAlmostEqual(t[0].ab_offset, 0.894)
         p = H.ps1_measurements({"gKronMag": 17.0, "gKronMagErr": 0.01}, "gr")
         self.assertEqual([(x.band, x.status) for x in p], [("ps1_g", "ok"), ("ps1_r", "no_data")])
+
+
+class Assembly(unittest.TestCase):
+    """SYNTHETIC survey replies with a missing r flux, a failed dust service and a large-host routing error."""
+
+    def tractor(self):
+        return pd.DataFrame([dict(ra=30., dec=10., type="EXP", shape_r=1., shape_e1=.1, shape_e2=0., sersic=1.,
+                                  flux_g=10., flux_ivar_g=25., mw_transmission_g=.8, flux_r=0., flux_ivar_r=0.,
+                                  release=9010, ls_id=9907736875173635, sep=.15)])
+
+    def test_forced_images_do_not_silently_switch_to_catalogue_photometry(self):
+        from sncandler import bigphot
+        with mock.patch.object(bigphot, "galaxy", return_value=None), mock.patch.object(H, "_ls_rows", return_value=self.tractor()):
+            ph = H.assemble(30., 10., .01, large="always", ebv_sfd=.02, sources=("ls",))
+        self.assertEqual(ph.checks["method"], "bigphot")
+        self.assertTrue(ph.checks["bad"])
+        self.assertFalse(ph.table.fit.any())
+
+    def test_partial_optical_and_explicit_fit_switches(self):
+        p = pd.DataFrame([dict(gKronMag=17., gKronMagErr=.02, rKronMag=16.5, rKronMagErr=.02)])
+        x = pd.DataFrame([{"J.ext": 12., "e_J.ext": .03, "_r": .1}])
+        with mock.patch.object(H, "_ls_rows", return_value=self.tractor()), mock.patch.object(H, "ps1_kron", return_value=p), \
+                mock.patch.object(H.query, "vizier", return_value=x):
+            ph = H.assemble(30., 10., .2, sources=("ls", "ps1", "2mass"), ebv_sfd=.02,
+                            use_2mass=True, fit={"ps1_r": True, "2mass_j": False})
+        use = ph.table.set_index("band").fit
+        self.assertEqual(ph.host["ls_id"], 9907736875173635)
+        self.assertTrue(use.decam_g and use.ps1_r)
+        self.assertFalse(use.ps1_g or use["2mass_j"])
+
+    def test_dust_service_failure_preserves_transmissions_and_marks_unusable_bands(self):
+        p = pd.DataFrame([dict(gKronMag=17., gKronMagErr=.02)])
+        down = H.query.SourceDown("SYNTHETIC service outage")
+        with mock.patch.object(H, "_ls_rows", return_value=self.tractor()), mock.patch.object(H, "ps1_kron", return_value=p), \
+                mock.patch.object(H.query, "irsa_ebv", side_effect=down), mock.patch.object(H, "galex_catalog", side_effect=down):
+            ph = H.assemble(30., 10., .2, sources=("ls", "galex", "ps1"))
+        t = ph.table.set_index("band")
+        self.assertAlmostEqual(t.loc["decam_g", "flux"], 10 * 3.631 / .8)
+        self.assertEqual(t.loc["galex_nuv", "status"], "source_down")
+        self.assertEqual(t.loc["ps1_g", "status"], "rejected")
+        self.assertTrue(ph.checks["warnings"])
+
+    def test_no_measurements_do_not_require_a_foreground_query(self):
+        with mock.patch.object(H, "_ls_rows", side_effect=H.query.SourceDown("SYNTHETIC")), \
+                mock.patch.object(H.query, "irsa_ebv", side_effect=AssertionError("no data needing extinction")):
+            ph = H.assemble(30., -50., .2, sources=("ls", "ps1"))
+        t = ph.table.set_index("band")
+        self.assertEqual(t.loc["decam_g", "status"], "source_down")
+        self.assertEqual(t.loc["ps1_g", "status"], "not_covered")
+        self.assertFalse(t.fit.any())
+
+    def test_shared_legacy_surveys_reader_uses_only_primary_objects(self):
+        from astropy.table import Table
+        import io
+        tab = Table(dict(ra=[30., 30.0001], dec=[10., 10.], brick_primary=["False", "True"],
+                         release=[9010, 9010], brickid=[10, 10], objid=[1, 2], flux_w4=[20., -3.]))
+        buf = io.BytesIO()
+        tab.write(buf, format="fits")
+        with mock.patch.object(H.query, "fetch", return_value=buf.getvalue()) as read:
+            full = H._ls_rows(30., 10., 30.)
+            self.assertEqual(read.call_count, 1)
+        self.assertEqual(full.flux_w4.tolist(), [-3.])
+        self.assertEqual(full.ls_id.tolist(), [(9010 << 40) | (10 << 16) | 2])
 
 
 def synthetic_table(bands, z, M, logz, av, logm, rng=None, snr_floor=True):

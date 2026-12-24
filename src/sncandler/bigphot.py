@@ -19,7 +19,8 @@ What assemble(ra, dec, z) does
    clusters and nucleus stay; other catalogued galaxies (D25 ellipse x 1.2; not knots of the target, not a galaxy that holds
    the target).  A masked or uncovered pixel takes the value of the pixel point-symmetric through the centre if that one is
    good, else the mean of its elliptical ring (a median sits below the mean light).
-4. Sky: an elliptical annulus outside the aperture, sources clipped, 16 sectors; level = median of the sector means.  Its
+4. Sky: an elliptical annulus outside the aperture, 16 sectors. Fit a plane to the retained sector means at their actual
+   pixel centroids and subtract it before filling holes. With symmetric coverage its central level is their mean. Its
    error (scatter of the sector means about a plane, which cancels in a symmetric aperture, plus half the inner-outer
    difference) enters the total as area x error.  Photon-counting images (short GALEX tiles: most pixels 0) use means.
 5. One aperture for all bands (matched-aperture colours): semi-major axis APERTURE x a25, enlarged to 1.2 x the largest
@@ -30,7 +31,7 @@ Totals are in microJy (AB) per hostsed.Measurement; Milky Way dust and floors ar
 Failed bands are filled from z0MGS integrated fluxes (UV and WISE only, source 'z0MGS_DR1') where fallback=True; without
 any optical image 2MASS J H Ks totals are fitted instead.
 
-Sky convention (measured, validate_bigphot.py inject): the sky is the MEAN of all unmasked annulus pixels, so faint
+Sky convention (measured, validate_bigphot.py inject): sector means use all unmasked annulus pixels, so faint
 stars and background galaxies cancel between aperture and annulus.  The usual source-clipped sky leaves them in the
 total: SYNTHETIC discs added to real empty fields come out 8 % (W1), 5 % (r) and 17 % (NUV) too bright that way, ours
 within 2 %.  Published atlases (z0MGS, DustPedia, the GALEX atlas) are therefore brighter than ours by 0.03-0.1 mag in W1
@@ -173,9 +174,13 @@ def candidates(ra, dec, radius=1800.0, deep=False):
         t = sga2020(ra, dec, radius)
         if len(t):
             d25 = pd.to_numeric(t.d25_leda, errors="coerce") * 30.0
+            ba, pa = (pd.to_numeric(t[k], errors="coerce") for k in ("ba", "pa"))
+            measured = (ba > 0) & (ba <= 1)
+            ba = ba.where(measured, pd.to_numeric(t.ba_leda, errors="coerce"))
+            pa = pa.where(measured & np.isfinite(pa) & ~pa.isin([-99., -999.]), pd.to_numeric(t.pa_leda, errors="coerce"))
             parts.append(pd.DataFrame({"name": t.galaxy.astype(str), "pgc": pd.to_numeric(t.pgc, errors="coerce"), "ra": t.ra.astype(float),
-                                       "dec": t.dec.astype(float), "a25": d25, "q": pd.to_numeric(t.ba, errors="coerce").fillna(t.ba_leda),
-                                       "pa_deg": pd.to_numeric(t.pa, errors="coerce").fillna(t.pa_leda), "source": "SGA-2020",
+                                       "dec": t.dec.astype(float), "a25": d25, "q": ba,
+                                       "pa_deg": pa, "source": "SGA-2020",
                                        "a26": pd.to_numeric(t.d26, errors="coerce") * 30.0, "r50_r": pd.to_numeric(t.r_sma50, errors="coerce"),
                                        "mtot_r": pd.to_numeric(t.r_cog_params_mtot, errors="coerce"), "group": t.group_name.astype(str)}))
     except query.SourceDown as e:
@@ -198,7 +203,8 @@ def candidates(ra, dec, radius=1800.0, deep=False):
             s4 = s4g(ra, dec, radius)
             if len(s4):
                 parts.append(pd.DataFrame({"name": s4.object.astype(str), "pgc": np.nan, "ra": s4.ra.astype(float), "dec": s4.dec.astype(float),
-                                           "a25": 3.0 * 10 ** pd.to_numeric(s4.logd25, errors="coerce"), "q": 10 ** -pd.to_numeric(s4.logr25, errors="coerce").fillna(0.0),
+                                           "a25": 3.0 * 10. ** pd.to_numeric(s4.logd25, errors="coerce"),
+                                           "q": 10. ** -pd.to_numeric(s4.logr25, errors="coerce").clip(lower=0.).fillna(0.0),
                                            "pa_deg": pd.to_numeric(s4.pa, errors="coerce"), "source": "S4G"}))
         except query.SourceDown as e:
             down.append(f"S4G: {e}")
@@ -209,7 +215,9 @@ def candidates(ra, dec, radius=1800.0, deep=False):
         out.attrs["down"] = down
         return out
     c = pd.concat(parts, ignore_index=True)
-    c = c[c.a25.notna() & (c.a25 > 0)]
+    c = c[np.isfinite(c.a25) & (c.a25 > 0)].copy()
+    c["q"] = c.q.where((c.q > 0) & (c.q <= 1.))
+    c["pa_deg"] = c.pa_deg.mask(c.pa_deg.isin([-99., -999.]))
     keep = []                           # one row per galaxy: the first catalogue (SGA, HyperLEDA, S4G) wins within 0.1 a25
     for i, r in c.iterrows():
         if not any(sky.separation(r.ra, r.dec, c.ra[k], c.dec[k]) < max(3.0, 0.1 * min(r.a25, c.a25[k])) for k in keep):
@@ -287,15 +295,17 @@ def _cf4_table():
 
 def cf4(ra, dec, radius=30.0, pgc=None):
     """Cosmicflows-4 distance (Tully+23, VizieR J/ApJ/944/94, shipped as data/cf4_distances.csv.gz: 55,877 galaxies) of the
-    galaxy with this PGC number, else the nearest within radius arcsec: dict(mu, mu_err, kind, note) or None.
+    galaxy with this PGC number, or the nearest within radius arcsec if no positive PGC number was given:
+    dict(mu, mu_err, kind, note) or None.
     Choice: the galaxy's own modulus when its error is <= 0.15 mag (Cepheid, TRGB, SBF, maser present), else its group's
     mean modulus when the group has more members and a smaller error, else the galaxy's own (Tully-Fisher / FP)."""
     t, tree = _cf4_table()
     k = None
-    if pgc is not None and np.isfinite(pgc):
-        hit = np.flatnonzero(t.pgc.to_numpy() == int(pgc))
+    pgc = pd.to_numeric(pgc, errors="coerce")
+    if np.isfinite(pgc) and pgc > 0:
+        hit = np.flatnonzero(t.pgc.to_numpy() == pgc)
         k = int(hit[0]) if len(hit) else None
-    if k is None:
+    else:
         d, i = tree.query(sky.unit_vectors(ra, dec)[0], distance_upper_bound=sky.chord(radius))
         k = int(i) if np.isfinite(d) else None
     if k is None:
@@ -305,9 +315,20 @@ def cf4(ra, dec, radius=30.0, pgc=None):
         return dict(mu=float(r.dm_ladder), mu_err=float(r.e_dm_ladder), kind="ladder", note=f"PGC {int(r.pgc)}, {r.ladder}")
     if r.e_dm <= 0.15:
         return dict(mu=float(r.dm), mu_err=float(r.e_dm), kind="combined", note=f"PGC {int(r.pgc)}, all methods")
-    if r.n_group > 1 and np.isfinite(r.e_dm_group) and r.e_dm_group < r.e_dm:
+    # Some CF4 groups have (0, 0) instead of a modulus and error. They are not at 10 pc.
+    if r.n_group > 1 and r.dm_group > 0 and 0 < r.e_dm_group < r.e_dm:
         return dict(mu=float(r.dm_group), mu_err=float(r.e_dm_group), kind="group", note=f"PGC {int(r.pgc)} in group {int(r.gpgc)} ({int(r.n_group)} members)")
+    if np.isfinite(r.dm_ladder):
+        return dict(mu=float(r.dm), mu_err=float(r.e_dm), kind="combined", note=f"PGC {int(r.pgc)}, all methods including {r.ladder}")
     return dict(mu=float(r.dm), mu_err=float(r.e_dm), kind="tf_fp", note=f"PGC {int(r.pgc)}, Tully-Fisher / fundamental plane")
+
+
+def _match_pgc(t, pgc):
+    """Keep the requested galaxy in a distance-sorted cone when its identifier is known."""
+    pgc = pd.to_numeric(pgc, errors="coerce")
+    if np.isfinite(pgc) and pgc > 0:
+        return t[pd.to_numeric(t.pgc, errors="coerce") == pgc] if "pgc" in t else t.iloc[:0]
+    return t
 
 
 FLOW_Z = 0.01             # from this redshift on, the Hubble flow is a better distance than Tully-Fisher / group / compiled ones (only a ladder distance replaces it)
@@ -326,11 +347,12 @@ def distance(ra, dec, z=None, *, pgc=None, sources=("cf4", "z0mgs", "s4g"), matc
     measured at redshift distances (0.055 dex for H0 70).  flow_z=None keeps the catalogue order at every redshift.
 
     Order: Cosmicflows-4 (cf4(): the galaxy's ladder distance, else its group's, else its Tully-Fisher / fundamental-plane
-    distance; offline), the distance adopted by z0MGS (Leroy+19: EDD / Cosmicflows where available, else flow), the mean
+    distance; offline), the distance adopted by z0MGS (Leroy+19: EDD / Cosmicflows where available, else flow,
+    assume 0.1 dex if the distance error is missing or invalid), the mean
     redshift-independent distance of S4G (NED-D), else the Hubble flow at z (H0 = h0, flat LCDM Om 0.3) with sigma_v km/s
     of peculiar velocity (c z_cmb - 75 D of Cosmicflows-4 ladder distances, one per group: 1.48 MAD 430 km/s within 5 Mpc, 320-350 at
-    5-20, 250-270 at 20-60, where heliocentric redshifts give 400).  kind: 'ladder', 'combined' (CF4 all methods, error <= 0.15
-    mag), 'group', 'tf_fp', 'ladder_or_flow' (z0MGS), 'hubble'.  Without z > 0 and without a catalogue distance: None.  A ladder distance does not depend on H0; a Hubble-flow one does (keep h0 equal to the sample's)."""
+    5-20, 250-270 at 20-60, where heliocentric redshifts give 400).  kind: 'ladder', 'combined' (CF4 all methods),
+    'group', 'tf_fp', 'ladder_or_flow' (z0MGS), 'hubble'.  Without z > 0 and without a catalogue distance: None.  A ladder distance does not depend on H0; a Hubble-flow one does (keep h0 equal to the sample's)."""
     notes = []
     far = flow_z is not None and z is not None and np.isfinite(z) and z >= flow_z
     if "cf4" in sources:
@@ -347,28 +369,35 @@ def distance(ra, dec, z=None, *, pgc=None, sources=("cf4", "z0mgs", "s4g"), matc
         sources = ()
     if "z0mgs" in sources:
         try:
-            t = z0mgs(ra, dec, match_arcsec)
-            if len(t) and pd.notna(t.dist_mpc.iloc[0]) and float(t.dist_mpc.iloc[0]) > 0:
-                d, e = float(t.dist_mpc.iloc[0]), float(t.e_dist_dex.iloc[0]) if pd.notna(t.e_dist_dex.iloc[0]) else 0.1
+            t = _match_pgc(z0mgs(ra, dec, match_arcsec), pgc)
+            if len(t) and pd.notna(t.dist_mpc.iloc[0]) and 0 < float(t.dist_mpc.iloc[0]) < np.inf:
+                d, e = float(t.dist_mpc.iloc[0]), pd.to_numeric(t.iloc[0].get("e_dist_dex"), errors="coerce")
+                if not 0 < e < np.inf:
+                    e = 0.1
+                    notes.append("z0MGS distance uncertainty missing or invalid, assumed 0.1 dex")
                 return _dist(5 * np.log10(d) + 25, 5 * e, f"z0MGS adopted distance (Leroy+19), {t.pgc_name.iloc[0]}", "ladder_or_flow", "; ".join(notes))
         except query.SourceDown as e:
             notes.append(f"z0MGS not reachable ({str(e)[:80]})")
     if "s4g" in sources:
         try:
             t = s4g(ra, dec, match_arcsec)
-            if len(t) and pd.notna(t.dmean.iloc[0]) and float(t.dmean.iloc[0]) > 0:
+            if len(t) and pd.notna(t.dmean.iloc[0]) and 0 < float(t.dmean.iloc[0]) < np.inf:
                 d = float(t.dmean.iloc[0])
-                sd = float(t.dstd.iloc[0]) if pd.notna(t.dstd.iloc[0]) and float(t.dstd.iloc[0]) > 0 else 0.2 * d
+                sd = float(t.dstd.iloc[0]) if pd.notna(t.dstd.iloc[0]) and 0 < float(t.dstd.iloc[0]) < np.inf else 0.2 * d
                 return _dist(5 * np.log10(d) + 25, 5 / np.log(10) * max(sd, 0.1 * d) / d, f"S4G mean redshift-independent distance, {t.object.iloc[0]}", "ladder", "; ".join(notes))
         except query.SourceDown as e:
             notes.append(f"S4G not reachable ({str(e)[:80]})")
     if z is None or not np.isfinite(z) or z <= 0:
         return None
+    if not (0 <= sigma_v < np.inf and 0 < h0 < np.inf):
+        raise ValueError("flow distance requires finite sigma_v >= 0 and H0 > 0")
     cos = sky.COSMO if h0 == 70.0 else sky.Cosmology(H0=h0)
     zh = z if z_hel is None else z_hel
     d = float(cos.luminosity_mpc(z, zh))
     ez = sigma_v / sky.C_KMS
-    lo, hi = float(cos.luminosity_mpc(max(z - ez, 1e-5), zh)), float(cos.luminosity_mpc(z + ez, zh))
+    lo, hi = float(cos.luminosity_mpc(max(z - ez, min(z, 1e-5)), zh)), float(cos.luminosity_mpc(z + ez, zh))
+    if not (0 < lo <= d <= hi < np.inf):
+        raise ValueError("flow distance or its uncertainty lies outside the cosmology grid")
     return _dist(5 * np.log10(d) + 25, 2.5 * np.log10(hi / lo), f"Hubble flow at z_cmb = {z:.5f}, H0 {h0:g}, {sigma_v:g} km/s peculiar velocity", "hubble", "; ".join(notes))
 
 
@@ -380,9 +409,10 @@ def _dist(mu, emu, source, kind, note):
 def z_cmb_for_distance(d_l_mpc, z_hel):
     """The z_cmb at which hostsed.fit's cosmology (sky.COSMO) gives luminosity distance d_l_mpc with this z_hel:
     (1 + z_hel) D_M(z_cmb) = D_L.  Use it to hand hostsed.fit a measured distance: fit(phot, z_hel, z_cmb_for_distance(D, z_hel))."""
+    if not (-1 < float(z_hel) < np.inf and 0 < float(d_l_mpc) <= (1 + float(z_hel)) * sky.COSMO._dm[-1]):
+        raise ValueError("expected a positive luminosity distance in Mpc within the cosmology grid")
     dm = float(d_l_mpc) / (1 + float(z_hel))
-    zz = sky.COSMO._z
-    return float(np.interp(dm, sky.COSMO._dm, zz))
+    return float(np.interp(dm, sky.COSMO._dm, sky.COSMO._z))
 
 
 def fit(phot, z_hel, dist=None, **kw):
@@ -392,15 +422,22 @@ def fit(phot, z_hel, dist=None, **kw):
     percentiles, the intervals with systematics (<key>_p16_tot ...) and, with return_draws, the draws.  sSFR, ages and dust do not
     depend on the distance.  A mass whose 68 % interval passes 0.5 dex this way is graded 'weak'.  Adds dist_* keys, z_cmb_equiv
     and the unwidened percentiles as <key>_nodist (for comparisons made at one common distance)."""
+    if z_hel is None or not np.isfinite(z_hel):
+        return hostsed.fit(phot, z_hel, **kw)           # normal no_redshift result, even with a known distance
+    saved = (phot.host or {}).get("distance") if isinstance(phot, hostsed.Photometry) and dist is None else None
     if dist is None:
         zc, known = hostsed._z_cmb(phot, z_hel)
         dist = distance(phot.host["ra"], phot.host["dec"], zc, sources=(), z_hel=z_hel) if known else None
         if dist is None:
             return hostsed.fit(phot, z_hel, **kw)
     zc = z_cmb_for_distance(dist["mpc"], z_hel)
+    s = 0.4 * float(dist["mu_err"])
+    if not 0 <= s < np.inf:
+        raise ValueError("distance mu_err must be finite and non-negative")
     out = hostsed.fit(phot, z_hel, zc, **kw)
     res = out[0] if isinstance(out, tuple) else out
-    s = 0.4 * float(dist["mu_err"])
+    if saved and saved.get("kind") != "hubble":
+        res["flags"].append(flag("unused_distance", "Using the flow distance. Pass dist=phot.host['distance'] to use the assembled distance.", "check"))
     keys = ("logm", "logm_formed", "log_sfr", "log_ldust")
     for k in keys:
         if f"{k}_p50" in res:
@@ -596,12 +633,13 @@ def _rings(R, values, good, edges, sparse=False):
     return med, idx
 
 
-def sky_level(img, good, R, r_in, r_out, theta_map, n_sec=16, nsig=2.5):
-    """Sky in the elliptical annulus r_in..r_out (arcsec), cut into n_sec sectors: level = mean of the sector means of all
-    unmasked pixels (sectors > 4 sigma off dropped); pixel noise from source-clipped pixels.  Returns dict(level, err_level, pix_sd, corr (noise of 4x4-pixel sums over the white
-    prediction), n_pix, sectors, inner_outer)."""
+def sky_level(img, good, R, r_in, r_out, theta_map, n_sec=16, nsig=2.5, centre=None):
+    """Sky in the elliptical annulus r_in..r_out (arcsec), cut into n_sec sectors. Fit a plane to the sector means of all
+    unmasked pixels (sectors > 4 sigma off dropped). The level is at centre (x, y pixels, default the pixel of minimum R).
+    Pixel noise from source-clipped pixels. Returns dict(level, err_level, pix_sd, corr (noise of 4x4-pixel sums over the white
+    prediction), n_pix, n_sectors, inner_outer, centre, gradient in image units per pixel)."""
     from scipy.ndimage import binary_dilation
-    ann = good & (R >= r_in) & (R < r_out)
+    ann = good & np.isfinite(img) & (R >= r_in) & (R < r_out)
     if ann.sum() < 50:
         return None
     v = img[ann]
@@ -609,50 +647,80 @@ def sky_level(img, good, R, r_in, r_out, theta_map, n_sec=16, nsig=2.5):
     loc = np.mean if sparse else np.median
     spread = (lambda x: np.std(x)) if sparse else (lambda x: 1.4826 * np.median(np.abs(x - np.median(x))))
     m, s = loc(v), spread(v)
+    if not s > 0:
+        return None
+    cut = np.inf
     for _ in range(6):
         k = np.abs(v - m) < (nsig + 1.5 * sparse) * s
-        m, s = loc(v[k]), spread(v[k])
-    src = ann & (img > m + (nsig + 1.5 * sparse) * s)
+        clipped = v[k]
+        s_clip = spread(clipped) if clipped.size else 0.0
+        if not s_clip > 0:
+            break  # In short photon-counting exposures every single photon can be above the clip.
+        cut = m + (nsig + 1.5 * sparse) * s
+        m, s = loc(clipped), s_clip
+    else:
+        cut = m + (nsig + 1.5 * sparse) * s
+    src = ann & (img > cut)
     src = binary_dilation(src, iterations=1)
     use = ann & ~src & (img > m - 5 * s) if not sparse else ann & ~src
-    sec = np.floor((theta_map % (2 * np.pi)) / (2 * np.pi) * n_sec).astype(int)
+    sec = np.floor((theta_map % (2 * np.pi)) / (2 * np.pi) * n_sec).astype(int) % n_sec
     # sector means over ALL unmasked pixels: faint stars and background galaxies sit in the aperture too, so they belong in
     # the sky (clipping them biases the sky low and the total high in proportion to the aperture area: a few % at 2 a25 for M101)
     means = np.array([np.mean(img[ann & (sec == j)]) if (use & (sec == j)).sum() >= 10 else np.nan for j in range(n_sec)])
-    phi = (np.arange(n_sec) + 0.5) * 2 * np.pi / n_sec
     ok = np.isfinite(means)
     if ok.sum() < 6:
         return None
     med_ = np.median(means[ok])
     mad_ = 1.4826 * np.median(np.abs(means[ok] - med_))
     ok &= ~(np.abs(means - med_) > 4 * mad_) if mad_ > 0 else ok          # a sector holding an unmasked bright source is dropped
-    level = float(np.mean(means[ok]))
-    # a plane (first harmonic round the annulus) cancels in a symmetric aperture: the error is the scatter left after it
-    A = np.c_[np.ones(ok.sum()), np.cos(phi[ok]), np.sin(phi[ok])]
-    coef = np.linalg.lstsq(A, means[ok], rcond=None)[0]
+    if ok.sum() < 6:
+        return None
+    # Incomplete annuli do not average out a gradient. Mean sky in a sector of a plane is its value
+    # at that sector's actual unmasked centroid, including sectors cut by an image boundary.
+    cx, cy = centre if centre is not None else np.unravel_index(np.argmin(R), R.shape)[::-1]
+    yy, xx = np.nonzero(ann)
+    sectors = sec[ann]
+    count = np.bincount(sectors, minlength=n_sec)[ok]
+    x = np.bincount(sectors, xx - cx, minlength=n_sec)[ok] / count
+    y = np.bincount(sectors, yy - cy, minlength=n_sec)[ok] / count
+    A = np.c_[np.ones(ok.sum()), x, y]
+    coef, _, rank, _ = np.linalg.lstsq(A, means[ok], rcond=None)
+    if rank < 3:
+        return None
+    level, gx, gy = map(float, coef)
     res = means[ok] - A @ coef
     sd_sec = float(np.std(res) * np.sqrt(ok.sum() / max(ok.sum() - 3, 1)))      # not robust on purpose: one lumpy sector is real sky structure
-    fitted = np.full(n_sec, level)
-    fitted[ok] = A @ coef
-    means = means[ok]
+    model = dict(level=level, centre=(float(cx), float(cy)), gradient=(gx, gy))
+    residual = _subtract_sky(img, model)
+    use &= ok[sec]
     mid = 0.5 * (r_in + r_out)
-    inner, outer = (loc(img[use & (R < mid)]) if (use & (R < mid)).sum() > 20 else level), (loc(img[use & (R >= mid)]) if (use & (R >= mid)).sum() > 20 else level)
-    # correlated pixel noise: scatter of 4x4 block sums inside the annulus (each less its sector's fitted level) against 4 x pixel sd
+    inner, outer = (loc(residual[k]) if k.sum() > 20 else 0. for k in (use & (R < mid), use & (R >= mid)))
+    # correlated pixel noise: scatter of sky-subtracted 4x4 block sums against 4 x pixel sd
     H, W = img.shape
     b = 4
     Hb, Wb = H // b, W // b
     blk_ok = use[:Hb * b, :Wb * b].reshape(Hb, b, Wb, b).all(axis=(1, 3))
-    sums = img[:Hb * b, :Wb * b].reshape(Hb, b, Wb, b).sum(axis=(1, 3))
-    bsec = sec[b // 2:Hb * b:b, b // 2:Wb * b:b][:Hb, :Wb]
-    resid = (sums - b * b * fitted[np.clip(bsec, 0, n_sec - 1)])[blk_ok]
-    res_pix = img[use] - fitted[sec[use]]
-    pix_sd = float(spread(res_pix))
+    resid = residual[:Hb * b, :Wb * b].reshape(Hb, b, Wb, b).sum(axis=(1, 3))[blk_ok]
+    pix_sd = float(spread(residual[use]))
+    if not pix_sd > 0:
+        return None
     corr = float(max(1.0, spread(resid) / (b * pix_sd))) if len(resid) >= 20 and pix_sd > 0 else 1.5
     # the background under the aperture differs from the annulus mean by about one sector's scatter (structure on the
     # aperture's scale), not sd / sqrt(n_sec): SYNTHETIC discs in real empty fields (validate_bigphot.py inject) need it
     err = float(np.hypot(sd_sec, 0.5 * (inner - outer)))
-    return dict(level=level, err_level=err, sd_sector=sd_sec, plane=float(np.hypot(coef[1], coef[2])), pix_sd=pix_sd, corr=corr, n_pix=int(use.sum()),
-                inner_outer=float(inner - outer), n_sectors=len(means), sparse=bool(sparse))
+    return dict(model, err_level=err, sd_sector=sd_sec, plane=float(np.hypot(gx, gy) * np.mean(np.hypot(x, y))),
+                pix_sd=pix_sd, corr=corr, n_pix=int(use.sum()), inner_outer=float(inner - outer), n_sectors=int(ok.sum()), sparse=bool(sparse))
+
+
+def _subtract_sky(img, sky_):
+    """Remove the sky before mirroring pixels. Otherwise their sky gradients are mirrored too."""
+    im = img - sky_["level"]
+    if "gradient" in sky_:
+        cx, cy = sky_["centre"]
+        gx, gy = sky_["gradient"]
+        im -= gx * (np.arange(img.shape[1]) - cx)
+        im -= gy * (np.arange(img.shape[0]) - cy)[:, None]
+    return im
 
 
 def measure_band(img, cov, mask, R, sky_, pixscale, a25, r_max, step=None, centre=None):
@@ -660,7 +728,8 @@ def measure_band(img, cov, mask, R, sky_, pixscale, a25, r_max, step=None, centr
     pixel point-symmetric through the centre (x, y pixels) where that one is good, else with the mean of their elliptical
     ring (R: semi-major axis map, arcsec); curve of growth out to r_max.  img in nanomaggies per pixel.
     Returns dict(sky, r (outer ring edges), cog, npix, ring_flux, ring_err, fill_flux, fill_ring_flux, nodata, nmask), or None."""
-    im = img - sky_["level"]
+    im = _subtract_sky(img, sky_)
+    cov = cov & np.isfinite(img)
     good = cov & ~mask
     step = step or max(pixscale, a25 / 60.0)
     edges = np.arange(0.0, r_max + step, step)
@@ -699,7 +768,7 @@ def _symmetric(im, good, R, TH, r_lo, r_hi, n=8):
     """Point-symmetric fraction of the light in the elliptical ring r_lo..r_hi: sum over opposite sector pairs of 2 x the
     smaller sum, over the total (1 for a galaxy, ~0 for a star or bleed trail on one side)."""
     ring = good & (R >= r_lo) & (R < r_hi)
-    sec = np.floor((TH % (2 * np.pi)) / (2 * np.pi) * n).astype(int)
+    sec = np.floor((TH % (2 * np.pi)) / (2 * np.pi) * n).astype(int) % n
     tot_pix = np.bincount(sec[(R >= r_lo) & (R < r_hi)], minlength=n).astype(float)
     good_pix = np.bincount(sec[ring], minlength=n).astype(float)
     sums = np.bincount(sec[ring], im[ring], minlength=n) * np.where(good_pix > 0, tot_pix / np.maximum(good_pix, 1), 0.0)
@@ -807,12 +876,14 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
     If the light still rises at MAX_APERTURE x a25 in two of g r z W1, the catalogued size is wrong (NGC 3338: catalogued
     D25/2 37", the disc reaches 180"): measured again with a25 x GROW, at most twice (flag 'size_from_image').
 
-    Per band: flux_nmgy (AB nanomaggies in the common aperture, Milky Way dust NOT removed), err_nmgy, err parts, extent,
+    Per band: flux_nmgy (AB nanomaggies, Vega for WISE, in the common aperture, Milky Way dust NOT removed), err_nmgy, err parts, extent,
     tail fraction beyond the aperture, filled / masked / no-data fractions, sky numbers, own-total (flux inside the band's
-    own extent x 1.2), half-light semi-major axis for r, z, W1 (r50, r50_err, arcsec), status ('ok', 'not_covered',
-    'no_sky', 'rejected') and flags.  See the module docstring for the method."""
+    own extent x 1.2), half-light semi-major axis for r, z, W1 (r50, r50_err, arcsec), status ('ok', 'limit' for S/N <= 2,
+    'not_covered', 'source_down', 'no_sky', 'rejected') and flags.  See the module docstring for the method."""
     t0 = time.time()
     flags = []
+    if not len(bands) or any(b not in BANDS for b in bands) or len(set(bands)) != len(bands):
+        raise ValueError(f"bands must select one or more distinct entries from {list(BANDS)}")
     g = g or galaxy(ra, dec)
     if g is None:
         return dict(galaxy=None, bands={}, flags=[flag("no_catalogued_galaxy", "No catalogued galaxy (SGA-2020, HyperLEDA, S4G) holds this position: "
@@ -835,16 +906,17 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
     for b in bands:
         lay = lay_ls if BANDS[b][0] == "ls" else BANDS[b][0]
         if lay == "ls-dr9-north" and b == "i":
+            out_bands[b] = dict(status="not_covered", why="The northern Legacy Surveys layer has no i band.")
             continue
         want.setdefault(lay, []).append(b)
     try:
-        stars = gaia_stars(ra0, dec0, hw * 1.45)
+        stars = gaia_stars(ra0, dec0, hw * 1.45) if want else None
     except query.SourceDown as e:
         stars = None
         flags.append(flag("no_star_list", f"Gaia could not be asked ({str(e)[:80]}): stars are only clipped in the sky, not masked on the galaxy.", "check"))
     others = g.get("others", pd.DataFrame())
     ap_min = aperture * a25
-    results, centres = {}, {}
+    results, centres, companions = {}, {}, {}
     for lay, bl in want.items():
         native = NATIVE[lay]
         ps = min(max(native, 2 * hw / max_pixels), MAX_PIXSCALE.get(lay, np.inf))
@@ -860,12 +932,12 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
                     flags.append(flag("galex_tile_down", f"{b}: MAST could not be asked ({str(e)[:60]}); the viewer's background-subtracted mosaic is used.", "check"))
             if all(tiles.get(b) is not None for b in bl):
                 for b in bl:
-                    _tile_band(results, centres, out_bands, layers, tiles[b], b, g, stars, others, a25, ps, flags)
+                    _tile_band(results, centres, out_bands, layers, tiles[b], b, g, stars, others, a25, ps, flags, companions)
                 continue
             bl = [b for b in bl if tiles.get(b) is None]
             for b in list(tiles):
                 if tiles[b] is not None:
-                    _tile_band(results, centres, out_bands, layers, tiles[b], b, g, stars, others, a25, ps, flags)
+                    _tile_band(results, centres, out_bands, layers, tiles[b], b, g, stars, others, a25, ps, flags, companions)
             letters = "".join(BANDS[b][1] for b in bl)
         c = None
         try:
@@ -875,8 +947,8 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
             if lay == "ls-dr9-north":
                 try:
                     lay, names_ls = "ls-dr10", SOUTH
-                    c = cutout(ra0, dec0, lay, "griz", ps, npix)
-                    bl = ["g", "r", "i", "z"]
+                    bl = [b for b in bands if b in SOUTH]
+                    c = cutout(ra0, dec0, lay, "".join(bl), ps, npix)
                 except query.SourceDown as e2:
                     e = e2
             if c is None:
@@ -901,28 +973,33 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
             if cov.mean() < 0.05 or not (cov & (R < a25)).any():
                 out_bands[key] = dict(status="not_covered", why=f"{lay}: no data at the galaxy")
                 continue
-            mask = _mask(c["wcs"], im.shape, R, DX, DY, g, stars, others, key, ps, a25)
+            mask = _mask(c["wcs"], im.shape, R, DX, DY, g, stars, others, key, ps, a25, companions)
             results[key] = (im, cov, mask, R, Rs, TH, lay, ps, (npix // 2) * ps)
             centres[key] = tuple(float(v) for v in c["wcs"].world_to_pixel_values(float(g["ra"]), float(g["dec"])))
+    blended = [name for name, radius in companions.items() if radius is None]
+    if blended and not g.get("parent"):
+        flags.append(flag("companion_unmasked", f"The mask for {', '.join(blended[:3])} would cover the target centre. "
+                          "The aperture contains both galaxies and the totals are unreliable.", "bad"))
     # one aperture for all bands: at least ap_min, enlarged to cover every band's detectable extent
     exts, meas = {}, {}
     for key, (im, cov, mask, R, Rs, TH, lay, ps, hw_l) in results.items():
         r_in = min(max(SKY_IN * a25, MAX_APERTURE * a25 + 3 * BANDS[key][4]), 0.80 * hw_l)
-        sk = sky_level(im, cov & ~mask, Rs, r_in, 0.98 * hw_l, TH)
+        sk = sky_level(im, cov & ~mask, Rs, r_in, 0.98 * hw_l, TH, centre=centres.get(key))
         m = measure_band(im, cov, mask, R, sk, ps, a25, r_in, centre=centres.get(key)) if sk is not None else None
         if m is None:
-            out_bands[key] = dict(status="no_sky", why="fewer than 6 usable sky sectors around the galaxy")
+            out_bands[key] = dict(status="no_sky", why="insufficient sky sectors, noise or ring coverage around the galaxy")
             continue
         meas[key] = m
         exts[key] = extent(m)
     if not meas:
-        return dict(galaxy=g, bands=out_bands, flags=flags + [flag("no_images", "No band could be measured on images.", "bad")], layers=layers, seconds=round(time.time() - t0, 1))
+        return dict(galaxy=g, bands=out_bands, flags=flags + [flag("no_images", "No band could be measured on images.", "bad")],
+                    layers=layers, ls_names=names_ls, seconds=round(time.time() - t0, 1))
     ref = [k for k in ("g", "r", "i", "z", "W1", "W2", "NUV", "FUV") if k in exts]
     big_ext = max([exts[k] for k in ref] + [0.0])
     r_ap_cap = min(min(m["r"][-1] for m in meas.values()), MAX_APERTURE * a25)
     r_ap = float(np.clip(max(ap_min, 1.2 * big_ext), ap_min, r_ap_cap))
     capped = 1.2 * big_ext > r_ap_cap
-    if capped and _grown < 2 and GROW * a25 <= MAX_A25 and not g.get("parent"):
+    if capped and _grown < 2 and GROW * a25 <= MAX_A25 and not g.get("parent") and not blended:
         rising, lopsided = [], []
         for key in ("g", "r", "z", "W1"):
             if key in meas:
@@ -931,7 +1008,7 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
                 sig = np.hypot(np.sqrt(dn) * s_["pix_sd"] * s_["corr"], dn * s_["err_level"])
                 if fa["flux"] > 0 and fa["flux"] - fi["flux"] > max(3 * sig, 0.05 * fa["flux"]):
                     im_, cov_, mask_, R_, _, TH_ = results[key][:6]
-                    (rising if _symmetric(im_ - s_["level"], cov_ & ~mask_, R_, TH_, r_ap / 1.25, r_ap) >= 0.5 else lopsided).append(key)
+                    (rising if _symmetric(_subtract_sky(im_, s_), cov_ & ~mask_, R_, TH_, r_ap / 1.25, r_ap) >= 0.5 else lopsided).append(key)
         if lopsided:
             flags.append(flag("lopsided_light", f"light rising at the aperture edge in {', '.join(lopsided)} is not symmetric about the centre (a star, "
                                                 "a neighbour or a sky defect): not taken as a sign of a bigger galaxy.", "check"))
@@ -943,12 +1020,10 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
                                                            f"{', '.join(rising)}; measured again with D25/2 = {GROW * a25:.0f}\".", "check"))
             res["galaxy"]["a25_catalogue"] = g.get("a25_catalogue", a25)
             return res
-    if others is not None and len(others):
-        sep = sky.separation(ra0, dec0, others.ra.to_numpy(float), others.dec.to_numpy(float))
-        near = others[(sep < r_ap + 1.2 * others.a25.to_numpy(float)) & (sep > 0.1 * a25) & (others.a25.to_numpy(float) >= KNOT_RATIO * a25)]
-        if len(near):
-            flags.append(flag("companion_masked", f"{', '.join(near.name.astype(str)[:3])} overlap(s) the aperture: masked (D25 ellipse x 1.2) and filled "
-                                                  "from the target's rings; check the image.", "check"))
+    near = [name for name, radius in companions.items() if radius is not None and radius < r_ap]
+    if near:
+        flags.append(flag("companion_masked", f"{', '.join(near[:3])} overlap(s) the aperture: masked (D25 ellipse x 1.2) and filled "
+                                              "from the opposite side or rings. Check the image.", "check"))
     for key, m in meas.items():
         fa = flux_at(m, r_ap)
         fi = flux_at(m, r_ap / 1.25)
@@ -967,7 +1042,7 @@ def measure(ra, dec, z=None, *, g=None, bands=("FUV", "NUV", "g", "r", "i", "z",
                  own_flux_nmgy=fo["flux"], own_err_nmgy=fo["err"], tail_frac=tail, sky_level=m["sky"]["level"], sky_err_level=m["sky"]["err_level"],
                  sky_corr=m["sky"]["corr"], sky_sectors=m["sky"]["n_sectors"], sky_inner_outer=m["sky"]["inner_outer"], layer=results[key][6],
                  pixscale=results[key][7], ab_offset=BANDS[key][2], unit_note="Vega nanomaggies" if BANDS[key][2] else "AB nanomaggies", flags=[],
-                 cog_r=m["r"].tolist(), cog=m["cog"].tolist())
+                 sky_gradient=m["sky"]["gradient"], sky_centre=m["sky"]["centre"], cog_r=m["r"].tolist(), cog=m["cog"].tolist())
         if key in ("r", "z", "W1", "g"):
             r50, e50 = half_light(m, fa["flux"], fa["err"])
             d.update(r50=r50, r50_err=e50)
@@ -1032,12 +1107,12 @@ def plot(res, path, bands=("NUV", "r", "W1")):
         axs = fig.subplots(1, max(len(use), 1), squeeze=False)[0]
         for ax, b in zip(axs, use):
             img, mask, R, ps = ims[b]
-            sky_ = res["bands"][b].get("sky_level", 0.0)
-            s = np.nanpercentile(np.abs(img - sky_), 50) + 1e-12
-            ax.imshow(np.arcsinh((img - sky_) / (3 * s)), origin="lower", cmap="gray_r", vmin=-1, vmax=np.nanpercentile(np.arcsinh((img - sky_) / (3 * s)), 99.7))
+            d = res["bands"][b]
+            residual = _subtract_sky(img, dict(level=d.get("sky_level", 0.), centre=d.get("sky_centre", (0., 0.)), gradient=d.get("sky_gradient", (0., 0.))))
+            stretch = np.arcsinh(residual / (3 * (np.nanpercentile(np.abs(residual), 50) + 1e-12)))
+            ax.imshow(stretch, origin="lower", cmap="gray_r", vmin=-1, vmax=np.nanpercentile(stretch, 99.7))
             ax.imshow(np.where(mask, 1.0, np.nan), origin="lower", cmap=ListedColormap([c.bad]), alpha=0.35)
             ax.contour(R, levels=[a25, res["aperture_arcsec"], SKY_IN * a25], colors=[c.blue, c.amber, c.teal], linestyles=["-", "--", ":"], linewidths=1.2)
-            d = res["bands"][b]
             m = 22.5 - 2.5 * np.log10(d["flux_nmgy"]) + d.get("ab_offset", 0.0) if d.get("flux_nmgy", 0) > 0 else np.nan
             ax.set_title(f"{res['galaxy']['name']} {b}: {m:.2f} AB, {d.get('pixscale', ps):.2f}\"/pix")
             ax.set_axis_off()
@@ -1046,7 +1121,7 @@ def plot(res, path, bands=("NUV", "r", "W1")):
         fig.savefig(path, dpi=120)
 
 
-def _tile_band(results, centres, out_bands, layers, c, b, g, stars, others, a25, ps_req, flags):
+def _tile_band(results, centres, out_bands, layers, c, b, g, stars, others, a25, ps_req, flags, companions=None):
     """Put one GALEX tile cut (galex_tile) into measure()'s per-band inputs."""
     im = c["image"][0] * BANDS[b][3]
     cov = c["cov"]                                  # photon counting: zero counts are data
@@ -1057,7 +1132,7 @@ def _tile_band(results, centres, out_bands, layers, c, b, g, stars, others, a25,
         return
     qs = max(float(g["q"]) if np.isfinite(float(g["q"])) else 1.0, 0.4)
     Rs = sky.ellipse_radius(DX, DY, 1.0, qs, np.radians(float(g["pa_deg"]) if np.isfinite(float(g["pa_deg"])) else 0.0))
-    mask = _mask(c["wcs"], im.shape, U, DX, DY, g, stars, others, b, ps, a25)
+    mask = _mask(c["wcs"], im.shape, U, DX, DY, g, stars, others, b, ps, a25, companions)
     results[b] = (im, cov, mask, U, Rs, TH, "galex-tile", ps, (im.shape[0] // 2) * ps)
     centres[b] = tuple(float(v) for v in c["wcs"].world_to_pixel_values(float(g["ra"]), float(g["dec"])))
     layers[f"galex-tile-{b}"] = dict(pixscale=ps, npix=im.shape[0], tile=c["tile"], exptime=c["exptime"], coverage=c["coverage"])
@@ -1065,9 +1140,10 @@ def _tile_band(results, centres, out_bands, layers, c, b, g, stars, others, a25,
         flags.append(flag("galex_tile_edge", f"{b}: the best GALEX tile ({c['tile']}) covers only {c['coverage']:.0%} of the image box; the sky annulus is cut.", "check"))
 
 
-def _mask(wcs, shape, R, DX, DY, g, stars, others, band, ps, a25):
+def _mask(wcs, shape, R, DX, DY, g, stars, others, band, ps, a25, companions=None):
     """Stars (outside the galaxy: every Gaia source; on it: only those with a significant parallax or proper motion; never
-    within 0.05 a25 of the centre) and other catalogued galaxies (D25 ellipse x 1.2, the target's own centre excluded)."""
+    within 0.05 a25 of the centre) and other catalogued galaxies (D25 ellipse x 1.2, the target's own centre excluded).
+    companions records the innermost masked radius, or None if the two nuclei could not be separated."""
     m = np.zeros(shape, bool)
     if stars is not None and len(stars):
         x, y = wcs.world_to_pixel_values(stars.ra.to_numpy(float), stars.dec.to_numpy(float))
@@ -1096,13 +1172,19 @@ def _mask(wcs, shape, R, DX, DY, g, stars, others, band, ps, a25):
                 continue                  # a duplicate entry of the target
             qo = float(np.clip(o.q if np.isfinite(o.q) else 1.0, 0.15, 1.0))
             pao = np.radians(o.pa_deg if np.isfinite(o.pa_deg) else 0.0)
-            if sky.ellipse_radius(-dxo, -dyo, 1.2 * o.a25, qo, pao) <= 1.0:
-                continue                  # its ellipse holds the target's centre: masking it would mask the target (flagged in measure)
             u_t = sky.ellipse_radius(dxo, dyo, a25, float(np.clip(g["q"], 0.15, 1)), np.radians(float(g["pa_deg"])))
             if u_t < 1.0 and o.a25 < KNOT_RATIO * a25:
                 continue                  # a small catalogued entry on the disc: an HII region or knot of the target, kept
+            name = str(o.name)
+            if sky.ellipse_radius(-dxo, -dyo, 1.2 * o.a25, qo, pao) <= 1.0:
+                if companions is not None:
+                    companions[name] = None
+                continue                  # masking it would mask the target
             uo = sky.ellipse_radius(DX - dxo, DY - dyo, 1.2 * o.a25, qo, pao)
-            m |= uo <= 1.0
+            inside = uo <= 1.0
+            m |= inside
+            if companions is not None and inside.any() and companions.get(name, np.inf) is not None:
+                companions[name] = min(companions.get(name, np.inf), float(R[inside].min()))
     return m
 
 
@@ -1115,8 +1197,10 @@ def assemble(ra, dec, z=None, *, g=None, ebv_sfd=None, dist="auto", fallback=Tru
     frames.zcmb).  The table holds every band asked: measured on images
     (source 'IMG_<layer>', aperture 'ellipse_<R>arcsec_matched'), filled from z0MGS integrated fluxes where a UV / WISE image
     failed or lost light to the coadds' filter (FILTER_A25) and fallback=True (source 'z0MGS_DR1', not independent of a z0MGS
-    comparison), or a status saying why not.  A band with a 'bad' flag is 'rejected' (not fitted).  Without any optical image, 2MASS J H Ks totals (LGA, else XSC) are added
-    and fitted (flag 'no_optical').
+    comparison), or a status saying why not.  A band with a 'bad' flag is 'rejected' (not fitted).  With fallback=True
+    and no optical detection, 2MASS J H Ks totals (LGA, else XSC) are added and fitted (flag 'no_optical').
+    A measured flux, even negative, keeps its Gaussian error and status 'ok' in the table.  The detected column
+    marks S/N > 2 before adding model floors.  checks['bands'] keeps measure()'s 'limit' label at lower S/N.
     Fitted by default: FUV NUV g r (i) z W1 W2 (as hostsed.BANDS); W3 W4 are measured, not fitted.
     checks: warnings (plain sentences, as hostsed), flags (dicts code / text / level; 'bad' = do not use), the aperture,
     a25, per-band extent, tail, filled / masked fractions, distance.  host: galaxy name, centre, a25, q, PA, size source,
@@ -1132,9 +1216,10 @@ def assemble(ra, dec, z=None, *, g=None, ebv_sfd=None, dist="auto", fallback=Tru
         host = dict(name=str(gal["name"]), ra=float(gal["ra"]), dec=float(gal["dec"]), a25_arcsec=float(gal["a25"]), q=float(gal["q"]), pa_deg=float(gal["pa_deg"]),
                     size_source=str(gal["source"]), sep_arcsec=float(sky.separation(ra, dec, float(gal["ra"]), float(gal["dec"]))), method="images",
                     aperture_arcsec=res.get("aperture_arcsec"), catalogue_down=gal.get("down", []))
+        blended = any(x["code"] in ("inside_larger_galaxy", "companion_unmasked") for x in flags)
         for b in ("r", "z", "W1", "g"):
             d = res["bands"].get(b, {})
-            if "r50" in d:
+            if not blended and "r50" in d and d.get("status") == "ok" and not any(x["level"] == "bad" for x in d.get("flags", [])):
                 host[f"r50_{b}_arcsec"], host[f"r50_{b}_err"] = d["r50"], d["r50_err"]
         if np.isfinite(gal.get("r50_r", np.nan)):
             host["r50_r_sga_arcsec"] = float(gal["r50_r"])
@@ -1146,10 +1231,8 @@ def assemble(ra, dec, z=None, *, g=None, ebv_sfd=None, dist="auto", fallback=Tru
         except query.SourceDown as e:
             ebv_sfd = np.nan
             flags.append(flag("no_mw_dust", f"Milky Way E(B-V) not reachable ({str(e)[:60]}): pass ebv_sfd.", "bad"))
-    names = dict(HOSTSED, **res.get("ls_names", SOUTH))
+    names = {**HOSTSED, **SOUTH, **res.get("ls_names", {})}  # missing northern i is a row for the unavailable DECam band
     for b in bands:
-        if b not in names:
-            continue
         d = res["bands"].get(b, {"status": "not_measured"})
         worst = [x for x in d.get("flags", []) if x["level"] == "bad"]
         if d.get("status") in ("ok", "limit") and worst:
@@ -1160,10 +1243,7 @@ def assemble(ra, dec, z=None, *, g=None, ebv_sfd=None, dist="auto", fallback=Tru
             f, e = hostsed.nmgy_to_ujy(d["flux_nmgy"]), hostsed.nmgy_to_ujy(d["err_nmgy"])
             fl = {k: v for k, v in d.items() if k not in ("cog_r", "cog", "flags", "status")}
             fl["flags"] = [x["code"] for x in d["flags"]]
-            if d["status"] == "ok":
-                meas.append(hostsed.Measurement(band, float(f), float(e), src, f"ellipse_{res['aperture_arcsec']:.0f}arcsec_matched", None, BANDS[b][2], "ok", flags=fl))
-            else:
-                meas.append(hostsed.Measurement(band, np.nan, np.nan, src, f"ellipse_{res['aperture_arcsec']:.0f}arcsec_matched", None, BANDS[b][2], "limit", float(e), flags=fl))
+            meas.append(hostsed.Measurement(band, float(f), float(e), src, f"ellipse_{res['aperture_arcsec']:.0f}arcsec_matched", None, BANDS[b][2], "ok", flags=fl))
         else:
             meas += hostsed.missing([band], d.get("status", "not_measured") if d.get("status") != "rejected" else "rejected", src, d.get("why", "; ".join(x["text"] for x in d.get("flags", []))))
         for x in d.get("flags", []):
@@ -1173,9 +1253,17 @@ def assemble(ra, dec, z=None, *, g=None, ebv_sfd=None, dist="auto", fallback=Tru
         if used:
             flags.append(flag("z0mgs_fallback", f"bands {', '.join(used)} come from z0MGS integrated fluxes (Leroy+19): no usable image total there.", "note"))
     fit_2mass = []
-    if gal is not None:
+    if fallback and gal is not None:
         meas, fit_2mass = _fallback_twomass(meas, gal, flags)
-    table, ledger = hostsed.combine(meas, ebv_sfd if np.isfinite(ebv_sfd) else 0.0, None, {b: True for b in fit_2mass} or None)
+    if not np.isfinite(ebv_sfd):
+        if not any(x["code"] == "no_mw_dust" for x in flags):
+            flags.append(flag("no_mw_dust", "No finite Milky Way E(B-V): pass ebv_sfd.", "bad"))
+        for m in meas:
+            if m.status == "ok" and m.mw_transmission is None:
+                m.status = "rejected"
+                m.flags["why"] = "missing Milky Way extinction"
+    table, ledger = hostsed.combine(meas, ebv_sfd, None, {b: True for b in fit_2mass} or None)
+    table["detected"] = (table.status == "ok") & (table.flux > 2 * table.err)
     distd = None
     zok = z is not None and np.isfinite(z)
     zc = frames.zcmb(float(z), float(gal["ra"]), float(gal["dec"])) if zok and gal is not None else None
@@ -1198,9 +1286,13 @@ def assemble(ra, dec, z=None, *, g=None, ebv_sfd=None, dist="auto", fallback=Tru
                                                           f"({dz:.1f} Mpc) by {abs(np.log10(distd['mpc'] / dz)):.2f} dex: pass the distance to bigphot.fit.", "check"))
     if float(ebv_sfd) > 0.3 if np.isfinite(ebv_sfd) else False:
         flags.append(flag("high_mw_dust", f"E(B-V)_SFD = {ebv_sfd:.2f}: UV totals carry large Milky Way corrections; low latitude crowding.", "check"))
-    ok_fit = table[(table.status == "ok") & table.fit.astype(bool)]
+    ok_fit = table[table.detected & table.fit.astype(bool)]
     if len(ok_fit) < 3 and gal is not None:
-        flags.append(flag("too_few_bands", f"only {len(ok_fit)} usable fitted bands.", "bad"))
+        flags.append(flag("too_few_bands", f"only {len(ok_fit)} detected fitted bands.", "bad"))
+    elif len(ok_fit) >= 3 and fallback:
+        # Keep the image outage visible. A complete replacement from integrated catalogue photometry
+        # can still be fitted, subject to the same dust, blend and fit-quality checks as the images.
+        flags = [dict(x, level="check") if x["code"] == "no_images" else x for x in flags]
     warnings_ = [x["text"] for x in flags if x["level"] in ("check", "bad")]
     checks.update(warnings=warnings_, flags=flags, ebv_sfd=float(ebv_sfd) if np.isfinite(ebv_sfd) else np.nan, z=z, method="bigphot",
                   aperture_arcsec=res.get("aperture_arcsec"), aperture_a25=res.get("aperture_a25"), layers=res.get("layers", {}),
@@ -1219,6 +1311,7 @@ def _twomass(gal):
         q = (f"SELECT ra, dec, j_m_ext, j_msig_ext, h_m_ext, h_msig_ext, k_m_ext, k_msig_ext FROM {tab} WHERE "
              f"CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {float(gal['ra']):.6f}, {float(gal['dec']):.6f}, {r:.5f})) = 1")
         t = query.tap("https://irsa.ipac.caltech.edu/TAP/sync", q, "ra")
+        t = query._cone(t, gal["ra"], gal["dec"], r * 3600)
         if len(t):
             return t.iloc[0], src
     return None, None
@@ -1226,7 +1319,7 @@ def _twomass(gal):
 
 def _fallback_twomass(meas, gal, flags):
     """Add 2MASS J H Ks totals, to be fitted, when no optical band was measured on images."""
-    if any(m.status == "ok" and m.source.startswith("IMG_ls") for m in meas):
+    if any(m.status == "ok" and m.source.startswith("IMG_ls") and m.flux > 2 * m.err for m in meas):
         return meas, []
     try:
         r, src = _twomass(gal)
@@ -1257,7 +1350,7 @@ def _fallback_z0mgs(meas, gal, flags=None):
     if not need:
         return meas, []
     try:
-        t = z0mgs(float(gal["ra"]), float(gal["dec"]), max(30.0, 0.1 * float(gal["a25"])))
+        t = _match_pgc(z0mgs(float(gal["ra"]), float(gal["dec"]), max(30.0, 0.1 * float(gal["a25"]))), gal.get("pgc"))
     except query.SourceDown as e:
         if flags is not None:
             flags.append(flag("z0mgs_down", f"z0MGS not reachable ({str(e)[:60]}): no replacement for {', '.join(sorted(need))}.", "check"))

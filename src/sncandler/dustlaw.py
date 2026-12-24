@@ -25,12 +25,16 @@ Lessons
 from __future__ import annotations
 
 import numpy as np
-from scipy import integrate, interpolate, optimize, stats
+from scipy import interpolate, optimize, special, stats
+
+from ._covariance import check_covariance
+from .samples import floats
 
 
 # ------------------------------------------------------------------ laws, A(lambda)/A(V)
 def _x(wave):
-    return 1e4 / np.atleast_1d(np.asarray(wave, float))
+    w = np.atleast_1d(floats(wave))
+    return 1e4 / np.where(w > 0., w, np.nan)
 
 
 def _ccm(wave, r_v, opt):
@@ -88,7 +92,7 @@ def f99(wave, r_v=3.1):
 
 def calzetti00(wave, r_v=4.05):
     """Calzetti et al. 2000 eq. 4, 1200-22000 A (nan outside): attenuation of a whole star-forming galaxy, not of one star or supernova."""
-    x = np.asarray(wave, float) / 1e4
+    x = floats(wave) / 1e4
     x = np.where((x >= 0.12) & (x <= 2.2), x, np.nan)
     k = np.where(x < 0.63, 2.659 * (-2.156 + 1.509 / x - 0.198 / x ** 2 + 0.011 / x ** 3), 2.659 * (-1.857 + 1.040 / x)) + r_v
     return k / r_v
@@ -101,7 +105,7 @@ def g23(wave, r_v=3.1):
         from dust_extinction.parameter_averages import G23
     except ImportError as e:
         raise ImportError("g23 needs the dust_extinction package (pip install dust_extinction)") from e
-    return np.asarray(G23(Rv=r_v)(np.atleast_1d(np.asarray(wave, float)) * u.AA), float)
+    return np.asarray(G23(Rv=r_v)(np.atleast_1d(floats(wave)) * u.AA), float)
 
 
 LAWS = {"ccm89": ccm89, "od94": od94, "f99": f99, "calzetti00": calzetti00, "g23": g23}
@@ -111,7 +115,11 @@ def a_lambda(wave, ebv, r_v=None, law="f99"):
     """A(lambda) in magnitudes for a nominal E(B-V).  Broadcasts ebv (shape s) against wave (n) to (s..., n).
     r_v None is the law's own standard value: 4.05 for calzetti00, 3.1 for the others."""
     r_v = (4.05 if law == "calzetti00" else 3.1) if r_v is None else r_v
-    return np.multiply.outer(np.asarray(ebv, float) * r_v, LAWS[law](wave, r_v))
+    if not np.isscalar(r_v) or not np.isfinite(r_v) or r_v <= 0:
+        raise ValueError("give a positive finite scalar R_V")
+    if law not in LAWS:
+        raise ValueError(f"unknown law {law!r}, choose one of {list(LAWS)}")
+    return np.multiply.outer(floats(ebv) * r_v, LAWS[law](wave, r_v))
 
 
 # ------------------------------------------------------------------ through a supernova spectrum and real bands
@@ -125,8 +133,8 @@ def _band(band):
     if isinstance(band, str):
         import sncosmo
         b = sncosmo.get_bandpass(band)
-        return np.asarray(b.wave, float), np.asarray(b.trans, float)
-    return np.asarray(band[0], float), np.asarray(band[1], float)
+        return floats(b.wave), floats(b.trans)
+    return floats(band[0]), floats(band[1])
 
 
 def band_extinction(wave, flam, band, ebv, r_v=None, law="f99", z=0.0, frame="rest", allow_partial=False):
@@ -141,19 +149,43 @@ def band_extinction(wave, flam, band, ebv, r_v=None, law="f99", z=0.0, frame="re
     nominal value; the broadband E(B-V) of a 7000 K source is about 2.5 % smaller under F99, which is why Schlafly &
     Finkbeiner (2011) coefficients sit that much above A_band / E_nominal (ratios between bands agree to 1 %).
     """
+    if frame not in ("rest", "obs"):
+        raise ValueError("frame must be 'rest' for host dust or 'obs' for Milky Way dust")
+    if not np.isfinite(z) or z <= -1:
+        raise ValueError("give a finite heliocentric redshift above -1")
     bw, bt = _band(band)
-    wo = np.asarray(wave, float) * (1 + z)
-    T = np.interp(wo, bw, bt, left=0.0, right=0.0)
-    cum = integrate.cumulative_trapezoid(bt, bw, initial=0.0)
-    missing = 1 - (np.interp(wo.max(), bw, cum) - np.interp(wo.min(), bw, cum)) / cum[-1]
-    if missing > (1 - 1e-9 if allow_partial else 0.02):
+    wo, flux = floats(wave) * (1 + z), floats(flam)
+    for w in (bw, wo):
+        if w.ndim != 1 or len(w) < 2 or not np.all(np.isfinite(w) & (w > 0)) or not np.all(np.diff(w) > 0):
+            raise ValueError("filter and spectrum wavelengths must be positive and strictly increasing")
+    if bt.shape != bw.shape or not np.all(np.isfinite(bt) & (bt >= 0)) or not bt.max() > 0:
+        raise ValueError("give one non-negative transmission per wavelength and a positive band integral")
+    if flux.shape[-1:] != wo.shape:
+        raise ValueError("give one flux per spectrum wavelength")
+
+    # The area of a partial filter ramp is quadratic. Integrate the actual overlap, keeping
+    # the nodes of both curves so a narrow filter cannot fall between spectrum pixels.
+    lo, hi = max(bw[0], wo[0]), min(bw[-1], wo[-1])
+    grid = np.union1d(bw, wo)
+    grid = grid[(grid >= lo) & (grid <= hi)]
+    T = np.interp(grid, bw, bt)
+    missing = 1 - np.trapezoid(T, grid) / np.trapezoid(bt, bw)
+    if missing > (1 - 1e-9 if allow_partial else 0.02) + 1e-12:
         raise ValueError(f"the spectrum ({wo.min():.0f}-{wo.max():.0f} A observed) leaves out {100 * missing:.0f} % of the band's transmission")
-    A = a_lambda(np.asarray(wave, float) if frame == "rest" else wo, ebv, r_v, law)
-    w = np.asarray(flam, float) * wo * T
-    if not np.all(np.isfinite(A[..., T > 0])):
+    f = np.interp(grid, wo, flux) if flux.ndim == 1 else interpolate.interp1d(wo, flux, assume_sorted=True)(grid)
+    weight = np.where(T > 0, f, 0.) * grid * T
+    # The law need only be defined where the filter transmits light.
+    active = T > 0
+    A = a_lambda(grid[active] / (1 + z) if frame == "rest" else grid[active], ebv, r_v, law)
+    if not np.isfinite(A).all():
         raise ValueError(f"{law} is undefined over part of the band at z = {z}")
-    A = np.nan_to_num(A)
-    return -2.5 * np.log10(np.trapezoid(w * 10 ** (-0.4 * A), wo, axis=-1) / np.trapezoid(w, wo))
+    # Trapezoid weights include both edges even when the transmission goes to zero.
+    width = (np.diff(grid, prepend=grid[0]) + np.diff(grid, append=grid[-1])) / 2
+    w = (weight * width)[..., active]
+    before, after = w.sum(-1), (w * 10 ** (-0.4 * A)).sum(-1)
+    if not (np.all(np.isfinite(before) & (before > 0)) and np.all(np.isfinite(after) & (after > 0))):
+        raise ValueError("a magnitude requires positive finite integrated flux before and after extinction")
+    return -2.5 * np.log10(after / before)
 
 
 # ------------------------------------------------------------------ R_V <-> cost (three sets of scales)
@@ -223,27 +255,79 @@ def _hessian(f, x, h):
     return H
 
 
+def _check_window(window):
+    if window is not None and (np.shape(window) != (2,) or not window[0] < window[1]):
+        raise ValueError("the colour window must contain increasing lower and upper bounds")
+
+
+def _log_exp_term(z, w):
+    """log[Phi(z-w) exp(w^2/2 - z w)], w = Gaussian width / exponential scale.
+
+    On the blue side use erfcx to remove the large exponential. On the red
+    side keep z w intact rather than subtracting two large squares.
+    """
+    x = z - w
+    left = np.log(0.5 * special.erfcx(np.maximum(-x, 0.) / np.sqrt(2.))) - .5 * z**2
+    return np.where(x < 0., left, special.log_ndtr(np.maximum(x, 0.)) - w * (z - .5 * w))
+
+
+def _log_density(offset, width, tau):
+    z = offset / width
+    if tau == 0:
+        return -.5 * (np.log(2 * np.pi) + z**2) - np.log(width)
+    return _log_exp_term(z, width / tau) - np.log(tau)
+
+
+def _log_acceptance(window, mu, width, tau):
+    """Gaussian plus exponential mass in a colour window, including one-sided cuts."""
+    _check_window(window)
+
+    def tails(x):
+        if np.isneginf(x):
+            return 0., 1.
+        if np.isposinf(x):
+            return 1., 0.
+        z = (x - mu) / width
+        a = 0. if tau == 0 else np.exp(_log_exp_term(z, width / tau))
+        return special.ndtr(z) - a, special.ndtr(-z) + a
+
+    lo, above_lo = tails(window[0])
+    hi, above_hi = tails(window[1])
+    # On a red tail the two CDFs can both round to exactly one.
+    mass = np.where(lo > .5, above_lo - above_hi, hi - lo)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.log(np.where(mass > 0., mass, np.nan))
+
+
 def core_tail_logpdf(c, mu, sigma, tau, err=0.0, window=None):
     """log density of c = N(mu, sigma^2 + err^2) + Exp(mean tau): the BS21-type colour population, per-SN errors
-    deconvolved, renormalised to the colour window (lo, hi) the sample was cut on; -inf for a colour outside it."""
-    s = np.hypot(sigma, np.asarray(err, float))
-    K = max(tau, 1e-6) / s
-    lp = stats.exponnorm.logpdf(c, K, loc=mu, scale=s)
+    deconvolved, renormalised to the colour window (lo, hi) the sample was cut on; -inf for a colour outside it.
+    tau = 0 gives the Gaussian null model."""
+    err = floats(err)
+    s = np.hypot(sigma, err)
+    if tau < 0 or sigma < 0 or np.any(err < 0) or np.any(s <= 0):
+        raise ValueError("need a non-negative dust scale and a positive total colour width")
+    lp = _log_density(floats(c) - mu, s, tau)
     if window is not None:
-        lp = lp - np.log(np.maximum(stats.exponnorm.cdf(window[1], K, loc=mu, scale=s) - stats.exponnorm.cdf(window[0], K, loc=mu, scale=s), 1e-300))
+        lp = lp - _log_acceptance(window, mu, s, tau)
         lp = _outside(lp, c, window)
     return lp
 
 
 def _outside(lp, c, window):
     """A truncated density is zero outside its window: without this, rows there still pull on a fit."""
-    c = np.asarray(c, float)
+    c = floats(c)
     return np.where((c < window[0]) | (c > window[1]), -np.inf, lp)[()]
 
 
 def _rows(window, c, *other):
     """The rows a core + tail likelihood holds for: finite in every input and inside the colour window; the rest counted."""
-    a = np.broadcast_arrays(np.atleast_1d(np.asarray(c, float)), *(np.asarray(v, float) for v in other))
+    _check_window(window)
+    c = np.atleast_1d(floats(c))
+    other = [floats(v) for v in other]
+    if c.ndim != 1 or any(v.shape not in ((), (1,), c.shape) for v in other):
+        raise ValueError("give one colour per row and scalars or matching one-dimensional arrays")
+    a = np.broadcast_arrays(c, *other)
     fin = np.all(np.isfinite(a), axis=0)
     ins = np.ones(fin.shape, bool) if window is None else (a[0] >= window[0]) & (a[0] <= window[1])
     k = fin & ins
@@ -251,11 +335,25 @@ def _rows(window, c, *other):
 
 
 def _se(H):
+    if not np.isfinite(H).all():
+        return np.full(len(H), np.nan)
     with np.errstate(invalid="ignore"):
         try:
+            np.linalg.cholesky(H)           # an indefinite Hessian does not give meaningful errors
             return np.sqrt(np.diag(np.linalg.inv(H)))
         except np.linalg.LinAlgError:
             return np.full(len(H), np.nan)
+
+
+def _width_bounds(n, positive):
+    # Widths are in magnitudes. At sqrt(eps) or its reciprocal the variance
+    # of a unit-scale component is lost in the sum. Report such a boundary.
+    lim = -.5 * np.log(np.finfo(float).eps)
+    return [(-lim, lim) if i in positive else (None, None) for i in range(n)]
+
+
+def _width_boundary(p, bounds):
+    return any(hi is not None and abs(x) >= hi - 1.e-6 for x, (_, hi) in zip(p, bounds))
 
 
 def fit_core_tail(c, err=0.0, window=(-0.3, 0.3), weights=None):
@@ -264,36 +362,80 @@ def fit_core_tail(c, err=0.0, window=(-0.3, 0.3), weights=None):
 
     window is the colour cut of the sample; None if there was none.  Rows with a missing value (n_dropped) or a colour outside the
     window (n_outside) are left out and counted: kept, 0.5 % of such rows raised tau from 0.070 to 0.077.  Without a finite
-    likelihood, or with fewer than 4 rows, the values are nan and 'reason' says why."""
+    likelihood, or with fewer than 4 rows, the values are nan and 'reason' says why. A width at the limit of
+    numerical support (sqrt(machine epsilon) to its reciprocal, mag) or unusable curvature gives converged=False.
+    optimizer_success reports the numerical solver separately. Check reason before using any fit."""
     (c, e, w), n = _rows(window, c, err, 1.0 if weights is None else weights)
-    fail = dict(mu=np.nan, sigma=np.nan, tau=np.nan, se=np.full(3, np.nan), lnL_gain_over_gaussian=np.nan, **n, converged=False)
+    if np.any(e < 0) or np.any(w < 0):
+        raise ValueError("colour errors and weights must be non-negative")
+    keep = w > 0
+    n["n_zero_weight"], n["n"] = int((~keep).sum()), int(keep.sum())
+    c, e, w = c[keep], e[keep], w[keep]
+    fail = dict(mu=np.nan, sigma=np.nan, tau=np.nan, se=np.full(3, np.nan), lnL_gain_over_gaussian=np.nan, **n, converged=False, optimizer_success=False)
     if len(c) < 4 or c.std() == 0:
         return fail | dict(reason=f"{len(c)} usable rows: too few, or all of one colour")
     nll = lambda p: -np.sum(w * core_tail_logpdf(c, p[0], np.exp(p[1]), np.exp(p[2]), e, window))  # noqa: E731
-    best = min((optimize.minimize(nll, s, method="Nelder-Mead", options=dict(xatol=1e-7, fatol=1e-9, maxiter=20000))
+    bounds = _width_bounds(3, (1, 2))
+    best = min((optimize.minimize(nll, s, method="Nelder-Mead", bounds=bounds, options=dict(xatol=1e-7, fatol=1e-9, maxiter=20000))
                 for s in ((np.median(c) - 0.03, np.log(0.05), np.log(0.06)), (np.median(c) - 0.01, np.log(0.07), np.log(0.03)), (np.median(c) - 0.05, np.log(0.04), np.log(0.10)))),
-               key=lambda r: r.fun)
+               key=lambda r: r.fun if np.isfinite(r.fun) else np.inf)
     if not np.isfinite(best.fun):
         return fail | dict(reason="the likelihood is not finite")
+    if not best.success:
+        return fail | dict(reason="the optimizer did not converge")
+    fail["optimizer_success"] = True
+    if _width_boundary(best.x, bounds):
+        return fail | dict(reason="a width reached the numerical boundary")
     th = np.array([best.x[0], np.exp(best.x[1]), np.exp(best.x[2])])
-    H = _hessian(lambda v: nll([v[0], np.log(v[1]), np.log(v[2])]), th, 1e-4 * np.maximum(np.abs(th), 0.01))
-    g = optimize.minimize(lambda p: -np.sum(w * core_tail_logpdf(c, p[0], np.exp(p[1]), 1e-6, e, window)), [c.mean(), np.log(c.std())], method="Nelder-Mead").fun
-    return dict(mu=th[0], sigma=th[1], tau=th[2], se=_se(H), lnL_gain_over_gaussian=float(g - best.fun), **n, converged=bool(best.success))
+    # Work in the fitted log coordinates so a finite difference cannot cross zero.
+    H = _hessian(nll, best.x, [1e-5, 1e-4, 1e-4])
+    se = _se(H) * [1., th[1], th[2]]
+    if not np.all(np.isfinite(se) & (se > 0)):
+        return fail | dict(reason="no finite positive errors from the likelihood Hessian")
+    g = optimize.minimize(lambda p: -np.sum(w * core_tail_logpdf(c, p[0], np.exp(p[1]), 0., e, window)), [c.mean(), np.log(c.std())],
+                          bounds=bounds[:2], method="Nelder-Mead")
+    gain = g.fun - best.fun if g.success and np.isfinite(g.fun) else np.nan
+    return dict(mu=th[0], sigma=th[1], tau=th[2], se=se, lnL_gain_over_gaussian=float(gain), **n, converged=True, optimizer_success=True, reason="")
 
 
 def simulate_core_tail(n, mu, sigma, tau, err=0.0, window=None, beta=None, R=None, sigma_y=0.0, err_y=0.0, seed=0):
     """SYNTHETIC colours c = mu + u + E + e, u ~ N(0, sigma), E ~ Exp(tau); err a scalar or an array to draw errors from.
     With beta and R also y = beta u + R E + eps (the brightness residual, fainter positive; R is the dust cost in SALT
-    colour units, not R_V).  Rows outside the window are dropped; returns n rows with their errors."""
+    colour units, not R_V). Return n accepted rows with their errors. Raise ValueError if a very
+    narrow or remote window still leaves too few after at least 1,000 attempts per requested row."""
+    _check_window(window)
+    if not isinstance(n, (int, np.integer)) or n < 0 or (beta is None) != (R is None):
+        raise ValueError("give a non-negative integer n and supply beta and R together")
+    err = floats(err)
+    if not np.all(np.isfinite([mu, sigma, tau, sigma_y, err_y])) or min(sigma, tau, sigma_y, err_y) < 0:
+        raise ValueError("give finite means and finite non-negative dispersions, dust scale and errors")
+    if beta is not None and not np.all(np.isfinite([beta, R])):
+        raise ValueError("give finite slopes")
+    if err.ndim > 1 or not err.size or np.any(~np.isfinite(err) | (err < 0)):
+        raise ValueError("give finite non-negative errors")
     r = np.random.default_rng(seed)
-    m = int(n * 3 + 100) if window is not None else n
-    u, E = r.normal(0, sigma, m), r.exponential(tau, m)
-    ec = r.choice(np.atleast_1d(err), m) if np.ndim(err) else np.full(m, float(err))
-    c = mu + u + E + r.normal(0, 1, m) * ec
-    y = None if beta is None else beta * u + R * E + r.normal(0, sigma_y, m) + r.normal(0, 1, m) * err_y
-    k = np.ones(m, bool) if window is None else (c >= window[0]) & (c <= window[1])
-    k &= np.cumsum(k) <= n
-    return dict(c=c[k], err=ec[k], y=None if y is None else y[k], E=E[k], u=u[k], SYNTHETIC=True)
+    out = {k: np.empty(n) for k in ("c", "err", "u", "E")}
+    if beta is not None:
+        out["y"] = np.empty(n)
+    used, drawn = 0, 0
+    while used < n:
+        m = 3 * n + 100 if window is not None else n
+        if drawn:
+            m = min(100000, max(m, int((n - used) * drawn / max(1, used))))
+        u, E = r.normal(0, sigma, m), r.exponential(tau, m)
+        ec = r.choice(err, m) if err.ndim else np.full(m, float(err))
+        c = mu + u + E + r.normal(0, 1, m) * ec
+        k = np.arange(n) if window is None else np.flatnonzero((c >= window[0]) & (c <= window[1]))[:n - used]
+        target = slice(used, used + len(k))
+        for key, x in (("c", c), ("err", ec), ("u", u), ("E", E)):
+            out[key][target] = x[k]
+        if beta is not None:
+            y = beta * u + R * E + r.normal(0, sigma_y, m) + r.normal(0, 1, m) * err_y
+            out["y"][target] = y[k]
+        used, drawn = used + len(k), drawn + m
+        if used < n and drawn >= max(10000, 1000 * n):
+            raise ValueError(f"colour window {window} accepted only {used} of {drawn} SYNTHETIC draws, need {n}")
+    return dict(y=None, SYNTHETIC=True) | out
 
 
 def joint_core_tail_loglike(c, y, sc, sy, cov_cy, mc, my, sigma_c, sigma_y, beta, R, tau, window=None):
@@ -301,30 +443,50 @@ def joint_core_tail_loglike(c, y, sc, sy, cov_cy, mc, my, sigma_c, sigma_y, beta
     E ~ Exp(tau) entering along (1, R); measurement errors sc, sy, cov_cy per SN.  Closed form;
     divided by P(c in window), -inf outside it.  Sign: y grows fainter, so R and beta are positive costs.  cov_cy is the
     covariance of the errors of c and y (tripp_errors)."""
-    rc, ry = np.asarray(c, float) - mc, np.asarray(y, float) - my
-    S11, S12, S22 = sigma_c ** 2 + np.square(sc), beta * sigma_c ** 2 + np.asarray(cov_cy, float), beta ** 2 * sigma_c ** 2 + sigma_y ** 2 + np.square(sy)
-    det = S11 * S22 - S12 ** 2
-    P11, P12, P22 = S22 / det, -S12 / det, S11 / det
-    A = P11 + 2 * R * P12 + R ** 2 * P22
-    B = P11 * rc + P12 * ry + R * (P12 * rc + P22 * ry)
-    Q = P11 * rc ** 2 + 2 * P12 * rc * ry + P22 * ry ** 2
-    lam = 1.0 / tau
-    ll = np.log(lam) - np.log(2 * np.pi) - 0.5 * np.log(det) - 0.5 * Q + 0.5 * (B - lam) ** 2 / A + 0.5 * np.log(2 * np.pi) - 0.5 * np.log(A) + stats.norm.logcdf((B - lam) / np.sqrt(A))
+    rc, ry = floats(c) - mc, floats(y) - my
+    sc, sy, cov_cy = map(floats, (sc, sy, cov_cy))
+    _check_errors(sc, sy, cov_cy)
+    if sigma_c < 0 or sigma_y < 0 or tau < 0:
+        raise ValueError("need non-negative intrinsic widths and dust scale")
+
+    # The dust cancels out of d = ry - R rc. Factor p(c, y) = p(d) p(c|d).
+    # Expand the determinant into positive terms to keep a narrow core resolvable.
+    def var_diff(k):
+        return (sy - abs(k) * sc)**2 + 2 * abs(k) * np.maximum(0., sc * sy - np.sign(k) * cov_cy)
+
+    d = ry - R * rc
+    s11 = sigma_c**2 + sc**2
+    vd = (beta - R)**2 * sigma_c**2 + sigma_y**2 + var_diff(R)
+    cd = (beta - R) * sigma_c**2 + cov_cy - R * sc**2
+    det_noise = np.maximum(0., sc * sy - np.abs(cov_cy)) * (sc * sy + np.abs(cov_cy))
+    det = det_noise + sigma_c**2 * var_diff(beta) + s11 * sigma_y**2
+    if np.any(det <= 0) or np.any(vd <= 0):
+        raise ValueError("joint Gaussian covariance must be positive definite")
+    ll = -.5 * (np.log(2 * np.pi * vd) + d**2 / vd) + _log_density(rc - d * cd / vd, np.sqrt(det / vd), tau)
     if window is not None:
-        S = np.sqrt(S11)
-        cdf = lambda x: stats.norm.cdf((x - mc) / S) - np.exp(-0.5 * (((x - mc) / S) ** 2 - ((x - mc) / S - lam * S) ** 2) + stats.norm.logcdf((x - mc) / S - lam * S))  # noqa: E731
-        ll = _outside(ll - np.log(np.maximum(cdf(window[1]) - cdf(window[0]), 1e-300)), c, window)
+        ll = _outside(ll - _log_acceptance(window, mc, np.sqrt(s11), tau), c, window)
     return ll
+
+
+def _check_errors(sc, sy, cov_cy):
+    if np.any(sc < 0) or np.any(sy < 0) or np.any(np.abs(cov_cy) > (1 + 1.e-10) * sc * sy):
+        raise ValueError("errors must be non-negative and |cov_cy| cannot exceed sc * sy")
 
 
 def tripp_errors(cov, alpha, sigma_mu=0.0):
     """(sc, sy, cov_cy) for y = mB + alpha x1 - mu, from the (n, 3, 3) covariance of (mB, x1, c) that lightcurves.fit_salt returns:
     sy^2 = var(mB) + 2 alpha cov(mB, x1) + alpha^2 var(x1) + sigma_mu^2 and cov_cy = cov(mB, c) + alpha cov(x1, c).
     sigma_mu is the distance error in mag (frames.sigma_mu_from_velocity)."""
-    C, a = np.asarray(cov, float), np.asarray(alpha, float)
-    if C.shape[-2:] != (3, 3):
+    C, a, sigma_mu = map(floats, (cov, alpha, sigma_mu))
+    if C.ndim not in (2, 3) or C.shape[-2:] != (3, 3):
         raise ValueError("cov must be (n, 3, 3), in the order (mB, x1, c)")
-    vy = C[..., 0, 0] + 2 * a * C[..., 0, 1] + a ** 2 * C[..., 1, 1] + np.square(np.asarray(sigma_mu, float))
+    if a.ndim > 1 or sigma_mu.ndim > 1 or np.any(sigma_mu < 0):
+        raise ValueError("give alpha and non-negative sigma_mu as scalars or one per row")
+    # Count incomplete rows as missing, including when only an unused covariance element is masked.
+    good = np.isfinite(C).all(axis=(-1, -2))
+    check_covariance(C[good])
+    C = np.where(good[..., None, None], C, np.nan)
+    vy = C[..., 0, 0] + 2 * a * C[..., 0, 1] + a ** 2 * C[..., 1, 1] + sigma_mu ** 2
     return np.sqrt(C[..., 2, 2]), np.sqrt(vy), C[..., 0, 2] + a * C[..., 1, 2]
 
 
@@ -336,33 +498,51 @@ def fit_joint_core_tail(c, y, sc=None, sy=None, cov_cy=None, window=(-0.3, 0.3),
     correlated, and beta depends on it.  SYNTHETIC check (20 samples of 1,500, true beta 2, R 4, sigma_y 0.10, error correlation
     0.7): with the covariance beta 2.04 +- .03, R 3.96, sigma_y .102; with cov_cy = 0 beta 2.75, R 3.96, sigma_y .062.
     Rows with a missing value (n_dropped) or outside the window (n_outside) are left out and counted; without a finite
-    likelihood, or with fewer than 8 rows, all values are nan and 'reason' says why.
+    likelihood, with fewer than 8 rows or at a numerical width boundary (see fit_core_tail), all values
+    are nan and 'reason' says why. If the solver stops without a usable Hessian, only the objective nll is retained
+    for diagnostics. Check converged before using the fit, even if optimizer_success is True.
     SYNTHETIC check (60 samples of 1,500): R unbiased (+.004 +- .013); beta, the weakest, biased high when sigma_c is
     small against the colour errors (+.15 +- .05 at sigma_c .03, errors .05); the Hessian errors
     cover 55-78 %, sigma_y's least.  Bootstrap by host for quoted errors."""
+    if np.ndim(c) != 1 or np.shape(c) != np.shape(y):
+        raise ValueError("give one colour c and one brightness y per row")
     if cov is not None:
         if alpha is None or any(v is not None for v in (sc, sy, cov_cy)):
             raise ValueError("with cov give alpha (0 if y holds no alpha x1), and not sc, sy or cov_cy")
         sc, sy, cov_cy = tripp_errors(cov, alpha, sigma_mu)
+    elif alpha is not None or np.any(floats(sigma_mu) != 0):
+        raise ValueError("alpha and sigma_mu are for use with cov. With sc, sy and cov_cy include all errors in those quantities")
     elif sc is None or sy is None or cov_cy is None:
         raise ValueError("give cov and alpha, or sc, sy and cov_cy (tripp_errors): cov_cy = 0 only if the errors of c and y are independent; "
                          "for SALT parameters they are not")
     (c, y, sc, sy, cov_cy), n = _rows(window, c, y, sc, sy, cov_cy)
+    _check_errors(sc, sy, cov_cy)
     names = ("mc", "my", "sigma_c", "sigma_y", "beta", "R", "tau")
-    fail = dict.fromkeys(names, np.nan) | dict(se=dict.fromkeys(names, np.nan), nll=np.nan, converged=False, **n)
+    fail = dict.fromkeys(names, np.nan) | dict(se=dict.fromkeys(names, np.nan), nll=np.nan, converged=False, optimizer_success=False, **n)
     if len(c) < 8:
         return fail | dict(reason=f"{len(c)} usable rows for 7 parameters")
     pos = (2, 3, 6)
     unpack = lambda p: [np.exp(v) if i in pos else v for i, v in enumerate(p)]  # noqa: E731
     nll = lambda p: -np.sum(joint_core_tail_loglike(c, y, sc, sy, cov_cy, *unpack(p), window=window))  # noqa: E731
     p0 = [np.median(c) - 0.03, np.median(y), np.log(0.05), np.log(0.1), 2.0, 3.0, np.log(0.06)]
-    r = optimize.minimize(nll, p0, method="L-BFGS-B")
-    r = optimize.minimize(nll, r.x, method="Nelder-Mead", options=dict(maxiter=40000, xatol=1e-7, fatol=1e-9))
+    bounds = _width_bounds(len(p0), pos)
+    r = optimize.minimize(nll, p0, method="L-BFGS-B", bounds=bounds)
+    r = optimize.minimize(nll, r.x if np.isfinite(r.fun) else p0, method="Nelder-Mead", bounds=bounds,
+                          options=dict(maxiter=40000, xatol=1e-7, fatol=1e-9))
     if not np.isfinite(r.fun):
         return fail | dict(reason="the likelihood is not finite")
+    if not r.success:
+        return fail | dict(reason="the optimizer did not converge", nll=float(r.fun))
+    fail["optimizer_success"] = True
+    if _width_boundary(r.x, bounds):
+        return fail | dict(reason="a width reached the numerical boundary")
     v = np.array(unpack(r.x))
-    H = _hessian(lambda q: nll([np.log(x) if i in pos else x for i, x in enumerate(q)]), v, 1e-4 * np.maximum(np.abs(v), 0.01))
-    return dict(zip(names, v)) | dict(se=dict(zip(names, _se(H))), nll=float(r.fun), converged=bool(r.success), **n)
+    H = _hessian(nll, r.x, [1.e-5, 1.e-5, 1.e-4, 1.e-4, 1.e-4, 1.e-4, 1.e-4])
+    se = _se(H)
+    se[list(pos)] *= v[list(pos)]
+    if not np.all(np.isfinite(se) & (se > 0)):
+        return fail | dict(reason="no finite positive errors from the likelihood Hessian", nll=float(r.fun))
+    return dict(zip(names, v)) | dict(se=dict(zip(names, se)), nll=float(r.fun), converged=True, optimizer_success=True, reason="", **n)
 
 
 # ------------------------------------------------------------------ do band residuals follow one law?
@@ -379,24 +559,47 @@ def one_law(resid, cov, k_of_rv, rv_grid=np.arange(1.0, 5.001, 0.05), grey=True)
       ebv, ebv_lo, ebv_hi      E(B-V) at the best R_V in the grid, and its delta chi2 = 1 limits over all R_V in the grid
       ebv_err                  half that range.  ebv_err_fixed_rv is the error if R_V were known, 1.5 to 3.7 times smaller
       grey, chi2, dof, p).
-    One value in rv_grid means a known R_V.  SYNTHETIC check (0.02 mag noise + 0.01 common; B to H and B to i; R_V 2 and 3.1; E 0.3
+    One value in rv_grid means a known R_V. A free R_V requires a change in the shape of the coefficient
+    vector after removing any grey term. For instance, CCM89 in the near infrared alone requires a fixed R_V.
+    SYNTHETIC check (0.02 mag noise + 0.01 common; B to H and B to i; R_V 2 and 3.1; E 0.3
     and 1): both intervals cover the truth 67-70 % of the time.  Without dust (E = 0) R_V has no value: a side is then open every time.
     A good p is necessary, not sufficient: intrinsic colour or calibration can pass too.
     """
-    d, grid = np.asarray(resid, float), np.unique(np.asarray(rv_grid, float))
-    K = np.array([np.asarray(k_of_rv(rv), float) for rv in grid])
-    if not (np.isfinite(d).all() and np.isfinite(K).all() and np.isfinite(cov).all()):
+    d, grid = floats(resid), np.unique(floats(rv_grid))
+    if not len(grid) or not np.all(np.isfinite(grid) & (grid > 0)):
+        raise ValueError("rv_grid must contain positive finite R_V values")
+    cov = check_covariance(cov)
+    if d.ndim != 1 or cov.shape != (d.size, d.size):
+        raise ValueError("give a residual vector and one square covariance covering the same bands")
+    K = np.array([floats(k_of_rv(rv)) for rv in grid])
+    if K.shape != (len(grid), len(d)):
+        raise ValueError("k_of_rv must return one coefficient per band")
+    if not (np.isfinite(d).all() and np.isfinite(K).all()):
         raise ValueError("resid, cov and k_of_rv must be finite: leave out bands without a measurement or outside the law's range")
     free = len(grid) > 1
-    W = np.linalg.inv(np.linalg.cholesky(np.asarray(cov, float)))                  # whitens the bands
+    if len(d) < 1 + bool(grey) + free:
+        raise ValueError("too few bands to identify E(B-V), grey and/or R_V")
+    try:
+        W = np.linalg.inv(np.linalg.cholesky(cov))
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("one_law needs a positive definite band covariance") from exc
     o, y = W @ np.ones(len(d)), W @ d
+    if free:
+        vectors = K @ W.T
+        if grey:
+            vectors -= np.outer(vectors @ o, o) / (o @ o)
+        if np.linalg.matrix_rank(vectors) < 2:
+            raise ValueError("R_V is not identifiable from these bands. Fix it with a single value of rv_grid")
     kf = interpolate.CubicSpline(grid, K) if free else (lambda rv: np.repeat(K, len(rv), axis=0))
 
     def scan(rv):
         k, r = kf(rv) @ W.T, y
+        norm = (k * k).sum(1)
         if grey:                                                                     # project the grey offset out of both
             k, r = k - np.outer(k @ o, o) / (o @ o), y - (y @ o) / (o @ o) * o
         kk = (k * k).sum(1)
+        if np.any(kk <= np.finfo(float).eps**2 * len(d)**2 * norm):
+            raise ValueError("dust is not identifiable from a zero or grey coefficient vector")
         E = k @ r / kk
         return ((r - E[:, None] * k) ** 2).sum(1), E, 1 / kk
     x = np.linspace(grid[0], grid[-1], 2001) if free else grid

@@ -225,6 +225,41 @@ class NarrowLines(unittest.TestCase):
 
 
 class StacksAndDifferences(unittest.TestCase):
+    def test_paired_hosts_move_together(self):
+        # SYNTHETIC siblings, one per group per host. The host term cancels in every bootstrap draw.
+        n = 12
+        h = np.tile(np.arange(n), 2)
+        group = np.repeat([True, False], n)
+        f = np.tile(1 + np.arange(n)[:, None] * .01, (2, 3))
+        m = S.group_difference(f, np.full_like(f, 1.e8), group, h, n_boot=30, magnitudes=False)
+        np.testing.assert_allclose(m["draws"], 0., atol=1e-14)
+        np.testing.assert_allclose(m["se"], 1.10 * np.sqrt(2 / n) * 1.e-4)       # only measurement uncertainty remains
+
+    def test_no_dust_blue_separation_without_red_wavelengths(self):
+        w = np.arange(3800., 5400., 5.)
+        y = 0.10 * 2.8 * S.dust_curve(w, "F99", 2.8)
+        draws = np.array([y, y + .001, y - .001])
+        with self.assertRaisesRegex(ValueError, "rank"):
+            S.fit_difference(w, y, np.full_like(y, .01), draws)
+        d = S.fit_difference(w, y, np.full_like(y, .01), draws, terms=("dust", "grey"))
+        self.assertAlmostEqual(d["dust"], 0.10, 10)
+
+    def test_cap_survives_extreme_signal_to_noise(self):
+        # SYNTHETIC: one high-S/N object must not set the stack, even at a large dynamic range.
+        for n, cap in ((30, 0.05), (12, 0.15)):
+            r = np.ones((n, 4))
+            r[0] += 0.01
+            iv = np.ones_like(r)
+            iv[0] *= 1e8
+            m, _, w = S.stack(r, iv)
+            self.assertAlmostEqual(w[0], cap, 12)
+            np.testing.assert_allclose(m, 1 + 0.01 * cap)
+            # Repeated copies in a bootstrap sample are votes, not an extra-high precision spectrum.
+            iv[:] = 1
+            counts = np.ones(n)
+            counts[:3] = (3, 0, 0)
+            self.assertAlmostEqual(S.stack(r, iv, weights=counts)[-1][0], 3 / n, 12)
+
     def test_one_host_has_no_bootstrap_error(self):
         R = 1 + np.random.default_rng(0).normal(0, 0.05, (3, 6))
         with warnings.catch_warnings(record=True) as w:
@@ -258,6 +293,51 @@ class StacksAndDifferences(unittest.TestCase):
 
 
 class Basics(unittest.TestCase):
+    def test_generic_header_does_not_imply_dereddened_rest_frame(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "synthetic.dat"
+            for w, fmt in ((np.arange(4100., 4300.), "ascii"), (np.geomspace(3305.496759, 8585.722676, 288), "snfactory_twins")):
+                np.savetxt(p, np.c_[w, np.ones_like(w), np.full_like(w, .1)], header="Wavelength Flux Uncertainty")
+                t = S.read_spectrum(p)
+                self.assertEqual(t.attrs["format"], fmt)
+                self.assertEqual(t.attrs["frame"] == "observed", fmt == "ascii")
+                np.testing.assert_allclose(t.err, .1)
+
+    def test_band_errors_use_the_same_pixels_as_the_integral(self):
+        # SYNTHETIC: overlap of partially sampled filters. Differentiate the actual magnitudes independently.
+        w = np.array([4100., 4110., 4125., 4134., 4145., 4150.])
+        f = np.array([1.1, 1.4, 1.0, 0.5, 0.7, 1.3])
+        e = np.linspace(0.01, 0.04, len(w))
+        a, b = ([4104., 4114., 4133.], [0, 1, 0]), ([4112., 4129., 4148.], [0, 1, 0])
+        self.assertEqual(S.synth_color(w, f, a, a, e), (0., 0., ""))
+        for fn, bands in ((S.synth_mag, (a,)), (S.synth_color, (a, b))):
+            _, sigma, reason = fn(w, f, *bands, err=e)
+            self.assertEqual(reason, "")
+            h = 1e-4
+            jac = [(fn(w, f + p, *bands)[0] - fn(w, f - p, *bands)[0]) / (2 * h) for p in np.diag(e * h)]
+            self.assertAlmostEqual(sigma, np.linalg.norm(jac), 9)
+
+    def test_fits_wavelength_unit_evidence(self):
+        from astropy.io import fits
+        from astropy.wcs import WCS
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "synthetic.fits"
+            for u, factor in (("m", 1e-10), ("um", 1e-4), ("nm", 0.1)):
+                h = fits.PrimaryHDU(np.ones(100))
+                h.header.update(CTYPE1="WAVE-LOG", CRVAL1=4000.0 * factor, CDELT1=2.0 * factor, CRPIX1=1., CUNIT1=u)
+                h.writeto(p, overwrite=True)
+                t = S.read_spectrum(p)
+                np.testing.assert_allclose(t.wave_obs, WCS(h.header).all_pix2world(np.arange(100), 0)[0] * 1e10, rtol=1e-9)
+                self.assertEqual(t.attrs["wave_unit_evidence"], "FITS")
+                self.assertEqual(t.attrs["medium"], "vacuum")
+            for unit in ("nm", None):
+                table = fits.BinTableHDU.from_columns([fits.Column(name="WAVE", format="D", unit=unit, array=np.arange(400., 410.)),
+                                                       fits.Column(name="FLUX", format="D", array=np.ones(10))])
+                table.writeto(p, overwrite=True)
+                t = S.read_spectrum(p)
+                self.assertEqual(t.attrs["wave_unit_evidence"], "FITS" if unit else None)
+                self.assertEqual(t.wave_obs.iloc[0], 4000. if unit else 400.)
+
     def test_resample_conserves_flux_and_scales_errors(self):
         w = np.arange(4000.0, 5000.0, 1.0)
         f = np.random.default_rng(0).normal(1, 0.1, w.size)

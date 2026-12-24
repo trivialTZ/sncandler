@@ -77,14 +77,15 @@ runpy.run_path(script, run_name="__main__")
 '''
 
 
-def _stamps(root):
+def _stamps(root, strict=False):
     out = {}
-    for p in walk(root):
+    for p in walk(root, _raise if strict else None):
         try:
             s = os.lstat(os.path.join(root, p))
-            out[p] = s.st_size, s.st_mtime_ns
+            out[p] = s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino
         except FileNotFoundError:                        # gone since the listing
-            pass
+            if strict:
+                raise
     return out
 
 
@@ -164,24 +165,62 @@ def _sha(path):
         return _stream_digest(f)
 
 
+def _relative(name):
+    """A folder or member name relative to its containing directory."""
+    p = Path(name)
+    if p.anchor or not p.parts or ".." in p.parts:
+        raise ValueError(f"{name!s}: give a relative name below the folder, without '..'")
+    return p.as_posix()
+
+
+def _project_folder(root, folder):
+    """A link to another folder in this project is allowed. Keep its original path so clear() leaves the link."""
+    p = Path(root, _relative(folder))
+    base, target = Path(root).resolve(), p.resolve()
+    if target == base or not target.is_relative_to(base):
+        raise ValueError(f"{folder}: name a folder below {root}")
+    return p
+
+
+def _blocked_parent(base, name):
+    """An existing link or file in place of a member's parent directory must be left alone."""
+    for part in Path(name).parts[:-1]:
+        base = base / part
+        if base.is_symlink() or (base.exists() and not base.is_dir()):
+            return True
+    return False
+
+
 def bundle_path(out, folder):
-    return Path(out, "bundles", str(folder).strip("/") + ".tar.zst")
+    return Path(out, "bundles", _relative(folder) + ".tar.zst")
+
+
+def _archive_paths(src, out, folder):
+    """Neither the archive nor its contents can be part of the tree that will be cleared."""
+    bundle = bundle_path(out, folder)
+    man = Path(out, "manifests", _relative(folder) + ".tsv.gz")
+    inside = Path(os.path.abspath(out)).is_relative_to(Path(os.path.abspath(src)))
+    target = src.resolve()
+    if inside or any(p.resolve().is_relative_to(target) for p in (Path(out), bundle, man)):
+        raise ValueError(f"{out}: put the archive outside the folder being packed")
+    return bundle, man
 
 
 def _raise(e):
     raise e
 
 
-def _left_out(src):
+def _left_out(src, skip_litter=True):
     """(what a pack does not hold: folders never packed (SKIP_DIRS) and the number of litter files; the empty folders)."""
     skipped, litter, empty = [], 0, []
-    for d, ds, fs in os.walk(src):
+    for d, ds, fs in os.walk(src, onerror=_raise):
         rel = lambda x: os.path.relpath(os.path.join(d, x), src)
+        ignored = lambda x: skip_litter and LITTER.search(rel(x))
         skipped += [rel(x) for x in ds if x in SKIP_DIRS]
-        if all(LITTER.search(rel(x)) for x in ds + fs) and d != str(src) and not LITTER.search(rel(".")):
+        if all(ignored(x) for x in ds + fs) and d != str(src) and not ignored("."):
             empty.append(rel("."))                       # caches are not packed: a folder of nothing else counts as empty
         ds[:] = [x for x in ds if x not in SKIP_DIRS]
-        litter += sum(bool(LITTER.search(rel(f))) for f in fs)
+        litter += sum(bool(ignored(f)) for f in fs)
     return dict(folders=sorted(skipped), litter=litter), sorted(empty)
 
 
@@ -189,6 +228,16 @@ def _sum_listed(out, folder):
     """The bundle's checksum in out/SHA256SUMS, or None."""
     sums, rel = Path(out, "SHA256SUMS"), bundle_path(out, folder).relative_to(out).as_posix()
     return next((x[:64] for x in sums.read_text(encoding="utf-8").splitlines() if x[64:].lstrip(" *") == rel), None) if sums.exists() else None
+
+
+def _zstandard():
+    try:
+        import zstandard
+    except ModuleNotFoundError as exc:
+        if exc.name != "zstandard":
+            raise
+        raise ImportError("Compressed archives require zstandard. Install sncandler[archive]") from exc
+    return zstandard
 
 
 def pack(root, folder, out, level=9, skip_litter=True, only=None, threads=-1):
@@ -199,47 +248,82 @@ def pack(root, folder, out, level=9, skip_litter=True, only=None, threads=-1):
     bytes, packed, left_out: folders never packed such as .git, and the number of cache files; None with only).
     A folder that has a bundle, a manifest or a line in SHA256SUMS is refused, also when its bundle lives on another
     disk: a second manifest would hide the files of the first.  Pack what was added since into another archive folder."""
-    import zstandard
-    root, src, dst = Path(root), Path(root, folder), bundle_path(out, folder)
-    if str(folder).strip("/") in ("", "."):
-        raise ValueError("name a folder below root")
+    src = _project_folder(root, folder)
     if not src.is_dir():
         raise FileNotFoundError(f"{src}: no such folder")
-    man = Path(out, "manifests", str(folder).strip("/") + ".tsv.gz")
-    if dst.exists():
+    dst, man = _archive_paths(src, out, folder)
+    if only is not None:
+        names = [only] if isinstance(only, (str, os.PathLike)) else only
+        only = sorted({_relative(name) for name in names})
+        if any(_blocked_parent(src, name) for name in only):
+            raise ValueError("only: give files below the folder without going through a link")
+    zstandard = _zstandard()
+    if os.path.lexists(dst):
         raise FileExistsError(f"{dst}" + ("" if man.exists() else " (without a manifest: an interrupted pack; delete it and pack again)"))
-    if man.exists() or _sum_listed(out, folder):
+    if os.path.lexists(man) or _sum_listed(out, folder):
         raise FileExistsError(f"{folder} was packed before and its bundle is not on this disk: restore() gives it back, new files go into another archive folder.  "
                               f"If no disk holds that bundle (a pack that was cut short), delete {man} and pack again")
     dst.parent.mkdir(parents=True, exist_ok=True)
     man.parent.mkdir(parents=True, exist_ok=True)
-    rows, tmp, (left_out, empty) = [], dst.with_suffix(".part"), _left_out(src) if only is None else (None, [])
-    with open(tmp, "wb") as raw, zstandard.ZstdCompressor(level=level, threads=threads, write_checksum=True).stream_writer(raw) as z, tarfile.open(fileobj=z, mode="w|", format=tarfile.PAX_FORMAT) as tar:
-        for p in (sorted(only) if only is not None else walk(src, _raise)):
-            if skip_litter and LITTER.search(p):
-                continue
-            q, s = src / p, os.lstat(src / p)
-            rows.append((p, s.st_size, s.st_mtime_ns, "link:" + os.readlink(q) if q.is_symlink() else _sha(q)))
-            tar.add(q, arcname=p, recursive=False)
-            tar.inodes.clear()                           # store hard links as plain files
-        for d in empty:                                  # git, for one, does not open a bare repository without them
-            tar.add(src / d, arcname=d, recursive=False)
-    bad, _ = _differences(tmp, {r[0]: r for r in rows})
-    if bad:
-        raise OSError(f"{folder}: {len(bad)} files do not read back as packed, e.g. {bad[:3]} (kept as {tmp})")
-    mtmp = man.with_suffix(".part")                      # written last: folders() lists only what was checked
-    with gzip.open(mtmp, "wt", newline="", encoding="utf-8", errors="surrogateescape") as f:
-        csv.writer(f, delimiter="\t").writerows([("path", "size", "mtime_ns", "sha256"), *rows])
-    os.replace(tmp, dst)
-    os.replace(mtmp, man)
+    rows = []
+    left_out, empty = _left_out(src, skip_litter) if only is None else (None, [])
+    # Work in private staging folders. Publishing by link fails if a concurrent pack got there first.
+    with tempfile.TemporaryDirectory(dir=dst.parent) as bd, tempfile.TemporaryDirectory(dir=man.parent) as md:
+        tmp, mtmp = Path(bd, "bundle.part"), Path(md, "manifest.part")
+        compressor = zstandard.ZstdCompressor(level=level, threads=threads, write_checksum=True)
+        with open(tmp, "wb") as raw, compressor.stream_writer(raw) as z, tarfile.open(fileobj=z, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+            for p in (only if only is not None else walk(src, _raise)):
+                if skip_litter and LITTER.search(p):
+                    continue
+                q, s = src / p, os.lstat(src / p)
+                rows.append((p, s.st_size, s.st_mtime_ns, "link:" + os.readlink(q) if q.is_symlink() else _sha(q)))
+                tar.add(q, arcname=p, recursive=False)
+                tar.inodes.clear()                       # store hard links as plain files
+            for d in empty:                              # git, for one, does not open a bare repository without them
+                tar.add(src / d, arcname=d, recursive=False)
+        bad, dirs = _differences(tmp, {r[0]: r for r in rows})
+        bad += sorted(set(empty) ^ dirs)
+        if bad:
+            raise OSError(f"{folder}: {len(bad)} entries do not read back as packed, e.g. {bad[:3]}")
+        with gzip.open(mtmp, "wt", newline="", encoding="utf-8", errors="surrogateescape") as f:
+            csv.writer(f, delimiter="\t").writerows([("path", "size", "mtime_ns", "sha256"), *rows])
+        os.link(tmp, dst)
+        os.link(mtmp, man)                               # written last: folders() lists only what was checked
     return dict(files=len(rows), bytes=sum(r[1] for r in rows), packed=dst.stat().st_size, left_out=left_out)
 
 
+class _BundleReader:
+    """Read tar blocks with an explicit zstd end-of-frame check. stream_reader can silently accept a cut-off checksum."""
+
+    def __init__(self, raw):
+        zstandard = _zstandard()
+        self.raw = raw
+        self.zstd = zstandard.ZstdDecompressor(max_window_size=2 ** 31)
+        self.frame = self.zstd.decompressobj()
+        self.pending = b""
+
+    def read(self, size):
+        while not self.pending:
+            chunk = self.frame.unused_data or self.raw.read(1024)   # even a small block can expand to many MB
+            if not chunk:
+                if self.frame.eof:
+                    return b""
+                raise EOFError("incomplete zstd frame")
+            if self.frame.eof:
+                self.frame = self.zstd.decompressobj()
+            self.pending = memoryview(self.frame.decompress(chunk))
+        data, self.pending = self.pending[:size], self.pending[size:]
+        return bytes(data)
+
+
 def _members(bundle):
-    import zstandard
-    with open(bundle, "rb") as raw, zstandard.ZstdDecompressor(max_window_size=2 ** 31).stream_reader(raw) as z, tarfile.open(fileobj=z, mode="r|") as tar:
-        for m in tar:
-            yield tar, m
+    with open(bundle, "rb") as raw:
+        z = _BundleReader(raw)
+        with tarfile.open(fileobj=z, mode="r|") as tar:
+            for m in tar:
+                yield tar, m
+        while z.read(1 << 20):                           # tar stops at the first empty block, before the zstd checksum
+            pass
 
 
 def _differences(bundle, rows):
@@ -247,7 +331,7 @@ def _differences(bundle, rows):
     left, bad, empty = dict(rows), [], set()
     for tar, m in _members(bundle):
         if m.isdir():                                    # not in the manifest
-            empty.add(m.name)
+            empty.add(_relative(m.name))
             continue
         r = left.pop(m.name, None)
         if m.issym():
@@ -262,62 +346,79 @@ def _differences(bundle, rows):
 
 def manifest(out, folder):
     """Rows (path, size, mtime_ns, sha256) of a packed folder."""
-    with gzip.open(Path(out, "manifests", str(folder).strip("/") + ".tsv.gz"), "rt", newline="", encoding="utf-8", errors="surrogateescape") as f:
-        r = csv.reader(f, delimiter="\t")
-        next(r)
-        return [(a, int(b), int(c), d) for a, b, c, d in r]
+    path = Path(out, "manifests", _relative(folder) + ".tsv.gz")
+    try:
+        with gzip.open(path, "rt", newline="", encoding="utf-8", errors="surrogateescape") as f:
+            r = csv.reader(f, delimiter="\t")
+            if not next(r, None):
+                raise ValueError("missing header")
+            return [(a, int(b), int(c), d) for a, b, c, d in r]
+    except (EOFError, gzip.BadGzipFile, csv.Error, ValueError) as e:
+        raise OSError(f"{path}: invalid or incomplete manifest ({e})") from e
 
 
 def _named(src, k):
     """Is k, letter for letter, an entry below src?  (A disk that ignores case also answers to readme.md for README.md.)"""
-    parts = Path(k).parts
-    return bool(parts) and all(os.path.isdir(d) and x in os.listdir(d) for d, x in ((Path(src, *parts[:i]), x) for i, x in enumerate(parts)))
+    name = Path(k)
+    if name.anchor or not name.parts or ".." in name.parts or _blocked_parent(src, k):
+        return False
+    return all(d.is_dir() and x in os.listdir(d) for d, x in ((Path(src, *name.parts[:i]), x) for i, x in enumerate(name.parts)))
 
 
 def clear(root, folder, out, keep=(), leave_others=False):
     """Delete the original files of a packed folder, after hashing each one again against the manifest and reading the
     whole bundle once more: packing may be days ago, and the bundle becomes the only copy.
 
-    If any file was changed or added since packing (also while this runs), a file is damaged or missing in the bundle, or
+    If any file was changed, lost or added since packing (also while this runs), a file is damaged or missing in the bundle, or
     a folder is read-only (someone protected it on purpose), nothing is deleted and the list of such files is returned.
-    Caches (LITTER) are deleted although they were not packed; .git, node_modules and site-packages stay, and so does an
+    After an interrupted clear, use restore() to recover missing files before trying again.
+    Unpacked caches (LITTER) are deleted. .git, node_modules and site-packages stay, and so does an
     empty folder that the bundle does not hold (bundles made by version 0.8 hold none).
     keep: files or folders that stay, named as below the folder ('sub/a.txt'); any other name stops the job.
     leave_others: files that were never packed are left in place instead of stopping the job (for a folder of which only
     part was packed).  Returns [] when done."""
-    src, rows = Path(root, folder), {r[0]: r for r in manifest(out, folder)}
-    if not bundle_path(out, folder).exists():
+    src = _project_folder(root, folder)
+    bundle, _ = _archive_paths(src, out, folder)
+    rows = {r[0]: r for r in manifest(out, folder)}
+    if not bundle.exists():
         return ["(no bundle)"]
-    keep = {os.path.normpath(k) for k in ([keep] if isinstance(keep, str) else keep)}
+    keep = {os.path.normpath(k) for k in ([keep] if isinstance(keep, (str, os.PathLike)) else keep)}
     slips = [f"(keep: {k} is not the name of a file or folder below {folder})" for k in sorted(keep) if not _named(src, k)]
     if slips:
         return slips
-    changed, before = [], _stamps(src)
-    here = [p for p in walk(src) if not leave_others or p in rows]
+    before = _stamps(src, strict=True)
+    changed = sorted(rows.keys() - before.keys())
+    here = [p for p in before if not leave_others or p in rows]
     for p in here:
         q = src / p
-        if LITTER.search(p):
+        if p not in rows and LITTER.search(p):
             continue
         r = rows.get(p)
         if r is None or ("link:" + os.readlink(q) if q.is_symlink() else (_sha(q) if os.lstat(q).st_size == r[1] else "size")) != r[3]:
             changed.append(p)
-    locked = sorted({os.path.dirname(p) or "." for p in here if not os.access((src / p).parent, os.W_OK)})
+    locked = {os.path.dirname(p) or "." for p in here if not os.access((src / p).parent, os.W_OK)}
+    if not keep and len(here) == len(before) and not src.is_symlink() and not os.access(src.parent, os.W_OK):
+        locked.add("..")
     if changed or locked:
-        return changed + [f"(read-only folder: {d})" for d in locked]
+        return changed + [f"(read-only folder: {d})" for d in sorted(locked)]
     try:
-        bad, empty = _differences(bundle_path(out, folder), rows)
+        bad, empty = _differences(bundle, rows)
     except Exception as e:                               # noqa: BLE001  (cut off, emptied, not a bundle at all)
         return [f"(the bundle cannot be read: {type(e).__name__}: {e})"]
     if bad:
         return [f"(damaged or missing in the bundle: {p})" for p in bad]
-    now = _stamps(src)                                   # hashing and reading the bundle may take many minutes
-    late = sorted(p for p in before.keys() | now.keys() if before.get(p) != now.get(p) and not LITTER.search(p) and (p in rows or not leave_others))
+    back = {".", *empty} | {str(q) for p in (*rows, *empty) for q in Path(p).parents}      # folders that a restore makes again
+    parents = {Path(p).parent for p in back if p != "."}
+    locked = [d for d in parents if (src / d).is_dir() and not os.access(src / d, os.W_OK)]
+    if locked:
+        return [f"(read-only folder: {d})" for d in sorted(locked)]
+    now = _stamps(src, strict=True)                      # hashing and reading the bundle may take many minutes
+    late = sorted(p for p in before.keys() | now.keys() if before.get(p) != now.get(p) and (p in rows or (not leave_others and not LITTER.search(p))))
     if late:
         return late
     for p in here:
         if not any(p == k or p.startswith(k + "/") for k in keep):
             os.unlink(src / p)
-    back = {".", *empty} | {str(q) for p in (*rows, *empty) for q in Path(p).parents}      # folders that a restore makes again
     for d, _, _ in os.walk(src, topdown=False):
         rel = os.path.relpath(d, src)
         if (rel in back or LITTER.search(rel)) and not os.path.islink(d) and not os.listdir(d) and not SKIP_DIRS & set(rel.split(os.sep)) and not any(rel == k or rel.startswith(k + "/") for k in keep):
@@ -327,44 +428,71 @@ def clear(root, folder, out, keep=(), leave_others=False):
 
 def restore(folder, out, root, only=None, to=None):
     """Put a packed folder back (or only the paths matching the regular expression `only`).  A file that is already
-    there and differs is left alone and reported.  A bundle that is not on this disk is fetched first and then stays in
+    there and differs is left alone and reported. The same holds for files below a conflicting directory or link.
+    A bundle that is not on this disk is fetched first and then stays in
     bundles/.  Each file is hashed before it gets its name: if some are damaged or missing in the bundle, the sound ones
     are written and an OSError names the others.  Returns (number written, [left alone])."""
-    import zstandard
-    dst, n, alone, bad, why, b = Path(to) if to else Path(root, folder), 0, [], [], "", fetch(folder, out)
+    zstandard = _zstandard()
+    dst = Path(to) if to else _project_folder(root, folder)
     sha = {r[0]: r[3] for r in manifest(out, folder)}
     left = {p for p in sha if not only or re.search(only, p)}
+    n, alone, bad, why, b = 0, [], [], "", fetch(folder, out)
+    existed = os.path.lexists(dst)
     dst.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".restore_", dir=dst) as hold:
         try:
             for tar, m in _members(b):
                 if only and not re.search(only, m.name):
                     continue
-                q, part = dst / m.name, Path(hold, m.name)
-                if m.isdir():
-                    if not os.path.lexists(q):
-                        q.mkdir(parents=True)
-                    continue
-                if os.path.lexists(q):
+                name = _relative(m.name)
+                q, part = dst / name, Path(hold, name)
+                if _blocked_parent(dst, name):
+                    alone.append(m.name)
                     left.discard(m.name)
-                    if ("link:" + os.readlink(q) if q.is_symlink() else _sha(q)) != sha.get(m.name):
+                    continue
+                if m.isdir():
+                    if q.is_symlink() or (q.exists() and not q.is_dir()):
+                        alone.append(m.name)
+                    else:
+                        q.mkdir(parents=True, exist_ok=True)
+                    continue
+                if m.name not in left or not (m.isfile() or m.issym()):
+                    bad.append(m.name)
+                    continue
+                left.discard(m.name)
+                if os.path.lexists(q):
+                    existing = "link:" + os.readlink(q) if q.is_symlink() else _sha(q) if q.is_file() else None
+                    if existing != sha[m.name]:
                         alone.append(m.name)
                     continue
-                tar.extract(m, hold, filter="fully_trusted" if m.issym() else "tar")      # "data" would make a read-only file writable
-                if ("link:" + os.readlink(part) if part.is_symlink() else _sha(part)) != sha.get(m.name):
-                    bad.append(m.name)
+                if m.issym():
+                    got = "link:" + m.linkname
                 else:
+                    tar.extract(m, hold, filter="tar")      # "data" would make a read-only file writable
+                    got = _sha(part)
+                if got != sha[m.name]:
+                    bad.append(m.name)
+                    continue
+                try:
                     q.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(part, q)
+                    # Publish only if the name is still free after verification. The staging area is on this disk.
+                    if m.issym():
+                        os.symlink(m.linkname, q)
+                    else:
+                        os.link(part, q)
+                        part.unlink()
                     n += 1
-                left.discard(m.name)
+                except FileExistsError:
+                    alone.append(m.name)
         except (tarfile.TarError, zstandard.ZstdError, EOFError) as e:
             why = f" ({type(e).__name__}: {e})"
-    if not os.listdir(dst):
-        os.rmdir(dst)
     bad += sorted(left)
+    if not existed and (only or why or bad) and not os.listdir(dst):
+        os.rmdir(dst)
     if bad:
         raise OSError(f"{folder}: {len(bad)} packed files are damaged or missing in {b}{why} and were not written, e.g. {bad[:5]}; {n} sound files were restored")
+    if why:
+        raise OSError(f"{folder}: cannot read the bundle {b}{why}")
     return n, alone
 
 
@@ -386,18 +514,22 @@ def fetch(folder, out):
     dst = bundle_path(out, folder)
     if dst.exists():
         return dst
+    if dst.is_symlink():
+        raise FileExistsError(f"{dst}: the bundle path is a broken link")
     rel, want = dst.relative_to(out).as_posix(), _sum_listed(out, folder)
     if want is None:
         raise KeyError(f"{folder}: no checksum in SHA256SUMS, so a copy could not be checked")
-    tmp, why = Path(str(dst) + ".part"), []
+    why = []
     dst.parent.mkdir(parents=True, exist_ok=True)
-    for place in copies(out):
-        r = subprocess.run(["rsync", "-e", "ssh -o BatchMode=yes -o ConnectTimeout=15", f"{place.rstrip('/')}/{rel}", str(tmp)], capture_output=True, text=True)
-        if r.returncode == 0 and _sha(tmp) == want:
-            os.replace(tmp, dst)
-            return dst
-        why.append(f"{place}: " + ("checksum differs" if r.returncode == 0 else (r.stderr.strip().splitlines() or ["failed"])[-1]))
-        tmp.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent) as stage:
+        tmp = Path(stage, "bundle.part")
+        for place in copies(out):
+            r = subprocess.run(["rsync", "-e", "ssh -o BatchMode=yes -o ConnectTimeout=15", f"{place.rstrip('/')}/{rel}", str(tmp)], capture_output=True, text=True)
+            if r.returncode == 0 and _sha(tmp) == want:
+                os.link(tmp, dst)
+                return dst
+            why.append(f"{place}: " + ("checksum differs" if r.returncode == 0 else (r.stderr.strip().splitlines() or ["failed"])[-1]))
+            tmp.unlink(missing_ok=True)
     raise FileNotFoundError(f"{folder}: the bundle is not on this disk and no copy could be fetched; " + ("; ".join(why) or "COPIES.txt names none"))
 
 
@@ -423,12 +555,11 @@ def keep_text(out, names=TEXT, max_bytes=2_000_000, workers=6, fresh=False):
     fresh=True reads every bundle again (all must be here; use it after changing names or max_bytes).
     Returns (files, bytes written)."""
     import io
-    import zstandard
+    zstandard = _zstandard()
     dst, n, have, every = Path(out, "texts.tar.zst"), 0, set(), folders(out)
     away = [f for f in every if not bundle_path(out, f).exists() and _listed(out, f, names, max_bytes)]
     if fresh and away:
         raise FileNotFoundError(f"fresh needs every bundle here; {len(away)} are not, e.g. {away[:3]}")
-    tmp = Path(str(dst) + ".part")
     z = zstandard.ZstdCompressor(compression_params=zstandard.ZstdCompressionParameters.from_level(12, window_log=27, enable_ldm=True, threads=-1, write_checksum=True))
     # Never fork here: a child that frees a zstd compressor inherited without its threads hangs or crashes (glibc 2.43, 2.28).
     pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"))
@@ -437,19 +568,21 @@ def keep_text(out, names=TEXT, max_bytes=2_000_000, workers=6, fresh=False):
         m = tarfile.TarInfo(f"{folder}//{name}")
         m.size, m.mtime = len(data), mtime
         tar.addfile(m, io.BytesIO(data))
-    with pool, open(tmp, "wb") as raw, z.stream_writer(raw) as w, tarfile.open(fileobj=w, mode="w|", format=tarfile.PAX_FORMAT) as tar:
-        if dst.exists() and not fresh:
-            for old, m in _members(dst):
-                folder, name = m.name.split("//", 1)
-                have.add(folder)
-                add(tar, folder, name, m.mtime, old.extractfile(m).read())
-                n += 1
-        new = [f for f in every if f not in have and bundle_path(out, f).exists()]
-        for folder, files in pool.map(_text_of, ((str(out), f, names, max_bytes) for f in new)):
-            for name, mtime, data in files:
-                add(tar, folder, name, mtime, data)
-                n += 1
-    os.replace(tmp, dst)
+    with pool, tempfile.TemporaryDirectory(dir=dst.parent) as stage:
+        tmp = Path(stage, "texts.part")
+        with open(tmp, "wb") as raw, z.stream_writer(raw) as w, tarfile.open(fileobj=w, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+            if dst.exists() and not fresh:
+                for old, m in _members(dst):
+                    folder, name = m.name.split("//", 1)
+                    have.add(folder)
+                    add(tar, folder, name, m.mtime, old.extractfile(m).read())
+                    n += 1
+            new = [f for f in every if f not in have and bundle_path(out, f).exists()]
+            for folder, files in pool.map(_text_of, ((str(out), f, names, max_bytes) for f in new)):
+                for name, mtime, data in files:
+                    add(tar, folder, name, mtime, data)
+                    n += 1
+        os.replace(tmp, dst)
     away = [f for f in away if f not in have]
     if away:
         warnings.warn(f"the text of {len(away)} folders is not in {dst.name}, because their bundles are not here: {away[:10]}")
@@ -479,7 +612,7 @@ def find(text, out, limit=50):
 def read(folder, path, out):
     """Bytes of one packed file, without restoring it, compared with the hash in the manifest.  Text and code come from
     texts.tar.zst when the bundle is not here; anything else is fetched."""
-    import zstandard
+    zstandard = _zstandard()
     want = next((r[3] for r in manifest(out, folder) if r[0] == path), None)
     if want is None:
         raise KeyError(f"{path} not in {folder}")
@@ -516,7 +649,7 @@ def grep(text, out, names=None, within=None, limit=50, max_bytes=2_000_000):
         done = set()
         for f, name, data in _texts(out):
             done.add((f, name))
-            if (not within or re.search(within, f)) and re.search(names, name, re.I):
+            if len(data) <= max_bytes and (not within or re.search(within, f)) and re.search(names, name, re.I):
                 yield f, name, data
         for f in folders(out):
             if within and not re.search(within, f):

@@ -48,6 +48,10 @@ class TestMarks(unittest.TestCase):
         jac=np.column_stack([(D(f+h)-D(f-h))/.00002 for h in .00001*np.eye(2)])
         V=paired_flux(f,v.diagonal(),scale=1.,cov=.1)[2]
         np.testing.assert_allclose(V,jac@v@jac.T)
+    def test_boundary_correlation_has_no_negative_variance(self):
+        for sign in (1, -1):
+            V=paired_flux([2.,2.],[1.,1.],cov=sign*(1.+1.e-10))[2]
+            self.assertGreaterEqual(np.linalg.eigvalsh(V).min(),0.)
     def test_scale_multiplies_the_noise(self):
         """SYNTHETIC fluxes: with scale 1 the quoted error is the scatter; scale s says that the true noise is s times the input."""
         f=np.random.default_rng(2).normal([30.,20.],[3.,4.],(20000,2))

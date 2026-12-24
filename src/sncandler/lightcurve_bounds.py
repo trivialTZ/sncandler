@@ -8,32 +8,46 @@ import numpy as np
 from scipy import sparse
 from scipy.optimize import linprog
 from scipy.spatial.distance import cdist
+from .samples import floats, row_labels
 
 
-def survey_blocks(group):
-    group=np.asarray(group)
+def survey_blocks(group, n=None):
+    """Indices for every survey. A missing label must never make a row disappear."""
+    group=row_labels(group, len(group) if n is None else n, "survey")
     return [np.flatnonzero(group==k) for k in np.unique(group)]
+
+
+def _design(xy, h, scale=1.):
+    xy,h,scale=map(floats, (xy,h,scale))
+    if xy.ndim!=2 or not xy.size or h.shape!=(len(xy),) or scale.shape not in ((),(xy.shape[1],)):
+        raise ValueError("Need a matrix, one weight per row and a scale per coordinate")
+    if not all(np.isfinite(v).all() for v in (xy,h,scale)) or (scale<0).any():
+        raise ValueError("Need finite inputs and nonnegative scales")
+    return xy,h,scale
 
 
 def augmented(control, xy, group):
     """Include free per-survey offsets and affine functions of all coordinates."""
-    cols=[np.asarray(control,float)]
+    xy,control=floats(xy),floats(control)
+    if xy.ndim!=2 or not xy.size or control.ndim not in (1,2) or len(control)!=len(xy):
+        raise ValueError("Need one row of controls per row of coordinates")
+    group=row_labels(group, len(xy), "survey")
+    cols=[control]
     t=np.column_stack([np.ones(len(xy)),xy])
-    cols.extend(t*(np.asarray(group)==k)[:,None] for k in np.unique(group))
+    cols.extend(t*(group==k)[:,None] for k in np.unique(group))
     full=np.column_stack(cols)
+    if not np.isfinite(full).all():
+        raise ValueError("Need finite controls and coordinates")
     u,s,_=np.linalg.svd(full,full_matrices=False)
     return u[:,s>1.e-11*s.max()]
 
 
 def graph_weights(xy, exposure, control, group, scale, bandwidth=.025):
     """Project a continuous exposure under local pair weights, then normalize."""
-    xy=np.asarray(xy,float)
-    z=np.asarray(exposure,float)
-    xyw=xy*np.asarray(scale,float)
-    if not bandwidth>0 or not np.isfinite(xyw).all():
-        raise ValueError('Need a positive bandwidth and finite inputs')
-    if z.shape!=(len(xy),) or np.any(np.asarray(scale)<=0):
-        raise ValueError('Bad exposure or coordinate scales')
+    xy,z,scale=_design(xy,exposure,scale)
+    xyw=xy*scale
+    if not np.isfinite(bandwidth) or not bandwidth>0 or (scale<=0).any():
+        raise ValueError('Need positive bandwidth and coordinate scales')
     f=augmented(control,xy,group)
     m=np.column_stack([z,f])
     cross=np.zeros_like(m)
@@ -67,7 +81,12 @@ def graph_weights(xy, exposure, control, group, scale, bandwidth=.025):
 
 
 def one_dimension(x,h):
-    """Supremum over unit Lipschitz functions in one coordinate."""
+    """Supremum over unit Lipschitz functions in one coordinate, with a free intercept."""
+    x,h=floats(x),floats(h)
+    if x.ndim!=1 or h.shape!=x.shape or not np.isfinite(x).all() or not np.isfinite(h).all():
+        raise ValueError("Need one finite weight per finite coordinate")
+    if abs(h.sum())>1.e-9:
+        raise ValueError("Intercept not balanced")
     order=np.argsort(x)
     return np.diff(x[order]) @ np.abs(np.cumsum(h[order])[:-1])
 
@@ -113,14 +132,12 @@ def _flow(u,h):
 
 def cost_bound(xy,h,group,scale):
     """Sharp bound allowing arbitrary interactions within each survey."""
-    x=np.asarray(xy,float)*np.asarray(scale,float)
-    h=np.asarray(h,float)
-    if not np.isfinite(x).all() or not np.isfinite(h).all() or np.min(scale)<0:
-        raise ValueError('Invalid transportation inputs')
+    xy,h,scale=_design(xy,h,scale)
+    x=xy*scale
     v=np.zeros(len(x))
     additive=np.zeros(x.shape[1])
     upper=lower=err=0.
-    for ids in survey_blocks(group):
+    for ids in survey_blocks(group, len(x)):
         if abs(h[ids].sum())>1.e-9:
             raise ValueError('Survey intercept not balanced')
         a,b,v[ids],r=_flow(x[ids],h[ids])
@@ -139,9 +156,11 @@ def deleted_influence(h, design, host):
     Returns low-rank factors, for Y a matrix of one or more draws the residual
     sums are s @ Y - m @ (u.T @ Y). The stability flag counts high leverages.
     """
-    u,d,_=np.linalg.svd(np.asarray(design,float),full_matrices=False)
+    design,h,_=_design(design,h)
+    host=row_labels(host, len(h), "host")
+    u,d,_=np.linalg.svd(design,full_matrices=False)
     u=u[:,d>1.e-11*d.max()]
-    unique,inv,count=np.unique(np.asarray(host),return_inverse=True,return_counts=True)
+    unique,inv,count=np.unique(host,return_inverse=True,return_counts=True)
     inv=inv.ravel()
     val=np.zeros_like(h,float)
     leverage=(u**2).sum(1)
@@ -153,7 +172,11 @@ def deleted_influence(h, design, host):
     for j in np.flatnonzero(count>1):
         idx=np.flatnonzero(inv==j)
         a=np.eye(len(idx))-u[idx]@u[idx].T
-        val[idx]=np.linalg.pinv(a,rcond=1.e-10)@h[idx]
+        # Eigenvalues are in [0,1]. A relative cutoff alone inverts roundoff
+        # if this entire host block vanishes on deletion.
+        eig,Q=np.linalg.eigh(a)
+        keep=eig>1.e-9
+        val[idx]=Q[:,keep]@((Q[:,keep].T@h[idx])/eig[keep])
         if np.max(abs(a@val[idx]-h[idx]))>1.e-8:
             raise ValueError('Unpredictable cluster with nonzero weight')
     s=sparse.csr_matrix((val,(inv,np.arange(len(h)))),shape=(len(unique),len(h)))
@@ -168,12 +191,13 @@ def mixed_bound(xy,h,group,pivot=(0.,0.)):
     minus its pivot. Integrate the absolute oriented rectangle discrepancy
     exactly using ordered grids, separately within each group.
     """
-    data=np.asarray(xy,float)-np.asarray(pivot,float)
-    h=np.asarray(h,float)
-    if data.ndim!=2 or data.shape[1]!=2:
-        raise ValueError('Use a two-coordinate design')
+    xy,h,_=_design(xy,h)
+    pivot=floats(pivot)
+    if xy.shape[1]!=2 or pivot.shape!=(2,) or not np.isfinite(pivot).all():
+        raise ValueError('Use a two-coordinate design and a finite pivot pair')
+    data=xy-pivot
     q=beta=0.
-    for ids in survey_blocks(group):
+    for ids in survey_blocks(group, len(data)):
         x,c=data[ids].T
         X=np.unique(np.r_[x,0.]);C=np.unique(np.r_[c,0.])
         a=np.searchsorted(X,x)

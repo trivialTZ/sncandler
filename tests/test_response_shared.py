@@ -36,3 +36,30 @@ class TestShared(unittest.TestCase):
     def test_regular(self):
         m=fit([[2.,2.],[4.,4.]],np.eye(4))
         self.assertAlmostEqual(m['best'],1.,places=6)
+
+    def test_unequal_units_do_not_remove_a_measurement(self):
+        data=np.array([[2.,2.],[4.,4.]])
+        for pair_scale in (np.array([1.,1.e-7]),np.array([1.e8,1.])):
+            V=np.diag(np.repeat(pair_scale,2)**2)
+            m=fit(data*pair_scale[:,None],V)
+            self.assertAlmostEqual(m['q'],0.,places=9)
+            np.testing.assert_allclose(m['ranges'],fit(data,np.eye(4))['ranges'],atol=1.e-8)
+
+    def test_narrow_exclusion_between_angle_nodes(self):
+        # The first numerator nearly cancels the denominator noise at f0.
+        # Check the crossing locations by direct substitution in the Wald test.
+        f0,rho=.813,1.-1.e-8
+        data=np.array([[.00045,0.],[0.,0.]])
+        B=np.array([[f0*rho,f0*np.sqrt(1-rho*rho),0.],[1.,0.,0.],[0.,0.,1.],[1.,0.,0.]])
+        for shared in (False,True):
+            c=B@B.T
+            if not shared:
+                c[-1,:-1]=c[:-1,-1]=0.
+            m=fit(data,c)
+            self.assertEqual(len(m['ranges']),2)
+            lo,hi=m['ranges'][0][1],m['ranges'][1][0]
+            self.assertTrue(lo<f0<hi)
+            for f in (lo,hi):
+                A=np.kron(np.eye(2),[1.,-f])
+                z=A@data.ravel()
+                self.assertAlmostEqual(z@np.linalg.solve(A@c@A.T,z),m['critical'],places=6)

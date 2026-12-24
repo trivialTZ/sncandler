@@ -5,7 +5,43 @@
 Version 0.9.0 corrected many errors, and most tests of the parts it changed were run again. Where a result differs much from the one for version 0.8.0, both are given. "SYNTHETIC" marks made-up data with a known answer.
 
 > [!NOTE]
-> The offline unit-test suite (`pytest`) needs no network and no other files.
+> The numbered sections below were measured with version 0.9.0 or 0.9.2, as each says. The next table lists what was repeated with version 0.10.0.
+
+### Repeated with version 0.10.0
+
+Both versions read the same saved replies and files.
+
+| Comparison | Version 0.9.2 | Version 0.10.0 |
+|---|---|---|
+| 779 published hosts: centres that agree | 751 | 752 |
+| Of these graded `firm`: agree / all | 643 / 650 | 646 / 653 |
+| Mass against GSWLC-X2, 446 galaxies (Kroupa scale) | −0.065 dex, NMAD 0.089 | −0.065 dex, NMAD 0.089; no galaxy moves by more than 0.021 dex |
+| Star-formation rate, the star-forming ones among them | −0.005 dex, NMAD 0.193 | −0.005 dex, NMAD 0.194 |
+| SALT2 against ZTF DR2, 60 supernovae, default settings | see section 3 | Δx1 +0.004 (NMAD 0.053), Δc 0.000 (0.010), Δt0 +0.005 d (0.044) |
+| Si II λ6355 velocity and strength, 514 ZTF DR2 spectra | | identical in every spectrum |
+| Ultraviolet to infrared totals of M101, M82, NGC 1316, NGC 4526 and NGC 5584 | | same to 0.023 mag; masses to 0.004 dex |
+
+The rules for hosts changed the class of 12 of the 779 supernovae. Six became `firm`, all with the published centre. Three with the published centre went from `firm` to `doubtful`, because two spectra of the galaxy disagree. These records were used to write the rules, so this shows that nothing got worse; it does not calibrate them.
+
+### Checks of the implementation
+
+Run `python -m pytest -q -ra` from a checkout. Tests use offline fixtures. The skip summary lists missing optional packages and uncached model files. The checks below test the implementation under specific conditions.
+
+| Check | What is compared |
+|---|---|
+| Native magnitude systems | The same SYNTHETIC flux curve in AB and equivalent mixed AB/Vega units, including the full fit covariance, in `tests/test_lightcurves.py` |
+| Baseline and spectral errors | Shared baseline noise in nightly means and fits, and overlapping filters using the same spectral pixels in `tests/test_snspec.py` |
+| Apertures and host fits | Background gradients, blends and invalid catalogue distances in `tests/test_bigphot.py`. Held-out W1 and Tractor r predictions, shared errors against a direct covariance solve and two-component stellar attenuation in `tests/test_sed_science.py` |
+| Repeated objects | Transitive links by physical event and host in `tests/test_samples.py`. Overlapping hosts excluded from transfer training in `tests/test_compare.py` |
+| Likelihood and uncertainty | Direct quadrature, parameter transformations, singular covariance and failure handling in `tests/test_dustlaw_inference.py`, `tests/test_popfit.py`, `tests/test_covariance.py` and `tests/test_standardize.py` |
+
+For a small recovery check run `python examples/check_your_estimator.py --quick --out pictures`. With typical noise and eight SYNTHETIC samples of 800 per case, the mean recovered minus injected step was −0.0014 ± 0.0032 mag for an injection of zero and −0.0015 ± 0.0034 mag for 0.060 mag. Errors here describe the mean across the eight samples. The two injections use the same seeds. This short check gives little information about interval coverage or generalisation to another survey.
+
+The separate `python examples/grey_or_dust.py --quick --out pictures` example uses 1,000 SYNTHETIC objects per case and seed 101. With differing dust costs and zero grey offset the standardisation fit gave 0.065 ± 0.011 mag. The population fit gave a grey component of 0.020 ± 0.015 mag. With an injected grey offset of 0.060 mag the corresponding estimates were 0.070 ± 0.010 and 0.072 ± 0.015 mag. These are single realisations under the example's assumptions.
+
+A catalogue replay used 150 previously studied GSWLC-X2 galaxies in three mass strata, including 147 with both positive PS1 Kron and Tractor model r fluxes. PS1 minus Tractor had median +0.196 mag before foreground correction and +0.192 ± 0.015 mag after it (NMAD 0.114 mag, standard error of the median from 400 row resamples, seed 17). Direct conversion of the released columns agreed with the software within 0.00007 mag. The different apertures and responses make this a check of the inputs, with no zero-point adjustment. These galaxies were also used to choose settings.
+
+For ZTF DR2 we selected 1,735 of 3,628 references with positive redshift below 0.08 and positive errors below 0.3 in x1 and 0.05 in c. We drew 60 with pandas seed 3 and another 60 from the remainder with seed 20261224. The [Python recipe](python.md#fit-a-local-light-curve) used SALT2 T21, sncosmo 2.12.1, the released redshift and Milky Way reddening, CCM89 and the [filter-dependent flux uncertainties](https://arxiv.org/html/2406.02073v2#S3). The fit found its own start date. All 120 converged. Only 55 and 51 had `quality="ok"`. In the two samples 52 and 50 agreed with the published colour to within 0.0001. The largest absolute x1 difference among the 106 `ok` fits was 0.60, and the largest brightness difference was 0.032 mag, from the x0 ratio. A separate 49.6 day discrepancy was flagged for parameter bounds and date ambiguity. Seven fits retained a total of 23 epochs outside the window at the fitted date. No eligible epoch inside was omitted. The largest x1 difference among the `ok` fits occurred for an object with two such extra points. These are same-survey comparisons with shared inputs, with no guarantee of matching the published fit or its selection.
 
 ---
 
@@ -350,6 +386,7 @@ The fitted weight of the others' light is 1.21 ± 0.15; 1 would mean that the su
 | Centre checked against the peaks and spectra around it | 751 | 651 / 658 |
 | Version 0.9.0, with the search circle below | 751 | 653 / 660 |
 | Version 0.9.0, with the light of every other galaxy in `p_host` | 751 | 643 / 650 |
+| Version 0.10.0, with redshifts taken from the supernova kept apart from those of the galaxy | 752 | 646 / 653 |
 
 These records were inspected while the rules were developed. They show that nothing got worse; they are no independent calibration. The published positions may share errors with the catalogues, and agreement in position does not prove that a galaxy is the true host. The third step took the grade `firm` from 27 matches, of which 19 were right; the last step took it from 18 and gave it to 8, and all these 26 agree with the published host.
 

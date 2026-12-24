@@ -130,12 +130,15 @@ class Templates:
         if fwhm_gal is not None and self.fwhm is not None:
             d2 = np.asarray(fwhm_gal, float)[m] ** 2 - self.fwhm[m] ** 2
             sig = np.sqrt(np.clip(d2, 0, None)) / H.FWHM
-        key = (round(velscale, 4), round(lo), round(hi), None if sig is None else np.round(sig, 3).tobytes())
+        # Even a sub-Angstrom range change can move the first log pixel by an entire input pixel.
+        key = (velscale, lo, hi, None if sig is None else sig.tobytes())
         if key not in self._cache:
             T = self.T0[m]
             if sig is not None and sig.max() > 0:
                 T = varsmooth(self.lam[m], T, sig)
             T, ln_lam = log_rebin(self.lam[m], T, velscale=velscale)[:2]
+            if len(self._cache) >= 4:                 # different redshifts and LSFs can otherwise retain a grid per galaxy
+                self._cache.pop(next(iter(self._cache)))
             self._cache[key] = (T, ln_lam, float(np.mean(d2 >= 0)) if sig is not None else 0.0)
         return self._cache[key]
 
@@ -192,7 +195,7 @@ def _prepare(table, z, rest_range, mask):
     gal, ln_lam, velscale = log_rebin(lr, fs, velscale=float(C_KMS * np.median(np.diff(np.log(lr)))))
     vr = log_rebin(lr, vs, velscale=velscale)[0]                 # mean variance per new pixel (~1 native pixel each)
     lg = np.exp(ln_lam)
-    use = (np.interp(ln_lam, np.log(lr), ok.astype(float)) > 0.999) & mask(lg, lg * (1 + z))
+    use = H._log_valid(lr, ok, ln_lam) & mask(lg, lg * (1 + z))
     scale = float(np.median(np.abs(gal[use]))) if use.sum() else np.nan
     if not (np.isfinite(scale) and scale > 0):
         return "no positive continuum"
@@ -216,13 +219,10 @@ def _summary(w, T, Tnorm):
 
 def mgfe(lam, flux, var, good=None):
     """[MgFe]' = sqrt(Mg b (0.72 Fe5270 + 0.28 Fe5335)) (Thomas+03) from hostspec.lick on rest-air arrays, at the
-    spectrum's own resolution (not Lick/IDS).  Error by first-order propagation, the three indices taken as independent
-    (Fe5270's red and Fe5335's blue side bands overlap by 11 A; ignored).  Returns dict(value, err, Mgb, Fe5270, Fe5335)."""
-    r = {k: H.lick(lam, flux, var, k, good) for k in ("Mgb", "Fe5270", "Fe5335")}
-    mg, fe = r["Mgb"]["value"], 0.72 * r["Fe5270"]["value"] + 0.28 * r["Fe5335"]["value"]
-    efe = np.hypot(0.72 * r["Fe5270"]["err"], 0.28 * r["Fe5335"]["err"])
-    v = np.sqrt(mg * fe) if mg * fe > 0 else np.nan
-    e = 0.5 / v * np.hypot(fe * r["Mgb"]["err"], mg * efe) if np.isfinite(v) else np.nan
+    spectrum's own resolution (not Lick/IDS).  Error by first-order propagation including the shared Fe5270/Fe5335
+    pixels.  Returns dict(value, err, Mgb, Fe5270, Fe5335)."""
+    r = {k: H.lick(lam, flux, var, k, good, return_gradient=True) for k in ("Mgb", "Fe5270", "Fe5335")}
+    v, e = H.mgfe_from_indices(r, var)
     return dict(value=float(v), err=float(e), **{k: r[k]["value"] for k in r})
 
 
@@ -241,7 +241,8 @@ def population(table, z, templates=None, rest_range=REST_RANGE, mdeg_per_A=150.0
     with fixed sigma 120 km/s before the fit (on about 20 templates spanning the grid if scan_subset, 6x faster), then
     velocity free within +-v_bound of the scan's best (None: start at 0).
     match_lsf: broaden the templates to the table's FWHM when both are known.  regul: pPXF regularisation over the grid
-    (0 = none; noise is first rescaled to chi2/dof = 1).  draws: 'model' (noise added to the best fit) or 'data' (to the
+    (0 = none; noise is rescaled for fitting only, chi2nu and mismatch refer to the original errors).
+    draws: 'model' (noise added to the best fit) or 'data' (to the
     data); draw_kinematics: refit velocity and dispersion in each draw (else held at the best fit, which
     hides the dispersion-metallicity trade and gave pull SD 2.9 instead of 2.0 on MUSE repeats).
     floor: None, a key of FLOORS, or dict(zh_lw=..., zh_mw=..., lage_lw=..., lage_mw=..., note=...) in dex.
@@ -275,11 +276,14 @@ def population(table, z, templates=None, rest_range=REST_RANGE, mdeg_per_A=150.0
                 c0, v0 = pq.chi2, float(vv)
     bounds = [[v0 - v_bound, v0 + v_bound], [5.0, 1000.0]]
     pp = ppxf(Tn, g, noise, velscale, [v0, 150.0], moments=2, bounds=bounds, **kw)
-    sol, eta = [float(pp.sol[0]), float(pp.sol[1])], float(max(1.0, np.sqrt(pp.chi2)))
-    nz = noise * (np.sqrt(max(pp.chi2, 1e-3)) if regul > 0 else 1.0)
+    sol = [float(pp.sol[0]), float(pp.sol[1])]
+    scale2 = max(pp.chi2, 1e-3) if regul > 0 else 1.0
+    nz = noise * np.sqrt(scale2)
     reg = dict(regul=regul, reg_dim=(T.n_age, T.n_met)) if regul > 0 else {}
     if regul > 0:
         pp = ppxf(Tn, g, nz, velscale, sol, moments=-2, **reg, **kw)
+    chi2nu = float(pp.chi2 * scale2)    # undo the regularisation noise scale before assessing the fit
+    eta = float(max(1.0, np.sqrt(chi2nu)))
     best = pp.bestfit
     m = use & (lg > snr_window[0]) & (lg < snr_window[1])
     m = m if m.sum() > 10 else use
@@ -290,8 +294,8 @@ def population(table, z, templates=None, rest_range=REST_RANGE, mdeg_per_A=150.0
         mt = (T.lam >= P["lo"]) & (T.lam <= P["hi"])
         s_lsf = float(np.sqrt(np.median(np.clip(T.fwhm[mt] ** 2 - fwt[mt] ** 2, 0, None) / T.lam[mt] ** 2)) * C_KMS / H.FWHM)
     out.update(status="ok", rest_range=(P["lo"], P["hi"]), velscale=velscale, mdegree=mdeg, n_good=int(good.size), v_scan=v0,
-               v_star=sol[0], sigma_star=float(np.hypot(sol[1], s_lsf)), sigma_star_fit=sol[1], sigma_lsf_kms=s_lsf, lsf_matched=matched, chi2nu=float(pp.chi2), eta=eta,
-               snr_per_A=snr, mismatch=float(np.sqrt(max(pp.chi2 - 1.0, 0.0)) * np.median(noise[use] / np.abs(best[use]))),
+               v_star=sol[0], sigma_star=float(np.hypot(sol[1], s_lsf)), sigma_star_fit=sol[1], sigma_lsf_kms=s_lsf, lsf_matched=matched, chi2nu=chi2nu, eta=eta,
+               snr_per_A=snr, mismatch=float(np.sqrt(max(chi2nu - 1.0, 0.0)) * np.median(noise[use] / np.abs(best[use]))),
                flux_scale=P["scale"])
     out.update(_summary(pp.weights[:Tn.shape[1]], T, Tnorm))
     w = np.clip(pp.weights[:Tn.shape[1]], 0, None)
@@ -312,12 +316,15 @@ def population(table, z, templates=None, rest_range=REST_RANGE, mdeg_per_A=150.0
         try:
             if draw_kinematics:
                 pk = ppxf(Tn, gk, nz, velscale, sol, moments=2, bounds=bounds, **reg, **kw)
-                kin.append(pk.sol[:2])
             else:
                 pk = ppxf(Tn, gk, nz, velscale, sol, moments=-2, **reg, **kw)
         except Exception:
             continue
         s = _summary(pk.weights[:Tn.shape[1]], T, Tnorm)
+        if not np.isfinite(list(s.values())).all():
+            continue
+        if draw_kinematics:
+            kin.append(pk.sol[:2])
         D.append([s["zh_lw"], s["lage_lw"], s["zh_mw"], s["lage_mw"]])
     D = np.asarray(D, float).reshape(-1, 4)
     out["draws"], out["n_draws_ok"] = D, int(len(D))
@@ -330,7 +337,7 @@ def population(table, z, templates=None, rest_range=REST_RANGE, mdeg_per_A=150.0
     for q, (a, b) in (("lw", (0, 1)), ("mw", (2, 3))):
         ok = np.isfinite(D[:, a]) & np.isfinite(D[:, b])
         out[f"corr_{q}"] = float(np.corrcoef(D[ok, a], D[ok, b])[0, 1]) if ok.sum() > 5 and D[ok, a].std() > 0 and D[ok, b].std() > 0 else np.nan
-    if draw_kinematics and kin:
+    if draw_kinematics and len(kin) >= 2:
         out["err_v_star"], out["err_sigma_star"] = (float(x) for x in np.std(np.asarray(kin), axis=0, ddof=1))
         out["err_sigma_star"] *= out["sigma_star_fit"] / max(out["sigma_star"], 1e-9)
     return _verdict(out, T, bounds, snr_min, mismatch_max, n_draws, mismatch_flag)
@@ -349,6 +356,8 @@ def _indices(rest, f, var):
 
 def _verdict(o, T, bounds, snr_min, mismatch_max, n_draws, mismatch_flag=0.04):
     fail, flag = [], []
+    if not all(np.isfinite(o[k]) for k in ("zh_lw", "lage_lw", "zh_mw", "lage_mw")):
+        fail.append("no finite stellar population from the fitted weights")
     if not o["snr_per_A"] >= snr_min:
         fail.append(f"S/N {o['snr_per_A']:.1f} per A below {snr_min:g}")
     if not o["mismatch"] <= mismatch_max:

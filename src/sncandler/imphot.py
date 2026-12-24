@@ -31,7 +31,7 @@ import io
 
 import numpy as np
 import pandas as pd
-from scipy.ndimage import median_filter
+from ._arrays import median_nearest
 from scipy.signal import fftconvolve
 
 from . import query
@@ -44,6 +44,7 @@ GALEX_ZP = {"FUV": 18.82, "NUV": 20.08}            # AB zero points for counts/s
 SDSS_AB_OFFSET = {"u": -0.04, "g": 0.0, "r": 0.0, "i": 0.0, "z": 0.02}
 PS1_STACK_MJD = (55197.0, 56990.0)                  # span of the PS1 3pi stack exposures
 BASS_PIXSCALE = 0.454                               # arcsec: the 90Prime camera, g and r of the northern Legacy Surveys
+LS_PIXSCALE = 0.262                                 # arcsec per coadd pixel, both north and south
 LS_BAD_BITS = sum(1 << b for b in (2, 3, 4, 5, 6, 7, 14, 15))     # SATUR and ALLMASK in brick maskbits; BRIGHT/MEDIUM cover nuclei
 
 
@@ -70,25 +71,43 @@ def legacy_cutout(ra, dec, size_arcsec=60.0, bands="griz", layer="ls-dr10", pixs
     onto a tangent plane centred on (ra, dec), which correlates pixel noise (r band: empty apertures 1.4-4.0 x the ivar error)
     and can leave sky of a few tenths of the pixel noise: use local_background and empty_aperture_ratio.  model=True also
     returns the Tractor model image of every catalogued source (layer <layer>-model).  No maskbits come with it.
+    As in bigphot.cutout, resampled DR9/10 coadds and models are converted from per-native to per-output pixel.
+    The viewer can omit inverse variance at coarse sampling. In that case try the native 0.262 arcsec grid.
     """
     from astropy.io import fits
+    if not bands or not np.isfinite(pixscale) or pixscale <= 0:
+        raise ValueError("legacy_cutout needs bands and a finite positive pixel scale")
     npx = int(round(size_arcsec / pixscale))
-    for lay in (layer, "ls-dr9-north") if layer == "ls-dr10" else (layer,):
+    north = "ls-dr9-north"
+    for lay in (layer, north) if layer == "ls-dr10" and any(b in "grz" for b in bands) else (layer,):
         bb = bands if lay != "ls-dr9-north" else "".join(b for b in bands if b in "grz")
+        if not bb:
+            raise ValueError("ls-dr9-north provides only g, r and z")
         p = dict(ra=f"{ra:.6f}", dec=f"{dec:.6f}", layer=lay, pixscale=f"{pixscale}", size=npx, bands=bb)
         with fits.open(io.BytesIO(query.fetch(LS_URL + "fits-cutout", dict(p, invvar=""), _fits_ok, suffix="fits", timeout=90))) as h:
+            if len(h) < 2 or h[1].data is None:
+                raise query.SourceDown(f"{lay} provided no inverse variance at {pixscale} arcsec/pixel")
             img, iv, hdr = h[0].data.astype(float), h[1].data.astype(float), h[0].header
+            if img.shape != iv.shape or h[1].header.get("BANDS", hdr.get("BANDS", bb)).strip() != hdr.get("BANDS", bb).strip():
+                raise query.SourceDown(f"{lay} image and inverse variance disagree in shape or bands")
         if img.ndim == 2:                                   # one band: the viewer sends a plain image
             img, iv = img[None], iv[None]
+        if img.ndim != 3 or img.shape[0] != len(hdr.get("BANDS", bb).strip()):
+            raise query.SourceDown(f"{lay} image shape disagrees with band list")
+        iv[~np.isfinite(img) | ~np.isfinite(iv) | (iv < 0)] = 0.0
         if (iv > 0).any():
             break
-    out = dict(image=img, ivar=iv, bands=list(hdr.get("BANDS", bb).strip()), wcs=_wcs(hdr), pixscale=pixscale, layer=lay, model=None)
+    area = (pixscale / LS_PIXSCALE) ** 2 if lay in ("ls-dr10", "ls-dr9", north) else 1.0
+    out = dict(image=img * area, ivar=iv / area ** 2, bands=list(hdr.get("BANDS", bb).strip()), wcs=_wcs(hdr), pixscale=pixscale, layer=lay, model=None)
     out["no_data"] = [b for b in bands if b not in out["bands"] or not (iv[out["bands"].index(b)] > 0).any()]
     out["xy"] = tuple(float(v) for v in out["wcs"].world_to_pixel_values(ra, dec))
     if model:
         with fits.open(io.BytesIO(query.fetch(LS_URL + "fits-cutout", dict(p, layer=lay + "-model"), _fits_ok, suffix="fits", timeout=90))) as h:
             m = h[0].data.astype(float)
-            out["model"] = m[None] if m.ndim == 2 else m
+            m = m[None] if m.ndim == 2 else m
+            if m.shape != img.shape or list(h[0].header.get("BANDS", bb).strip()) != out["bands"]:
+                raise query.SourceDown(f"{lay} image and model disagree in shape or bands")
+            out["model"] = m * area
     return out
 
 
@@ -120,27 +139,37 @@ def legacy_psf(ra, dec, layer="ls-dr10", bands="griz", timeout=400, pixscale=0.2
 
 def ps1_cutout(ra, dec, size_arcsec=60.0, band="r"):
     """PS1 3pi stack cutout (0.25"/pix): dict(image nmgy, ivar, mask, wcs, exptime, reason).  nmgy = counts / EXPTIME / 10
-    (ZP = 25 + 2.5 log10 EXPTIME); the stack.wt map is a variance in counts^2.  Pixels with mask != 0 get ivar 0."""
+    (ZP = 25 + 2.5 log10 EXPTIME); the stack.wt map is a variance in counts^2. Pixels with mask != 0 get ivar 0.
+    Uses the first sky cell with one stack, variance and mask in this band. Returns image=None and a reason if none qualifies."""
     from astropy.io import fits
     t = query.fetch(PS1_URL + "ps1filenames.py", dict(ra=f"{ra:.6f}", dec=f"{dec:.6f}", filters=band, type="stack,stack.wt,stack.mask"),
                     lambda b: "" if b.startswith(b"projcell") else "not a file list", suffix="txt")
-    files = pd.read_csv(io.BytesIO(t), sep=r"\s+").set_index("type").filename
-    if "stack" not in files:
+    tab = pd.read_csv(io.BytesIO(t), sep=r"\s+")
+    tab = tab[tab["filter"] == band]
+    if not (tab.type == "stack").any():
         return dict(image=None, reason="no PS1 stack here")
+    products = ("stack", "stack.wt", "stack.mask")
+    for _, cell in tab.groupby(["projcell", "subcell"], sort=False):
+        files = cell.set_index("type").filename
+        if files.index.is_unique and all(k in files and pd.notna(files[k]) for k in products):
+            break
+    else:
+        return dict(image=None, reason="no PS1 sky cell with a matched stack, variance and mask")
     arr = {}
-    for k in ("stack", "stack.wt", "stack.mask"):
-        if k in files:
-            b = query.fetch(PS1_URL + "fitscut.cgi", dict(red=files[k], ra=f"{ra:.6f}", dec=f"{dec:.6f}", size=int(round(size_arcsec / 0.25)),
-                                                         format="fits", badvalue=-1e30), _fits_ok, suffix="fits", timeout=90)
-            with fits.open(io.BytesIO(b)) as h:
-                arr[k] = (h[0].data.astype(float), h[0].header)
+    for k in products:
+        b = query.fetch(PS1_URL + "fitscut.cgi", dict(red=files[k], ra=f"{ra:.6f}", dec=f"{dec:.6f}", size=int(round(size_arcsec / 0.25)),
+                                                     format="fits", badvalue=-1e30), _fits_ok, suffix="fits", timeout=90)
+        with fits.open(io.BytesIO(b)) as h:
+            arr[k] = (h[0].data.astype(float), h[0].header)
     img, hdr = arr["stack"]
     if "BSOFTEN" in hdr and "BOFFSET" in hdr:
         return dict(image=None, reason="asinh-compressed stack: variance not linear")
-    f = 10 ** (-0.4 * (25 + 2.5 * np.log10(hdr["EXPTIME"]) - 22.5))
+    if not 0 < hdr.get("EXPTIME", np.nan) < np.inf or any(arr[k][0].shape != img.shape for k in products):
+        return dict(image=None, reason="invalid PS1 exposure or mismatched image shapes")
+    f = 0.1 / hdr["EXPTIME"]
     bad = (img < -1e29) | ~np.isfinite(img)
-    var = arr["stack.wt"][0] * f ** 2 if "stack.wt" in arr else np.full(img.shape, np.nan)
-    mask = arr["stack.mask"][0] if "stack.mask" in arr else np.zeros(img.shape)
+    var = arr["stack.wt"][0] * f ** 2
+    mask = arr["stack.mask"][0]
     bad |= ~(var > 0) | (var > 1e29) | (mask != 0)
     w = _wcs(hdr)
     return dict(image=np.where(bad, 0.0, img * f), ivar=np.where(bad, 0.0, 1 / np.where(bad, 1.0, var)), mask=mask, wcs=w, pixscale=0.25,
@@ -165,6 +194,8 @@ def sdss_variance(img_nmgy, calib_row, sky_counts, gain, dark_variance):
 # ------------------------------------------------------------------ apertures
 def ellipse_weights(shape, x0, y0, a, q=1.0, theta=0.0, sub=5):
     """Fraction of each pixel inside an ellipse (semi-major a pixels, axis ratio q, major axis at theta from +x), sub x sub sampling."""
+    if a <= 0:
+        return np.zeros(shape)
     off = (np.arange(sub) + 0.5) / sub - 0.5
     yy, xx = np.mgrid[0:shape[0], 0:shape[1]]
     c, s, q = np.cos(theta), np.sin(theta), float(np.clip(q, 0.05, 1.0))
@@ -172,7 +203,7 @@ def ellipse_weights(shape, x0, y0, a, q=1.0, theta=0.0, sub=5):
     for dy in off:
         for dx in off:
             u, v = (xx + dx - x0) * c + (yy + dy - y0) * s, -(xx + dx - x0) * s + (yy + dy - y0) * c
-            w += (u / a) ** 2 + (v / (q * a)) ** 2 <= 1.0
+            w += np.hypot(u, v / q) <= a       # same boundary arithmetic as curve_of_growth
     return w / sub ** 2
 
 
@@ -185,35 +216,43 @@ def sky_angle(pa_rad, wcs):
 def aperture_flux(image, ivar, weights, kernel=None, filled=None):
     """Aperture sum on a (PSF-matched) image and its 1-sigma error from ivar through W = A * K_flipped.
 
-    Pixels with ivar <= 0 inside take the aperture's median ivar and are counted in frac_nodata.  Multiply err by the
+    Pixels with missing or non-positive ivar inside take the aperture's median ivar and are counted in frac_nodata.
+    Non-finite pixels inside the aperture require filling before a flux can be reported. Multiply err by the
     empty_aperture_ratio (totals) or noise_factor (small local apertures).
     """
     W = weights if kernel is None or kernel.shape == (1, 1) else fftconvolve(weights, kernel[::-1, ::-1], mode="same")
     iv = np.array(ivar, float)
-    nod = ~(iv > 0)
+    nod = ~np.isfinite(iv) | (iv <= 0) | ~np.isfinite(image)
     if nod.any():
-        g = iv[(W > 1e-6) & ~nod]
+        g = iv[(np.abs(W) > 1e-6) & ~nod]
         iv[nod] = np.median(g) if g.size else np.nan
-    var = float(np.sum(W ** 2 / iv)) if np.all(np.isfinite(iv[W > 1e-8])) else np.nan
+    var = float(np.sum(W ** 2 / iv)) if np.all(np.isfinite(iv)) else np.nan
     area = float(weights.sum())
-    return dict(flux=float(np.sum(weights * image)), err=np.sqrt(var), area_pix=area,
+    inside = weights != 0
+    flux = np.sum(weights[inside] * image[inside]) if np.isfinite(image[inside]).all() else np.nan
+    return dict(flux=float(flux), err=np.sqrt(var), area_pix=area,
                 frac_filled=float(np.sum(weights * filled) / area) if filled is not None and area > 0 else 0.0,
                 frac_nodata=float(np.sum(weights * nod) / area) if area > 0 else np.nan)
 
 
 def curve_of_growth(image, x0, y0, a, q, theta, radii, sub=5):
-    """Flux inside ellipses of semi-major axis radii (pixels), same q and theta: one pass over sub-sampled pixels."""
+    """Flux inside ellipses of semi-major axis radii (pixels), same q and theta. Fill missing pixels first if their
+    flux is to count. Process one subpixel offset at a time to keep the working arrays image-sized."""
     off = (np.arange(sub) + 0.5) / sub - 0.5
     yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
     c, s, q = np.cos(theta), np.sin(theta), float(np.clip(q, 0.05, 1.0))
-    rad, val = [], np.repeat(np.nan_to_num(image).ravel()[None, :] / sub ** 2, sub * sub, 0).ravel()
+    r = np.asarray(radii, float)
+    if not np.all(np.isfinite(r) & (r >= 0)) or np.any(np.diff(r) < 0):
+        raise ValueError("radii must be finite, non-negative and sorted")
+    val = np.where(np.isfinite(image), image, 0.0).ravel() / sub ** 2
+    h = np.zeros(len(r) + 1)
     for dy in off:
         for dx in off:
             u, v = (xx + dx - x0) * c + (yy + dy - y0) * s, -(xx + dx - x0) * s + (yy + dy - y0) * c
-            rad.append(np.hypot(u, v / q).ravel())
-    r = np.asarray(radii, float)
-    h, _ = np.histogram(np.concatenate(rad), bins=np.concatenate([[0.0], r]), weights=val)
-    return np.cumsum(h) * (r > 0)
+            # Each subpixel enters at the first radius >= its distance, as in ellipse_weights.
+            i = np.searchsorted(r, np.hypot(u, v / q).ravel(), side="left")
+            h += np.bincount(i, weights=val, minlength=len(h))
+    return np.cumsum(h[:-1]) * (r > 0)
 
 
 def grow(image, x0, y0, a, q, theta, floor_a=None, cap_a=None, eps=1e-4, step=0.01):
@@ -228,18 +267,25 @@ def grow(image, x0, y0, a, q, theta, floor_a=None, cap_a=None, eps=1e-4, step=0.
     catalogue's point source), 2 reached the cutout edge (ask a larger cutout), 4 hit cap_a.  Mask or remove neighbours first:
     growth into neighbours cost -0.5 to -1.9 mag on faint dwarfs.
     """
+    if not np.isfinite(a) or a <= 0:
+        return float(a), 1
+    if not np.isfinite(step) or step <= 0:
+        raise ValueError("step must be finite and positive")
     s = np.arange(1, 10, step)
     A = a * s
     f = curve_of_growth(image, x0, y0, a, q, theta, A)
     smin = 1.0 if floor_a is None else max(1.0, floor_a / max(a, 1e-3))
-    edge = min(image.shape) / 2 - 2
+    c, s_th, q = np.cos(theta), np.sin(theta), float(np.clip(q, 0.05, 1.0))
+    h, w = image.shape
+    edge = min((min(x0 + 0.5, w - x0 - 0.5) - 2) / np.hypot(c, q * s_th),
+               (min(y0 + 0.5, h - y0 - 0.5) - 2) / np.hypot(s_th, q * c))
     m = max(1, int(np.ceil(0.5 / (a * step) - 1e-9))) if a > 1e-6 else len(s)      # steps in half a pixel; no radius: never converged
     for k in range(len(s)):
         if A[k] > edge:
             return float(A[max(k - 1, 0)]), 2
         if cap_a is not None and A[k] > cap_a and s[k] > smin:
             return float(A[max(k - 1, 0)]), 4
-        if k >= m and s[k] >= smin and abs(f[k] - f[k - m]) / max(abs(f[k]), 1e-12) < m * eps:
+        if k >= m and s[k] >= smin and f[k] > 0 and abs(f[k] - f[k - m]) / f[k] < m * eps:
             return float(A[k]), 0
     return float(A[-1]), 1
 
@@ -323,8 +369,9 @@ def disc_mask(shape, xs, ys, r_pix):
 
 def fill_masked(image, bad, x0, y0):
     """Replace bad pixels by the median of good pixels in the same 1-pixel ring about (x0, y0); a ring without good pixels
-    takes the nearest ring's value.  Keeps a galaxy's light profile under a star."""
+    takes the nearest ring's value. If there are no good pixels anywhere, the filled values remain undefined (NaN)."""
     out = np.array(image, float)
+    bad = np.asarray(bad, bool) | ~np.isfinite(out)
     if not bad.any():
         return out
     yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
@@ -335,12 +382,11 @@ def fill_masked(image, bad, x0, y0):
     o = np.argsort(rg, kind="stable")
     rg, vg = rg[o], vg[o]
     lo = np.searchsorted(rg, np.arange(len(med) + 1))
-    for r in np.unique(ring[bad]):
-        if lo[r + 1] > lo[r]:
-            med[r] = np.median(vg[lo[r]:lo[r + 1]])
+    for r in np.flatnonzero(np.diff(lo)):
+        med[r] = np.median(vg[lo[r]:lo[r + 1]])
     have = np.flatnonzero(np.isfinite(med))
     if not len(have):
-        out[bad] = 0.0
+        out[bad] = np.nan
         return out
     for r in np.unique(ring[bad]):
         if not np.isfinite(med[r]):
@@ -379,12 +425,13 @@ def empty_aperture_ratio(image, ivar, ok, x0, y0, r_in, r_out, r_ap, kernel=None
     if not r_out > r_in:
         return np.nan, 0
     k = np.ones((1, 1)) if kernel is None else kernel
+    ok = np.asarray(ok, bool) & np.isfinite(image) & np.isfinite(ivar) & (ivar > 0)
     rng, sums, preds, tries = np.random.default_rng(seed), [], [], 0
     while len(sums) < n and tries < 20 * n:
         tries += 1
         rr, ph = np.sqrt(rng.uniform(r_in ** 2, r_out ** 2)), rng.uniform(0, 2 * np.pi)
         xc, yc = x0 + rr * np.cos(ph), y0 + rr * np.sin(ph)
-        h = int(np.ceil(r_ap + k.shape[0] // 2 + 2))
+        h = int(np.ceil(r_ap + max(k.shape) // 2 + 2))
         xa, ya = int(xc) - h, int(yc) - h
         if xa < 0 or ya < 0 or xa + 2 * h + 1 > image.shape[1] or ya + 2 * h + 1 > image.shape[0] or not ok[ya:ya + 2 * h + 1, xa:xa + 2 * h + 1].all():
             continue
@@ -399,12 +446,12 @@ def empty_aperture_ratio(image, ivar, ok, x0, y0, r_in, r_out, r_ap, kernel=None
 
 def _smooth_background(img, size):
     if size <= 31:
-        return median_filter(img, size=size, mode="nearest")
+        return median_nearest(img, size)
     b = max(2, size // 15)
     H, W = img.shape
     Hb, Wb = -(-H // b), -(-W // b)
     binned = np.median(np.pad(img, ((0, Hb * b - H), (0, Wb * b - W)), mode="edge").reshape(Hb, b, Wb, b), axis=(1, 3))
-    bg = median_filter(binned, size=max(3, -(-size // b)), mode="nearest")
+    bg = median_nearest(binned, max(3, -(-size // b)))
     return np.repeat(np.repeat(bg, b, 0), b, 1)[:H, :W]
 
 

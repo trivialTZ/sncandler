@@ -30,12 +30,14 @@ import json
 import os
 import re
 import socket
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
 import zipfile
+import zlib
 from collections import Counter
 from contextlib import contextmanager
 from html.parser import HTMLParser
@@ -218,9 +220,11 @@ class Client:
                 h = dict(e.headers or {})
                 nxt = urllib.parse.urljoin(full, h.get("Location", "")) if e.code in (301, 302, 303, 307, 308) and h.get("Location") else None
                 if nxt and _hops < 3 and (self.same_host(nxt) or method == "GET"):     # never carry a body or credentials elsewhere
+                    e.close()
                     keep = e.code in (307, 308) and self.same_host(nxt)
                     return self.request(method if keep else "GET", nxt, data if keep else None, None, max_bytes, _hops + 1)
                 if e.code == 429 and n429 < self.max_429:
+                    e.close()
                     n429 += 1
                     self.sleep(min(_retry_after(h), 900.0) + 1.0)
                     continue
@@ -228,6 +232,8 @@ class Client:
                     eb = e.read(20000)
                 except Exception:        # noqa: BLE001
                     eb = b""
+                finally:
+                    e.close()
                 return Reply(e.code, eb, h, "http_error")
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as e:
                 nnet += 1
@@ -314,28 +320,35 @@ class Ledger:
 
 
 def _write_bytes(path, data):
-    tmp = path.with_name("." + path.name + ".tmp")
-    tmp.write_bytes(data)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    # Workers asking for the same spectrum must not share the temporary file.
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp as f:
+            f.write(data)
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def _targets(t, window):
     """Target table -> DataFrame(tag, ra, dec, *window), checked.  Tags are the user's ids; they name files and appear in
     the job comment sent to the server, so use plain ids (letters, digits, _ . -)."""
     d = (t if isinstance(t, pd.DataFrame) else pd.DataFrame(t)).copy()
-    if "mjd_min" in d and window[0] == "jdstart" and "jdstart" not in d:
+    if {"mjd_min", "mjd_max"} <= set(d) and window[0] == "jdstart" and not set(window).intersection(d):
         d["jdstart"], d["jdend"] = d.mjd_min.astype(float) + 2400000.5, d.mjd_max.astype(float) + 2400000.5
     miss = [c for c in ("tag", "ra", "dec", *window) if c not in d]
     if miss:
         raise ValueError(f"targets need columns {miss}")
+    if d.tag.isna().any():
+        raise ValueError("every target needs a tag")
     d["tag"] = d.tag.astype(str)
     bad = [g for g in d.tag if not _KEY.fullmatch(g)]
     if bad or d.tag.duplicated().any():
         raise ValueError(f"tags must be unique and plain (letters, digits, _ . -): {bad[:3] or list(d.tag[d.tag.duplicated()][:3])}")
     for c in ("ra", "dec", *window):
         d[c] = d[c].astype(float)
-    off = ~(d.ra.between(0, 360, inclusive="left") & d.dec.between(-90, 90) & (d[window[0]] < d[window[1]]))
+    off = ~(d.ra.between(0, 360, inclusive="left") & d.dec.between(-90, 90) & (d[window[0]] < d[window[1]])
+            & np.isfinite(d[window[0]]) & np.isfinite(d[window[1]]))
     if off.any():
         raise ValueError(f"targets out of range (ra 0-360, dec -90-90, window start < end): {list(d.tag[off][:3])}")
     return d.reset_index(drop=True)
@@ -361,7 +374,12 @@ def _same_request(rec, pay):
         return None
     if rec.get("mpc_name") or any(rec[k] is None for k in keys):          # a moving target, or an open window: not ours
         return False
-    d = [abs(float(rec[k]) - float(pay[k])) for k in keys]
+    try:
+        d = [abs(float(rec[k]) - float(pay[k])) for k in keys]
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(d).all():
+        return None
     return max(d[:2]) <= 1e-5 and max(d[2:]) <= 1e-4 and str(rec.get("use_reduced", False)).lower() == str(pay.get("use_reduced", False)).lower()
 
 
@@ -443,8 +461,12 @@ class AtlasForced:
             if not isinstance(d, dict) or not isinstance(d.get("results"), list):
                 return None
             for t in d["results"]:
+                if not isinstance(t, dict):
+                    return None
                 m = rx.match(str(t.get("comment") or ""))
-                if m and t.get("id") is not None and (t.get("request_type") or "FP") == "FP":
+                if m and (t.get("request_type") or "FP") == "FP":
+                    if not str(t.get("id")).isdigit() or not t.get("url") or not self._client().same_host(t["url"]):
+                        return None                         # cannot conclude that an unanswered POST created no task
                     found.setdefault(m.group(1), []).append(dict(t, id=int(t["id"])))
             url = d.get("next")
             if not url:
@@ -458,6 +480,8 @@ class AtlasForced:
         c, unsure = Counter(), [g for g, r in led.items() if r.get("state") == "submitting"]
         if only_uncertain and not unsure:
             return c
+        if any(led[g]["payload"].get("comment") != f"{self.prefix} {g}" for g in unsure):
+            raise ValueError("ATLAS: resume an unanswered POST with its original prefix so the task can be found")
         found = self._listing()
         if found is None:
             c["listing_failed"] += 1
@@ -491,13 +515,14 @@ class AtlasForced:
                 c["uncertain_cleared"] += 1
         return c
 
-    def _other_file(self, r):
-        """True for a stored light curve of another position (2 arcsec) or window.  Earlier versions took over a task by its tag
-        alone and did not compare them."""
-        if r.get("state") != "collected" or not r.get("adopted_utc") or r.get("compared"):
+    def _other_file(self, r, data=None):
+        """Check a returned curve against the target (2 arcsec) and window. Recheck old files only for tasks adopted by tag alone."""
+        if data is None and (r.get("state") != "collected" or not r.get("adopted_utc") or r.get("compared")):
             return False
         try:
-            w = [x.split() for x in (self.raw / f"{r['tag']}.txt").read_text(errors="replace").splitlines() if x.strip()]
+            if data is None:
+                data = (self.raw / f"{r['tag']}.txt").read_bytes()
+            w = [x.split() for x in data.decode("utf-8", "replace").splitlines() if x.strip()]
             i, j = w[0].index("RA"), w[0].index("Dec")
             mjd, ra, dec = np.array([[float(x[k]) for k in (0, i, j)] for x in w[1:]]).T
         except (OSError, ValueError, IndexError):          # no file, or no epoch in it: nothing to compare
@@ -585,6 +610,15 @@ class AtlasForced:
         return c
 
     def _delete(self, r, c):
+        # A retry of an old deletion can bypass both the queue check and the check of the downloaded file.
+        if r.get("adopted_utc") and not r.get("compared"):
+            st, d = self._get(r["url"])
+            if st != 404:
+                if not isinstance(d, dict):
+                    c["task_read_failed"] += 1
+                    return
+                if self._not_ours(r, d, c):
+                    return
         x = self._client().request("DELETE", r["url"])
         r.update(delete_http=x.status, deleted=x.status in (200, 202, 204, 404))
         self.led.put(r["tag"], r)
@@ -594,7 +628,8 @@ class AtlasForced:
         """The server no longer has this task: 'collected' if its file was written after the task was sent (an earlier run
         stopped between the delete and the ledger), else 'lost'."""
         p, sent = self.raw / f"{r['tag']}.txt", r.get("submitted_utc") or r.get("adopted_utc")
-        if sent and p.exists() and time.time() - p.stat().st_mtime <= _age(sent) + 1 and looks_like_atlas(p.read_bytes()):
+        recent = sent and p.is_file() and time.time() - p.stat().st_mtime <= _age(sent) + 1
+        if recent and looks_like_atlas(data := p.read_bytes()) and not self._other_file(r, data):
             r.update(state="collected", collected_utc=_utc(p.stat().st_mtime), deleted=True, note="the task was gone, its file was here")
             c["collected"] += 1
         else:
@@ -604,7 +639,12 @@ class AtlasForced:
 
     def _not_ours(self, r, d, c):
         """A task for another position or window, taken over by an earlier version: its result is not stored, and it is not deleted."""
-        if _same_request(d, r["payload"]) is not False:
+        same = _same_request(d, r["payload"])
+        if same is None and r.get("adopted_utc") and not r.get("compared"):
+            raise SourceDown("ATLAS: the position or window of an old adopted task cannot be verified")
+        if same is not False:
+            if same and r.get("adopted_utc"):
+                r["compared"] = True
             return False
         r.update(state="failed", other_id=r.pop("id"), reason="the server task is for another position or window")
         self.led.put(r["tag"], r)
@@ -637,13 +677,15 @@ class AtlasForced:
             r.update({k: d[k] for k in ("timestamp", "starttimestamp", "finishtimestamp", "waittime", "runtime", "attempt_count") if k in d})
             err, ru = d.get("error_msg"), d.get("result_url")
             if err or not ru:
-                r.update(state="failed", reason=f"server error_msg: {str(err)[:300]}" if err else "finished without result_url")
+                r.update(state="failed", reason=f"server error_msg: {redact(err)[:300]}" if err else "finished without result_url")
                 self.led.put(r["tag"], r)                 # before every delete: a stop in between must not lose the outcome
                 c["failed"] += 1
                 self._delete(r, c)
                 continue
             x = self._client().request("GET", urllib.parse.urljoin(r["url"], ru), max_bytes=self.max_bytes)
             if x.status == 200 and x.kind == "ok" and looks_like_atlas(x.body):
+                if self._other_file(r, x.body):
+                    raise SourceDown(f"ATLAS: the light curve for {r['tag']} is for another position or window. Kept the task for collect()")
                 _write_bytes(self.raw / f"{r['tag']}.txt", x.body)
                 r.update(state="collected", collected_utc=_utc(), result_bytes=len(x.body),
                          result_rows=sum(1 for ln in x.body.decode("utf-8", "replace").splitlines()[1:] if ln.strip()))
@@ -760,7 +802,13 @@ class AtlasForced:
         other = [g for g in led if led[g].get("state") == "collected" != now[g].get("state")]
         if other:
             warnings.warn(f"{len(other)} light curves in {self.raw} are for another position or window than their tag and are left out: {other[:10]}; retry(tag) sends the target again")
-        return {g: self.raw / f"{g}.txt" for g, r in now.items() if r.get("state") == "collected"}
+        paths = {g: self.raw / f"{g}.txt" for g, r in now.items() if r.get("state") == "collected"}
+        missing = [g for g, p in paths.items() if not p.is_file()]
+        if missing:
+            warnings.warn(f"{len(missing)} collected light curves are missing from {self.raw}: {missing[:10]}. Use retry(tag) to send a target again")
+            for g in missing:
+                del paths[g]
+        return paths
 
     def run(self, targets, max_submit=100, cycle_s=300.0, max_hours=336.0):
         """submit + collect in a loop until every target is collected or ended (failed / lost / rejected; a warning counts
@@ -784,7 +832,7 @@ class AtlasForced:
                 self.led.log(f"collect: {_fmt(cc)} | submit: {_fmt(sc)}" + (f" | reconcile: {_fmt(rc)}" if rc else ""))
                 if s["finished"]:
                     self.led.log("finished: " + _fmt(s))
-                    none = {k: s[k] for k in ("failed", "lost", "rejected", "cancelled") if s[k]}
+                    none = {k: s[k] for k in ("failed", "lost", "rejected", "cancelled", "collected_without_raw") if s[k]}
                     if none:
                         warnings.warn(f"{sum(none.values())} targets in {self.led.root} ended without a light curve ({_fmt(none)}); the ledger has the reasons, retry(tag) sends one again")
                     return "finished"
@@ -863,19 +911,24 @@ def _zfps_table(text):
         h = next((i for i, k in enumerate(keys) if "ra" in k and "dec" in k), None)
         if h is None:
             continue
-        found, cols = True, keys[h]
+        cols = keys[h]
 
         def col(*names):
             return next((cols.index(n) for n in names if n in cols), None)
         ci = dict(ra=col("ra"), dec=col("dec"), startjd=col("startjd", "jdstart"), endjd=col("endjd", "jdend"), reqid=col("reqid", "requestid", "id"),
                   ended=col("ended", "endtime"), exitcode=col("exitcode", "exit"), lightcurve=col("lightcurve", "lc", "lightcurvefile"))
+        if ci["reqid"] is None or all(ci[k] is None for k in ("ended", "exitcode", "lightcurve")):
+            continue
+        found = True
         for r in tab[h + 1:]:
             def cell(n):
                 j = ci[n]
                 return r[j] if j is not None and j < len(r) else {"text": "", "href": []}
             ra, de = _num(cell("ra")["text"]), _num(cell("dec")["text"])
-            if ra is None or de is None:
+            if ra is None and de is None and not cell("reqid")["text"].strip().isdigit():
                 continue
+            if ra is None or de is None or not (0 <= ra < 360 and -90 <= de <= 90):
+                return False, []                          # a partial job list cannot safely clear a new submission
             lc = None
             for src in [cell("lightcurve")["text"], *cell("lightcurve")["href"], *(c["text"] for c in r), *(h_ for c in r for h_ in c["href"])]:
                 m = _LC_PATH.search(src or "")
@@ -988,8 +1041,12 @@ class ZtfForced:
         return self._c
 
     # -------------------------------------------------------------- plan
-    def _page_rows(self):
-        return parse_zfps_status(self.page.read_text(errors="replace")) if self.page.exists() else []
+    def _page_rows(self, require_valid=False):
+        text = self.page.read_text(errors="replace") if self.page.is_file() else ""
+        table, rows = _zfps_table(text)
+        if require_valid and not table and "Zero records returned" not in text:
+            return None
+        return rows
 
     def plan(self, targets, jd_floor=JD_FLOOR, same_arcsec=1.0, days=90.0):
         """Add targets to the plan as new batches (no network).  Refused, with the reason: tags already in the ledger,
@@ -1009,15 +1066,16 @@ class ZtfForced:
         now_jd = time.time() / 86400.0 + 2440587.5
         why[(T.jdstart < jd_floor) & (why == "")] = f"jdstart before {jd_floor}"
         why[(T.jdend > now_jd + 1e-6) & (why == "")] = "jdend in the future"
-        u = sky.unit_vectors(T.ra, T.dec)
-        for i, j in sorted(cKDTree(u).query_pairs(sky.chord(same_arcsec))):
-            why[j] = why[j] or f"within {same_arcsec:g} arcsec of {T.tag[i]} in this list"
         old = [(r, d) for b in led.values() if b["state"] in _UNSENT + _UNCLEAR or (b.get("submitted_utc") and _age(b["submitted_utc"]) < days * 86400)
                for r, d in zip(b["ra"], b["dec"])]
         old += [(r["ra"], r["dec"]) for r in self._page_rows()]
         if old:
             hit = _near(T.ra.to_numpy(), T.dec.to_numpy(), *np.array(old).T, same_arcsec) >= 0
             why[hit & (why == "")] = f"already planned, sent within {days:g} days, or on the status page"
+        u = sky.unit_vectors(T.ra, T.dec)
+        for i, j in sorted(cKDTree(u).query_pairs(sky.chord(same_arcsec))):
+            if not why[i] and not why[j]:               # a refused request does not reserve its position
+                why[j] = f"within {same_arcsec:g} arcsec of {T.tag[i]} in this list"
         ok = T[why == ""]
         n0 = max([int(k[1:]) for k in every] + [0])
         new = []
@@ -1036,10 +1094,22 @@ class ZtfForced:
             self.led.log(f"plan: {len(new)} new batches, {len(ok)} positions, {int((why != '').sum())} refused")
         return dict(new_batches=new, positions=len(ok), refused=T.assign(reason=why)[why != ""][["tag", "reason"]].reset_index(drop=True))
 
+    def _records(self):
+        """Do not count a missing file as delivered. Its existing download URL can be tried again without another POST."""
+        led = self.led.load()
+        for b in led.values():
+            for p in b["pos"].values():
+                if p.get("file") and not (self.led.root / p["file"]).is_file():
+                    del p["file"]
+            if b["state"] == "complete" and (len(b["pos"]) < b["n"] or not all(_settled(p) for p in b["pos"].values())):
+                b["state"] = "accepted"
+                b.pop("complete_utc", None)
+        return led
+
     def _load(self):
         """The ledger (plus a dry run's batches) under the lock.  A batch still 'posting' belongs to a process that died
         during its POST, and one with a 5xx may have created its jobs (earlier versions sent it again): both are unclear."""
-        led = {**self.led.load(), **self._dry}
+        led = {**self._records(), **self._dry}
         for k, b in led.items():
             tries = b["attempts"][b.get("tried_before", 0):]
             if b["state"] == "posting" or (b["state"] in ("retry_wait", "failed") and any((a.get("http") or 0) >= 500 for a in tries)):
@@ -1098,7 +1168,9 @@ class ZtfForced:
         lp = st.get("last_poll") or {}
         if not self.dry_run and not (lp.get("ok") and _age(lp["utc"]) < self.fresh_s):
             return {"waiting": "no status page fetched in the last %.0f min: poll() first" % (self.fresh_s / 60)}
-        rows = self._page_rows()
+        rows = self._page_rows(require_valid=not self.dry_run)
+        if rows is None:
+            return {"waiting": "no usable saved status page: poll() first"}
         retry = [k for k in sorted(led) if led[k]["state"] == "retry_wait"]
         todo = retry[:1] if retry else [k for k in sorted(led) if led[k]["state"] == "planned"]
         c = Counter()
@@ -1107,12 +1179,9 @@ class ZtfForced:
             if retry and _age(b["attempts"][-1]["utc"]) < self.retry_gap_s:
                 c["retry_not_yet"] += 1
                 break
-            seen = [r for r in rows if abs((r["startjd"] or b["jdstart"]) - b["jdstart"]) < 0.05 and abs((r["endjd"] or b["jdend"]) - b["jdend"]) < 0.05]
-            if seen and (_near(b["ra"], b["dec"], [r["ra"] for r in seen], [r["dec"] for r in seen], 1.0) >= 0).any():
-                if not self.dry_run and any(a.get("outcome") not in ("refused", "retry_wait") or (a.get("http") or 0) >= 500 for a in b["attempts"]):      # an unclear POST did reach the service after all
-                    b.update(state="accepted", submitted_utc=b["attempts"][-1]["utc"], note="seen on the status page: not sent again")
-                    self.led.put(k, b)
-                elif not self.dry_run:                      # never sent from here, yet on the account: a human must look
+            # Like plan(), check the position even if the time window differs. Unclear POSTs are settled only by poll().
+            if rows and (_near(b["ra"], b["dec"], [r["ra"] for r in rows], [r["dec"] for r in rows], 1.0) >= 0).any():
+                if not self.dry_run:
                     st["hold"] = f"positions of planned batch {k} are already on the account's status page; check, discard({k!r}) if they are the same request, then clear_hold()"
                     self.led.save_state(st)
                 c["already_on_page"] += 1
@@ -1215,13 +1284,17 @@ class ZtfForced:
             return {"poll_failed": why}
         _write_bytes(self.page, redact(txt).encode())
         cnt, mine = Counter(rows=len(rows)), set()
+        by_id = {x["reqid"]: i for i, x in enumerate(rows)}
         led = self._load()
         for k in sorted(led):
             b = led[k]
             if b["state"] not in _POSTED:                  # never sent: a row that matches is another request's, and submit() asks about it
                 continue
             for tag, i in zip(b["tags"], match_rows(rows, b["ra"], b["dec"], b["jdstart"], b["jdend"])):
-                if i < 0:
+                # A later job at this position cannot replace a known request or its associated light curve.
+                if reqid := b["pos"].get(tag, {}).get("reqid"):
+                    i = by_id.get(reqid, -1)
+                if i < 0 or i in mine:
                     continue
                 mine.add(i)
                 x, p = rows[i], b["pos"].setdefault(tag, {})
@@ -1232,7 +1305,7 @@ class ZtfForced:
                 cnt["unclear_then_seen"] += 1
             if download:
                 self._download(b, cnt)
-            if b["state"] == "accepted" and len(b["pos"]) == b["n"] and all(p["done"] for p in b["pos"].values()):
+            if b["state"] == "accepted" and len(b["pos"]) == b["n"] and all(_settled(p) for p in b["pos"].values()):
                 b.update(state="complete", complete_utc=_utc())
                 cnt["batches_completed"] += 1
             self.led.put(k, b)
@@ -1273,10 +1346,10 @@ class ZtfForced:
 
     # -------------------------------------------------------------- status and loop
     def status(self):
-        """Counts from the ledger (no network): positions planned / submitted / on disk / no file / outstanding / unclear /
+        """Counts from the ledger and raw/ (no network): positions planned / submitted / on disk / no file / outstanding / unclear /
         overdue_30_days (taken in, but not delivered) / not_sent (refused, or no connection), and warnings.  finished: every
         position was sent, and is on disk or ended without a file."""
-        led, st = self.led.load(), self.led.state()
+        led, st = self._records(), self.led.state()
         s = Counter()
         warn = []
         for k, b in sorted(led.items()):
@@ -1429,6 +1502,33 @@ def tns_search(name=None, ra=None, dec=None, radius=5.0, internal=None, refresh=
     return t
 
 
+def _file_name(value):
+    """A file name or URL from an archive, or None for its null markers."""
+    if pd.isna(value):
+        return None
+    text = str(value).strip()
+    return None if text.lower() in _EMPTY else text
+
+
+def _public_flag(value):
+    """Only an explicit yes counts. In particular, '0', 'False' and float NaN are all truthy in Python."""
+    return str(value).strip().lower() in {"1", "1.0", "true"}
+
+
+def _spectrum_public(record, now=None):
+    """TNS public flag and last proprietary day, interpreted identically on a card and in the spectra table."""
+    if not _public_flag(record.get("public", 1)):
+        return False
+    end = _file_name(record.get("end_prop_period"))
+    if end is None:
+        return True
+    try:
+        release = calendar.timegm(time.strptime(end[:10], "%Y-%m-%d")) + 86400
+    except ValueError:
+        return False
+    return release <= (time.time() if now is None else now)
+
+
 def tns_spectra(name, refresh=False):
     """Public spectra TNS lists for one object -> DataFrame(obsdate, mjd, instrument, telescope, group, observer, public,
     asciifile, fitsfile, remarks).  public is False while a proprietary period runs: up to the end of its last day in UTC.
@@ -1438,13 +1538,12 @@ def tns_spectra(name, refresh=False):
         raise KeyError(f"TNS does not know {name}")
     rows, now = [], time.time()
     for s in o.get("spectra") or []:
-        end = s.get("end_prop_period")
-        open_ = not end or str(end) in ("None", "") or calendar.timegm(time.strptime(str(end)[:10], "%Y-%m-%d")) + 86400 <= now
-        rows.append(dict(obsdate=s.get("obsdate"), mjd=(float(s["jd"]) - 2400000.5) if s.get("jd") else np.nan,
+        jd = _num(s.get("jd"))
+        rows.append(dict(obsdate=s.get("obsdate"), mjd=jd - 2400000.5 if jd is not None and np.isfinite(jd) else np.nan,
                          instrument=(s.get("instrument") or {}).get("name"), telescope=(s.get("telescope") or {}).get("name"),
                          group=(s.get("source_group") or {}).get("name") or s.get("source_group_name"), observer=s.get("observer"),
-                         public=str(s.get("public", "1")) == "1" and open_, asciifile=s.get("asciifile") if s.get("asciifile") not in (None, "None") else None,
-                         fitsfile=s.get("fitsfile") if s.get("fitsfile") not in (None, "None", "") else None, remarks=s.get("remarks")))
+                         public=_spectrum_public(s, now), asciifile=_file_name(s.get("asciifile")),
+                         fitsfile=_file_name(s.get("fitsfile")), remarks=s.get("remarks")))
     return pd.DataFrame(rows, columns=["obsdate", "mjd", "instrument", "telescope", "group", "observer", "public", "asciifile", "fitsfile", "remarks"])
 
 
@@ -1459,12 +1558,15 @@ def tns_table(day=None, refresh=False, dry_run=False, timeout=600):
     """The TNS public-objects table: the full table (regenerated daily; cached per UTC day) or, with day='YYYYMMDD',
     that day's changes.  -> DataFrame (all columns as text; first file line, the time stamp, in .attrs['stamp']).
     One POST with the key in the body and the bot marker; rate-limit headers respected.  About 20 MB zipped."""
+    if day is not None and not re.fullmatch(r"[0-9]{8}", str(day)):
+        raise ValueError("TNS day must have the form YYYYMMDD")
     name = "tns_public_objects" + (f"_{day}" if day else "") + ".csv.zip"
     url = f"{TNS_URL}/system/files/tns_public_objects/{name}"
-    path = query.cache_dir() / "www.wis-tns.org" / "bulk" / (name if day else name.replace(".csv.zip", f"_{time.strftime('%Y%m%d', time.gmtime())}.csv.zip"))
     if dry_run:
         _tns_show(url[len(TNS_URL) + 1:], None)
         return None
+    path = query.cache_dir() / "www.wis-tns.org" / "bulk" / (name if day else name.replace(".csv.zip", f"_{time.strftime('%Y%m%d', time.gmtime())}.csv.zip"))
+    b = None
     if refresh or not path.exists():
         if not _tns_ready():
             raise NoSecret("TNS: set " + ", ".join(TNS_VARS) + " in the environment")
@@ -1480,6 +1582,7 @@ def tns_table(day=None, refresh=False, dry_run=False, timeout=600):
                 h = {k.lower(): v for k, v in r.headers.items()}
                 b = query.read_body(r, 500_000_001)
         except urllib.error.HTTPError as e:
+            e.close()
             h = {k.lower(): v for k, v in (e.headers or {}).items()}
             _tns_next[0] = time.time() + (float(h.get("x-rate-limit-reset", 60) or 60) if e.code == 429 else 1.0)
             raise (Refused if e.code in (401, 403, 429) else SourceDown)(f"TNS bulk file: HTTP {e.code}") from None
@@ -1487,14 +1590,24 @@ def tns_table(day=None, refresh=False, dry_run=False, timeout=600):
             raise SourceDown(f"TNS bulk file: {type(e).__name__}") from None
         rem = h.get("x-rate-limit-remaining")
         _tns_next[0] = time.time() + (float(h.get("x-rate-limit-reset", 60) or 60) + 1 if rem is not None and rem.isdigit() and int(rem) <= 1 else 1.0)
-        if b[:4] != b"PK\x03\x04":
-            raise SourceDown("TNS bulk file: the reply is not a zip file")
+        if len(b) > 500_000_000:
+            raise SourceDown("TNS bulk file exceeds the download limit")
+    # Check the archive and the table before a refresh can overwrite a good cached file.
+    try:
+        with zipfile.ZipFile(io.BytesIO(b) if b is not None else path) as z:
+            files = [m for m in z.infolist() if m.filename.lower().endswith(".csv")]
+            if len(files) != 1 or files[0].file_size > 500_000_000:
+                raise ValueError("expected one CSV under 500 MB")
+            with z.open(files[0]) as stream:
+                stamp = stream.readline(4096).decode("utf-8-sig")
+                t = pd.read_csv(stream, dtype=str, keep_default_na=False)
+            if not {"name", "type", "discoverydate"}.issubset(t.columns):
+                raise ValueError("missing TNS columns")
+    except (zipfile.BadZipFile, EOFError, zlib.error, ValueError, RuntimeError, OSError) as e:
+        raise SourceDown(f"TNS bulk file: unreadable table ({type(e).__name__}), try refresh=True") from None
+    if b is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_bytes(path, b)
-    with zipfile.ZipFile(path) as z:
-        raw = z.read(z.namelist()[0]).decode("utf-8", "replace")
-    stamp, rest = raw.split("\n", 1)
-    t = pd.read_csv(io.StringIO(rest), dtype=str, keep_default_na=False)
     t.attrs.update(stamp=stamp.strip().strip('"'), file=str(path))
     return t
 
@@ -1504,18 +1617,20 @@ def tns_select(table, date_from=None, date_to=None, types=None, families=None, c
     lastmodified) and with a TNS type in `types` (exact names, e.g. 'SN Ia-91bg-like') or a family in `families`
     (labels.family names, e.g. {'91bg', 'Iax'}).  Done on the table, so no request per query."""
     t = table
-    d = pd.to_datetime(t[column], errors="coerce")
     m = pd.Series(True, index=t.index)
+    if date_from or date_to:
+        d = pd.to_datetime(t[column], format="ISO8601", utc=True, errors="coerce")
     if date_from:
-        m &= d >= pd.Timestamp(date_from)
+        m &= d >= pd.to_datetime(date_from, utc=True)
     if date_to:
-        m &= d <= pd.Timestamp(date_to) + (pd.Timedelta(days=1) - pd.Timedelta(seconds=1) if len(str(date_to)) <= 10 else pd.Timedelta(0))
+        end = pd.to_datetime(date_to, utc=True)
+        m &= d < end + pd.Timedelta(days=1) if len(str(date_to)) <= 10 else d <= end
     if types:
-        m &= t["type"].isin(list(types))
+        m &= t["type"].isin([types] if isinstance(types, str) else types)
     if families:
         from .labels import family
         fam = {s: family(s) for s in t["type"].unique()}
-        m &= t["type"].map(fam).isin(list(families))
+        m &= t["type"].map(fam).isin([families] if isinstance(families, str) else families)
     return t[m]
 
 
@@ -1525,32 +1640,49 @@ query.MIN_GAP.setdefault("www.wiserep.org", 1.0)
 
 
 def _wis_records(path, params, refresh=False):
+    records = None
+
     def ok(b):
-        head = b[:300].lstrip()
-        return "" if b[:2] == b"PK" or head[:1] in (b"[", b"{") else "not a JSON reply: " + " ".join(head.decode("utf-8", "replace").split())[:120]
+        nonlocal records
+        try:
+            if b[:2] == b"PK":
+                with zipfile.ZipFile(io.BytesIO(b)) as z:
+                    js = [m for m in z.infolist() if m.filename.lower().endswith(".json")]
+                    if len(js) != 1 or js[0].file_size > 50_000_000:
+                        return "WISeREP: expected one JSON metadata table under 50 MB"
+                    b = z.read(js[0])
+            d = json.loads(b.decode("utf-8-sig"))
+        except (zipfile.BadZipFile, EOFError, zlib.error, ValueError, RuntimeError, OSError) as e:
+            return f"WISeREP: unreadable metadata ({type(e).__name__})"
+        if isinstance(d, dict):
+            d = next((d[k] for k in ("spectra", "data", "results", "objects") if isinstance(d.get(k), list)), None)
+        if not isinstance(d, list) or any(not isinstance(r, dict) or not str(r.get("id")).isdigit() for r in d):
+            return "WISeREP: expected a list of records with IDs"
+        if path.endswith("spectra") and any("public" not in r for r in d):
+            return "WISeREP: missing public flags"
+        records = d
+        return ""
+
     b = query.fetch(WISEREP_URL + path, params, ok, timeout=90, refresh=refresh, suffix="zip" if path.endswith("spectra") else "json")
-    if b[:2] == b"PK":
-        with zipfile.ZipFile(io.BytesIO(b)) as z:
-            js = [n for n in z.namelist() if n.lower().endswith(".json")]
-            b = z.read(js[0]) if js else b"[]"
-    d = json.loads(b.decode("utf-8-sig"))
-    if isinstance(d, dict):
-        d = next((d[k] for k in ("spectra", "data", "results", "objects") if isinstance(d.get(k), list)), None)
-    if not isinstance(d, list):
-        raise SourceDown("WISeREP: JSON in an unexpected shape")
-    return [r for r in d if isinstance(r, dict)]
+    if records is None and (why := ok(b)):              # also support offline providers that return bytes directly
+        raise SourceDown(why)
+    return records
 
 
 def _wis_pages(path, base, limit, max_pages, refresh, dry_run, public="yes"):
-    out = []
+    out, seen = [], set()
     for page in range(max_pages):
         q = base + [("public", public), ("page", str(page)), ("num_page", str(limit)), ("format", "json")]
         if dry_run:
             print(f"DRY-RUN GET {WISEREP_URL}{path}?{urllib.parse.urlencode(q)}")
             return None
         recs = _wis_records(path, q, refresh)
-        out += recs
-        if len(recs) < limit:
+        fresh = [r for r in recs if str(r["id"]) not in seen]
+        if len(fresh) != len(recs):
+            warnings.warn(f"WISeREP {path}: repeated IDs on page {page}. The list may be incomplete")
+        out.extend(fresh)
+        seen.update(str(r["id"]) for r in fresh)
+        if len(recs) < limit or not fresh:
             return out
     warnings.warn(f"WISeREP {path}: stopped after {max_pages} pages; the list may be cut")
     return out
@@ -1558,6 +1690,14 @@ def _wis_pages(path, base, limit, max_pages, refresh, dry_run, public="yes"):
 
 def _wis_name(name):
     return _iau(name).replace(" ", "")
+
+
+def _wis_exact(t, name):
+    """Protect an IAU-name search from e.g. 2011fea among the results for 2011fe. Survey aliases are resolved by WISeREP."""
+    key = _wis_name(name).casefold()
+    if len(t) and re.fullmatch(r"\d{4}[a-z]+", key):
+        t = t[t["name"].map(lambda n: _wis_name(n).casefold() == key)]
+    return t.reset_index(drop=True)
 
 
 def wiserep_objects(name=None, ra=None, dec=None, radius=10.0, limit=100, max_pages=10, refresh=False, dry_run=False):
@@ -1572,11 +1712,12 @@ def wiserep_objects(name=None, ra=None, dec=None, radius=10.0, limit=100, max_pa
     recs = _wis_pages("/search", base, limit, max_pages, refresh, dry_run)
     if recs is None:
         return None
-    t = pd.DataFrame(recs)
-    if len(t):
-        t = t.rename(columns={"id": "objid", "ra": "ra_text", "dec": "dec_text", "ra_deg": "ra", "dec_deg": "dec"})
-        t.insert(1, "name", (t.get("iauname_prefix", "").fillna("") + " " + t["iauname"].fillna("")).str.strip())
-    return t
+    if not recs:
+        return pd.DataFrame(columns=["objid", "name", "internal_names", "ra", "dec", "type", "redshift", "hostname", "spectra_count"])
+    t = pd.DataFrame(recs).rename(columns={"id": "objid", "ra": "ra_text", "dec": "dec_text", "ra_deg": "ra", "dec_deg": "dec"})
+    names = t.reindex(columns=["iauname_prefix", "iauname"]).astype("string").fillna("")
+    t["name"] = (names.iauname_prefix + " " + names.iauname).str.strip()
+    return _wis_exact(t, name) if ra is None else t
 
 
 _SPEC_COLS = dict(id="spec_id", objid="objid", iauname_w_prefix="name", internal_names="internal_names", obj_type_name="type", redshift="redshift",
@@ -1594,47 +1735,52 @@ def wiserep_spectra(name=None, ra=None, dec=None, radius=10.0, public_only=True,
         objs = wiserep_objects(ra=ra, dec=dec, radius=radius, refresh=refresh, dry_run=dry_run)
         if objs is None:
             return None
-        if not len(objs):
-            return pd.DataFrame(columns=list(_SPEC_COLS.values()) + ["mjd"])
-        base = [("obj_ids", ",".join(str(i) for i in objs.objid))]
+        base = [("obj_ids", ",".join(str(i) for i in objs.objid))] if len(objs) else []
     elif name:
         base = [("name", _wis_name(name)), ("name_like", "1")]
     else:
         raise ValueError("give name or ra and dec")
-    recs = _wis_pages("/search/spectra", base, limit, max_pages, refresh, dry_run, "yes" if public_only else "all")
+    recs = _wis_pages("/search/spectra", base, limit, max_pages, refresh, dry_run, "yes" if public_only else "all") if base else []
     if recs is None:
         return None
     t = pd.DataFrame(recs).reindex(columns=list(_SPEC_COLS)).rename(columns=_SPEC_COLS)
     for c in ("spec_id", "objid", "redshift", "jd", "wave_min", "wave_max"):
         t[c] = pd.to_numeric(t[c], errors="coerce")
-    t["public"] = t["public"].astype(str) == "1"
+    t["public"] = t["public"].map(_public_flag).astype(bool)
+    if public_only:
+        t = t[t.public].copy()
+    if ra is None:
+        t = _wis_exact(t, name)
     t.insert(3, "mjd", t.pop("jd") - 2400000.5)
     for c in ("asciifile", "fitsfile"):
-        t[c] = t[c].where(~t[c].astype(str).isin(["", "None", "nan"]), None)
+        t[c] = t[c].map(_file_name)
     return t.sort_values(["name", "mjd"]).reset_index(drop=True)
 
 
-_WAVE_UNIT = (("angstrom", 1.0), ("nano", 10.0), ("nm", 10.0), ("micro", 1e4), ("um", 1e4), ("\u00b5m", 1e4))
+_WAVE_UNIT = (("angstrom", 1.0), ("å", 1.0), ("nano", 10.0), ("nm", 10.0), ("micro", 1e4), ("um", 1e4), ("μm", 1e4))
 
 
 def _wis_label(t, r):
     """Put WISeREP's own labels on a table from snspec.read_spectrum: medium where the file does not say it, wavelengths in
     Angstrom, flux unit.  Where the file's header disagrees, the header is kept and the label noted."""
     a = t.attrs
-    text = lambda k: "" if r.get(k) is None or r.get(k) != r.get(k) else str(r[k]).strip()
+    text = lambda k: _file_name(r.get(k)) or ""
     med = next((m for m in ("air", "vacuum") if text("medium").lower().startswith(m[:3])), None)
     if med and a.get("medium") not in ("air", "vacuum"):
         a.update(medium=med, medium_evidence="WISeREP label")
     elif med and a["medium"] != med:
         a["notes"].append(f"WISeREP labels the wavelengths {med}, the file says {a['medium']}: the file is followed")
     unit = text("wave_unit")
-    k = next((v for p, v in _WAVE_UNIT if unit.lower().startswith(p)), None)
+    k = next((v for p, v in _WAVE_UNIT if unit.casefold().startswith(p)), None)
     said, top = pd.to_numeric(r.get("wave_max"), errors="coerce"), t.wave_obs.max()
-    if unit and k is None:
+    if unit and a.get("wave_unit_evidence") == "FITS":
+        if k != 1:
+            a["notes"].append(f"the FITS wavelength axis was read in Angstrom. WISeREP's {unit} label is not applied again")
+    elif unit and k is None:
         a.update(wave_unit=unit)
         a["notes"].append(f"wavelengths left as in the file: WISeREP's unit {unit!r} is not known here")
     elif unit and k != 1:                                  # not when the reader has converted already (a FITS header with its unit)
-        if not (np.isfinite(said) and abs(np.log(top / (k * said))) < abs(np.log(top / said))):
+        if not (np.isfinite(said) and said > 0 and top > 0 and abs(np.log(top / (k * said))) < abs(np.log(top / said))):
             t["wave_obs"] *= k
             a["notes"].append(f"wavelengths x {k:g}: WISeREP gives them in {unit}")
     flux = text("flux_units")
@@ -1645,54 +1791,93 @@ def _wis_label(t, r):
     return t
 
 
+def _wis_batches(group):
+    """WISeREP identifies files inside one zip by name. Never ask for two different spectra under the same name."""
+    batch = {}
+    for name, i, spec_id in group:
+        if len(batch) == 50 or name in batch:
+            yield batch
+            batch = {}
+        batch[name] = (i, spec_id)
+    if batch:
+        yield batch
+
+
+def _wis_files(batch, kind, refresh):
+    ids = ",".join(str(spec_id) for _, spec_id in batch.values())
+    q = [("spec_ids", ids), ("public", "yes"), ("page", "0"), ("num_page", "50"), ("format", "json"), ("files_type", kind)]
+    paths = {}
+
+    def valid(b):
+        if b.strip() == b"[]":
+            return ""
+        return "" if zipfile.is_zipfile(io.BytesIO(b)) else "WISeREP: not a zip reply"
+
+    b = query.fetch(WISEREP_URL + "/search/spectra", q, valid, timeout=180, refresh=refresh, suffix="zip")
+    if b.strip() == b"[]":
+        return paths
+    folder = query.cache_dir() / "www.wiserep.org" / "files"
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(io.BytesIO(b)) as z:
+            for m in z.infolist():
+                name = Path(m.filename).name
+                if m.is_dir() or name not in batch:
+                    continue
+                if name in paths:
+                    raise SourceDown("WISeREP: multiple files for one spectrum in the archive")
+                safe = re.sub(r"[^A-Za-z0-9_.+-]", "_", name).lstrip(".")
+                if not safe or m.file_size > 50_000_000:
+                    raise SourceDown("WISeREP: missing name or spectrum larger than 50 MB")
+                dest = folder / f"{batch[name][1]}_{safe}"
+                if refresh or not dest.exists():
+                    _write_bytes(dest, z.read(m))
+                paths[name] = dest
+    except (zipfile.BadZipFile, EOFError, zlib.error, ValueError, OSError) as e:
+        raise SourceDown(f"WISeREP: unreadable spectrum archive ({type(e).__name__})") from None
+    return paths
+
+
 def wiserep_download(spectra, max_files=20, refresh=False):
     """Download PUBLIC spectra (rows of wiserep_spectra) and read them with snspec.read_spectrum.  WISeREP's labels go
     along: attrs['medium'] is its Air / Vacuum label where the file does not say (vacuum read as air makes a velocity 83
     km/s too low), wavelengths in nm or micron are converted to Angstrom, attrs['notes'] says so and warns of F_nu.
     -> list of (row dict, table or None, note).  Rows not public are refused, not fetched.  Files come in WISeREP's
-    zip (asked with public=yes, ascii first, FITS where no ascii exists), cached, and unpacked under plain names."""
+    zip (asked with public=yes, ascii first, FITS where no ascii exists), cached under their spectrum IDs.
+    One result per input row, in the same order."""
     from . import snspec
     rows = spectra.to_dict("records") if isinstance(spectra, pd.DataFrame) else list(spectra)
-    out, todo = [], []
-    for r in rows:
-        if not r.get("public"):
-            out.append((r, None, "not public: not downloaded"))
-        elif not (r.get("asciifile") or r.get("fitsfile")):
-            out.append((r, None, "no file listed"))
+    if not isinstance(max_files, (int, np.integer)) or max_files < 0:
+        raise ValueError("max_files must be a nonnegative integer")
+    out, groups, n = [None] * len(rows), {"ascii": [], "fits": []}, 0
+    for i, r in enumerate(rows):
+        ascii_name = _file_name(r.get("asciifile"))
+        name = ascii_name or _file_name(r.get("fitsfile"))
+        sid = str(r.get("spec_id")).strip().removesuffix(".0")
+        if not _public_flag(r.get("public")):
+            out[i] = (r, None, "not public: not downloaded")
+        elif not name:
+            out[i] = (r, None, "no file listed")
+        elif not sid.isdigit() or int(sid) <= 0:
+            out[i] = (r, None, "invalid spectrum ID")
         else:
-            todo.append(r)
-    if len(todo) > max_files:
-        warnings.warn(f"{len(todo)} public spectra; only the first {max_files} are fetched (raise max_files)")
-        out += [(r, None, "over max_files: not fetched") for r in todo[max_files:]]
-        todo = todo[:max_files]
-    folder = query.cache_dir() / "www.wiserep.org" / "files"
-    folder.mkdir(parents=True, exist_ok=True)
-    for kind in ("ascii", "fits"):
-        group = [r for r in todo if (r.get("asciifile") if kind == "ascii" else (r.get("fitsfile") and not r.get("asciifile")))]
-        for i in range(0, len(group), 50):
-            part = group[i:i + 50]
-            q = [("spec_ids", ",".join(str(int(r["spec_id"])) for r in part)), ("public", "yes"), ("page", "0"), ("num_page", "50"),
-                 ("format", "json"), ("files_type", kind)]
-            b = query.fetch(WISEREP_URL + "/search/spectra", q, lambda x: "" if x[:2] == b"PK" or x[:1] == b"[" else "not a zip reply",
-                            timeout=180, refresh=refresh, suffix="zip")
-            names = {}
-            if b[:2] == b"PK":
-                with zipfile.ZipFile(io.BytesIO(b)) as z:
-                    for m in z.infolist():
-                        base = re.sub(r"[^A-Za-z0-9_.+-]", "_", Path(m.filename).name).lstrip(".")
-                        if m.is_dir() or not base or base.lower().endswith(".json") or m.file_size > 50_000_000:
-                            continue
-                        dest = folder / base
-                        if refresh or not dest.exists():
-                            _write_bytes(dest, z.read(m))
-                        names[Path(m.filename).name] = dest
-            for r in part:
-                f = names.get(str(r.get("asciifile" if kind == "ascii" else "fitsfile")))
+            n += 1
+            if n > max_files:
+                out[i] = (r, None, "over max_files: not fetched")
+                continue
+            groups["ascii" if ascii_name else "fits"].append((Path(name).name, i, int(sid)))
+    if n > max_files:
+        warnings.warn(f"{n} public spectra; only the first {max_files} are fetched (raise max_files)")
+    for kind, group in groups.items():
+        for batch in _wis_batches(group):
+            paths = _wis_files(batch, kind, refresh)
+            for name, (i, _) in batch.items():
+                f, r = paths.get(name), rows[i]
                 if f is None:
-                    out.append((r, None, "not in WISeREP's public download"))
+                    out[i] = (r, None, "not in WISeREP's public download")
                     continue
                 try:
-                    out.append((r, _wis_label(snspec.read_spectrum(f), r), str(f)))
+                    out[i] = (r, _wis_label(snspec.read_spectrum(f), r), str(f))
                 except (ValueError, OSError, IndexError) as e:
-                    out.append((r, None, f"{f.name}: {type(e).__name__}: {e}"))
+                    out[i] = (r, None, f"{f.name}: {type(e).__name__}: {e}")
     return out

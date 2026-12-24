@@ -38,6 +38,8 @@ from __future__ import annotations
 import numpy as np
 from scipy import linalg, optimize
 
+from .samples import floats, row_labels
+
 SQRT3 = np.sqrt(3.0)
 ELL = (3.0, 20.0)                 # rest days
 AMP = (1e-3, 1e2)                 # relative to the band's largest in-window flux
@@ -51,13 +53,13 @@ def _m32(a, b, amp, ell):
     return amp * amp * (1 + r) * np.exp(-r)
 
 
-def _nlml(th, y, var, D):
+def _nlml(th, y, noise, D):
     a2, ell = np.exp(2 * th[0]), np.exp(th[1])
     r = SQRT3 * D / ell
     E = np.exp(-r)
     Kf = a2 * (1 + r) * E
     try:
-        L = linalg.cholesky(Kf + np.diag(var), lower=True, check_finite=False)
+        L = linalg.cholesky(Kf + noise, lower=True, check_finite=False)
     except linalg.LinAlgError:
         return 1e25, np.zeros(2)
     al = linalg.cho_solve((L, True), y, check_finite=False)
@@ -66,21 +68,44 @@ def _nlml(th, y, var, D):
     return nl, np.array([-0.5 * np.sum(W * 2 * Kf), -0.5 * np.sum(W * a2 * r * r * E)])
 
 
-def fit_gp(t, flux, err, ell_bounds=ELL):
-    """Zero-mean Matern-3/2 GP in flux; the given errors are the noise (nothing added).  None if it cannot be fitted."""
-    t, y, e = (np.asarray(v, float) for v in (t, flux, err))
-    if len(t) < 2:
+def _errors(err, flux_cov):
+    e = floats(err)
+    if flux_cov is None:
+        return e, None
+    C = floats(flux_cov)
+    if C.shape != (len(e), len(e)) or not np.isfinite(C).all() or np.any(np.diag(C) <= 0):
+        raise ValueError("flux_cov must be a finite square covariance in observation order with positive variances")
+    return np.sqrt(np.diag(C)), C
+
+
+def _observations(time, flux, err):
+    t, y, e = map(floats, (time, flux, err))
+    if t.ndim != 1 or y.shape != t.shape or e.shape != t.shape:
+        raise ValueError("need one flux and error per time")
+    return t, y, e, np.isfinite(t) & np.isfinite(y) & np.isfinite(e) & (e > 0)
+
+
+def fit_gp(t, flux, err, ell_bounds=ELL, *, flux_cov=None):
+    """Zero-mean Matern-3/2 GP in flux. An optional full noise covariance replaces the diagonal from err."""
+    e, C = _errors(err, flux_cov)
+    t, y, e, valid = _observations(t, flux, e)
+    if len(t) < 2 or not valid.all():
         return None
     s = y.max() if y.max() > 0 else np.abs(y).max()
     if not (np.isfinite(s) and s > 0):
         return None
-    yn, var, D = y / s, (e / s) ** 2, np.abs(np.subtract.outer(t, t))
+    yn, D = y / s, np.abs(np.subtract.outer(t, t))
+    noise = np.diag((e / s) ** 2) if C is None else C / s ** 2
+    if C is not None:
+        rho = C / np.outer(e, e)
+        if not np.allclose(rho, rho.T, atol=1e-10, rtol=1e-10) or np.linalg.eigvalsh(rho)[0] < -1e-9:
+            raise ValueError("flux_cov must be symmetric and positive semidefinite")
     b = [tuple(np.log(AMP)), tuple(np.log(ell_bounds))]
     a0 = float(np.clip(np.log(max(np.std(yn), 0.3)), *b[0]))
     best = None
     for l0 in (4.0, 8.0, 15.0):
         try:
-            r = optimize.minimize(_nlml, [a0, np.log(np.clip(l0, *ell_bounds))], args=(yn, var, D), jac=True, method="L-BFGS-B", bounds=b)
+            r = optimize.minimize(_nlml, [a0, np.log(np.clip(l0, *ell_bounds))], args=(yn, noise, D), jac=True, method="L-BFGS-B", bounds=b)
         except (ValueError, FloatingPointError):
             continue
         if np.isfinite(r.fun) and (best is None or r.fun < best.fun):
@@ -89,7 +114,7 @@ def fit_gp(t, flux, err, ell_bounds=ELL):
         return None
     amp, ell = np.exp(best.x)
     try:
-        L = linalg.cholesky(_m32(t, t, amp, ell) + np.diag(var), lower=True, check_finite=False)
+        L = linalg.cholesky(_m32(t, t, amp, ell) + noise, lower=True, check_finite=False)
     except linalg.LinAlgError:
         return None
     return dict(t=t, scale=s, amp=amp, ell=ell, L=L, alpha=linalg.cho_solve((L, True), yn, check_finite=False),
@@ -123,35 +148,58 @@ def _q(x):
     return 0.5 * float(q[2] - q[0]) if np.isfinite(q[[0, 2]]).all() else np.inf
 
 
+def _draw_grid(tm, phases, radius):
+    """Round each requested phase once and include its shift from every candidate maximum.
+
+    Build the union of these windows to avoid a dense GP across unused gaps.
+    """
+    pad = int(round(radius / DT))
+    offsets = np.rint(np.r_[0., phases] / DT).astype(int)
+    ticks = offsets[:, None] + np.arange(-pad, pad + 1)
+    grid, rows = np.unique(ticks, return_inverse=True)
+    return tm + DT * grid, rows.reshape(ticks.shape)
+
+
 def anchor(mjd, flux, err, snr=5.0):
     """MJD of the brightest point with S/N >= snr (a starting reference, not a maximum); nan if none."""
-    f, e = np.asarray(flux, float), np.asarray(err, float)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        k = (e > 0) & (f / e >= snr)
-    return float(np.asarray(mjd, float)[k][np.argmax(f[k])]) if k.any() else np.nan
+    t, f, e, valid = _observations(mjd, flux, err)
+    k = valid & (f >= snr * e)
+    return float(t[k][np.argmax(f[k])]) if k.any() else np.nan
 
 
 # ------------------------------------------------------------------ peak and declines
-def peak(mjd, flux, err, z_hel=0.0, t_ref=None, deltas=(15.0,), window=(-20.0, 50.0), ell_bounds=ELL, zp=None, n_draws=500, seed=0):
+def peak(mjd, flux, err, z_hel=0.0, t_ref=None, deltas=(15.0,), window=(-20.0, 50.0), ell_bounds=ELL, zp=None, n_draws=500, seed=0, *, flux_cov=None):
     """Time and flux of maximum and Delta m over rest-frame `deltas` days (15 -> dm15; -10 -> rise) for one band.
 
+    For correlated noise, flux_cov is the full measurement covariance in the order and squared units of flux. Its
+    diagonal replaces err and its submatrix within the rest-frame window is used in the GP.
     Returns a dict: t_max_mjd, t_max_err (observer days), peak_flux, peak_mag (if zp), dm<d> and dm<d>_err, peak_snr,
     bracketed, ok, reason ('' or ';'-joined: lt3_points_in_window, gp_fit_failed, max_at_window_edge,
-    no_snr5_within_3d_of_tmax, no_point_in_p10_p20, lt3_points_in_m10_p25, nonpositive_flux_at_<d>).  Values are the
+    no_snr5_within_3d_of_tmax, no_point_in_p10_p20, lt3_points_in_m10_p25, nonpositive_flux_at_<d>,
+    nonpositive_draws_at_<d> when the decline has no finite upper 84th percentile). Values are the
     mean-curve ones; errors are half the 16-84 % range of the draws (each draw has its own maximum within +-10 d).
     """
+    if z_hel is None or not np.isfinite(z_hel) or z_hel <= -1:
+        raise ValueError("need a finite z_hel above -1 for time dilation")
+    if n_draws < 2:
+        raise ValueError("need at least two draws to estimate peak errors")
+    deltas = np.atleast_1d(floats(deltas))
+    if deltas.ndim != 1 or not np.isfinite(deltas).all():
+        raise ValueError("deltas must be finite rest-frame days")
+    err, C = _errors(err, flux_cov)
+    mjd, flux, err, valid = _observations(mjd, flux, err)
     t_ref = anchor(mjd, flux, err) if t_ref is None else t_ref
     o = dict(t_max_mjd=np.nan, t_max_err=np.nan, peak_flux=np.nan, peak_mag=np.nan, peak_mag_err=np.nan, peak_snr=np.nan, ell=np.nan,
              ell_at_bound=False, n_fit=0, bracketed=False, ok=False, reason="", **{f"dm{d:g}": np.nan for d in deltas}, **{f"dm{d:g}_err": np.nan for d in deltas})
-    p = (np.asarray(mjd, float) - t_ref) / (1 + z_hel)
-    w = (p >= window[0]) & (p <= window[1]) & np.isfinite(flux) & (np.asarray(err) > 0)
-    t, y, e = p[w], np.asarray(flux, float)[w], np.asarray(err, float)[w]
+    p = (mjd - t_ref) / (1 + z_hel)
+    w = (p >= window[0]) & (p <= window[1]) & valid
+    t, y, e = p[w], flux[w], err[w]
     o["n_fit"] = int(w.sum())
     if not np.isfinite(t_ref):
         return o | dict(reason="no_snr5_point_for_reference")
     if w.sum() < 3:
         return o | dict(reason="lt3_points_in_window")
-    gp = fit_gp(t, y, e, ell_bounds)
+    gp = fit_gp(t, y, e, ell_bounds, flux_cov=None if C is None else C[np.ix_(w, w)])
     if gp is None:
         return o | dict(reason="gp_fit_failed")
     o.update(ell=gp["ell"], ell_at_bound=gp["ell_at_bound"])
@@ -172,21 +220,21 @@ def peak(mjd, flux, err, z_hel=0.0, t_ref=None, deltas=(15.0,), window=(-20.0, 5
             o[f"dm{dd:g}"] = -2.5 * np.log10(v / fpk)
         else:
             why.append(f"nonpositive_flux_at_{dd:g}")
-    lo, hi = min(-10.0, min(deltas) - 10), max(25.0, max(deltas) + 10)
-    tg = tm + DT * np.arange(round(lo / DT), round(hi / DT) + 1)
+    tg, rows = _draw_grid(tm, deltas, 10.)
     F = gp_draws(gp, tg, n_draws, np.random.default_rng(seed))
-    i0 = int(round((-10 - lo) / DT))
-    j = i0 + np.argmax(F[i0:i0 + int(round(20 / DT)) + 1], axis=0)
+    j = np.argmax(F[rows[0]], axis=0)
     c = np.arange(n_draws)
-    fp = F[j, c]
-    for dd in deltas:
-        fx = F[j + int(round(dd / DT)), c]
+    fp = F[rows[0, j], c]
+    for dd, indices in zip(deltas, rows[1:]):
+        fx = F[indices[j], c]
         ok = (fp > 0) & (fx > 0)
         x = np.full(n_draws, np.inf)
         x[ok] = -2.5 * np.log10(fx[ok] / fp[ok])
         o[f"dm{dd:g}_err"] = _q(x)
+        if np.isfinite(o[f"dm{dd:g}"]) and not np.isfinite(o[f"dm{dd:g}_err"]):
+            why.append(f"nonpositive_draws_at_{dd:g}")
     sd = float(np.std(fp))
-    o.update(t_max_mjd=t_ref + tm * (1 + z_hel), t_max_err=_q(tg[j]) * (1 + z_hel), peak_flux=fpk, peak_snr=fpk / sd if sd > 0 else np.inf,
+    o.update(t_max_mjd=t_ref + tm * (1 + z_hel), t_max_err=_q(tg[rows[0, j]]) * (1 + z_hel), peak_flux=fpk, peak_snr=fpk / sd if sd > 0 else np.inf,
              bracketed=bool(np.any((d >= -10) & (d <= -1)) and np.any((d >= 1) & (d <= 10))), ok=not why, reason=";".join(why))
     if zp is not None and fpk > 0:
         o.update(peak_mag=zp - 2.5 * np.log10(fpk), peak_mag_err=LN10 * sd / fpk)
@@ -201,14 +249,18 @@ def colour(blue, red, z_hel=0.0, t_ref=None, phases=(0.0, 5.0, 15.0, 20.0, 30.0)
     colour = (zp_b - zp_r) - 2.5 log10(F_b / F_r): AB only if both zero points are AB.  Each blue draw finds its own
     maximum (+-8 d); a phase with fewer than 84 % of draws positive in both bands is nan ('nonpositive_draws').
     Any number of phases, before the maximum too: SYNTHETIC, 40 repeats, the error at -12..+15 d is 1.0-1.7 times the scatter.
-    Rows with a flux or error that is not finite, or an error <= 0, are left out.  reason names the band that could not be fitted.
+    Rows with a flux or error that is not finite, or an error <= 0, are left out. Covariance uses draws jointly defined over
+    the retained phases only. With at most 20 such draws the errors are unavailable and ok is False.
     """
-    (mb, fb, eb), (mr, fr, er) = (np.asarray(v, float) for v in blue[:3]), (np.asarray(v, float) for v in red[:3])
+    if "flux_cov" in kw:
+        raise ValueError("colour assumes independent errors in two bands. A single flux_cov is ambiguous")
+    (mb, fb, eb), (mr, fr, er) = ((t[k], f[k], e[k]) for t, f, e, k in (_observations(*blue[:3]), _observations(*red[:3])))
     zb, zr = blue[3], red[3]
-    (mb, fb, eb), (mr, fr, er) = ((t[k], f[k], e[k]) for t, f, e in ((mb, fb, eb), (mr, fr, er)) for k in [np.isfinite(t) & np.isfinite(f) & np.isfinite(e) & (e > 0)])
     t_ref = anchor(mb, fb, eb) if t_ref is None else t_ref
-    pk = peak(mb, fb, eb, z_hel, t_ref, (15.0,), **kw)
-    ph = np.asarray(phases, float)
+    pk = peak(mb, fb, eb, z_hel, t_ref, (15.0,), n_draws=n_draws, seed=seed, **kw)
+    ph = np.atleast_1d(floats(phases))
+    if ph.ndim != 1 or not ph.size or not np.isfinite(ph).all():
+        raise ValueError("need one or more finite rest-frame phases")
     o = dict(peak=pk, phases=ph, colour=np.full(len(ph), np.nan), colour_err=np.full(len(ph), np.nan), cov=np.full((len(ph),) * 2, np.nan), ok=False, reason=pk["reason"])
     if not np.isfinite(pk["peak_flux"]):
         return o
@@ -221,33 +273,35 @@ def colour(blue, red, z_hel=0.0, t_ref=None, phases=(0.0, 5.0, 15.0, 20.0, 30.0)
     if gps[1] is None or np.sum((pr >= -10) & (pr <= 25)) < 3:
         return o | dict(reason="red: lt3_points_in_m10_p25 or gp_fit_failed")
     rng = np.random.default_rng(seed)
-    lo = min(ph.min(), 0.0) - 8                                   # the grid must reach the earliest phase of the earliest maximum
-    i0 = int(round((-8 - lo) / DT))                               # where the search for the maximum starts
-    tg = tm + DT * np.arange(round(lo / DT), round((max(ph.max(), 0.0) + 8) / DT) + 1)
+    tg, rows = _draw_grid(tm, ph, 8.)
     Fb, Fr = gp_draws(gps[0], tg, n_draws, rng), gp_draws(gps[1], tg, n_draws, rng)
-    j = i0 + np.argmax(Fb[i0: i0 + int(round(16 / DT)) + 1], axis=0)
+    j = np.argmax(Fb[rows[0]], axis=0)
     c = np.arange(n_draws)
     D = np.full((len(ph), n_draws), np.nan)
-    for i, p in enumerate(ph):
-        a, b = Fb[j + int(round(p / DT)), c], Fr[j + int(round(p / DT)), c]
+    for i, indices in enumerate(rows[1:]):
+        a, b = Fb[indices[j], c], Fr[indices[j], c]
         k = (a > 0) & (b > 0)
         D[i, k] = (zb - zr) - 2.5 * np.log10(a[k] / b[k])
     mb_, mr_ = gp_mean(gps[0], tm + ph), gp_mean(gps[1], tm + ph)
     good = (np.isfinite(D).mean(axis=1) >= 0.84) & (mb_ > 0) & (mr_ > 0)
     o["colour"][good] = (zb - zr) - 2.5 * np.log10(mb_[good] / mr_[good])
-    full = np.isfinite(D).all(axis=0)
-    if good.any() and full.sum() > 20:
-        C = np.atleast_2d(np.cov(D[:, full]))
-        C[~good], C[:, ~good] = np.nan, np.nan
-        o.update(cov=C, colour_err=np.sqrt(np.diag(C)))
-    return o | dict(ok=bool(pk["ok"] and good.all()), reason=";".join(filter(None, [pk["reason"], "" if good.all() else "nonpositive_draws"])))
+    why = [pk["reason"], "" if good.all() else "nonpositive_draws"]
+    if good.any():
+        full = np.isfinite(D[good]).all(axis=0)
+        if full.sum() > 20:
+            o["cov"][np.ix_(good, good)] = np.atleast_2d(np.cov(D[np.ix_(good, full)]))
+            o["colour_err"] = np.sqrt(np.diag(o["cov"]))
+        else:
+            why.append("too_few_joint_draws")
+    return o | dict(ok=not any(why), reason=";".join(filter(None, why)))
 
 
 # ------------------------------------------------------------------ second maximum (Deckers+25 method)
 def second_maximum(t, lam, flux, err, peak_lam, measure_lam, n_draws=500, seed=0, t2_window=(13.0, 35.0), f2_window=(15.0, 40.0)):
     """Time t2 and strength F2 of the red / near-infrared second maximum from a 2-D GP over all bands.
 
-    t: rest phase (d) from any reference; lam: band effective wavelength (A) per point; flux / err normalised or not.
+    t: rest phase (d) relative to an estimate of maximum within 10 days. An optimum at either edge is rejected
+    (peak_at_window_edge). lam: band effective wavelength (A) per point. Supply flux and error on a common scale.
     Deckers+25 inputs: nightly means, fractional error floors 2.5 / 3.5 / 6 % in ZTF g / r / i, phases -15..+50.
     Kernel: constant x RBF(time) x RBF(wavelength) + white noise, zero mean, maximum likelihood (3 starts).
     t2 = first + to - zero crossing of d2F/dt2 in `t2_window` after the peak of the band at peak_lam (rest days);
@@ -256,7 +310,15 @@ def second_maximum(t, lam, flux, err, peak_lam, measure_lam, n_draws=500, seed=0
     Smoothing pulls t2 early on sparse or noisy data (SYNTHETIC: -1.4 d at 1.5-d cadence and 3 % noise, ~0 when dense);
     the resampling error (~.3 d) does not include it, and agreement with Deckers (same method) does not test it.
     """
-    t, lam, y, e = (np.asarray(v, float) for v in (t, lam, flux, err))
+    for window in (t2_window, f2_window):
+        if len(window) != 2 or not np.isfinite(window).all() or window[0] >= window[1]:
+            raise ValueError("t2_window and f2_window need finite increasing endpoints")
+    t, y, e, valid = _observations(t, flux, err)
+    lam = floats(lam)
+    if lam.shape != t.shape:
+        raise ValueError("need one band wavelength per observation")
+    valid &= np.isfinite(lam) & (lam > 0)
+    t, lam, y, e = (v[valid] for v in (t, lam, y, e))
     s = np.max(y[(lam == peak_lam) & (np.abs(t) <= 15)], initial=0)
     o = dict(t2=np.nan, t2_err=np.nan, F2=np.nan, F2_err=np.nan, t_peak=np.nan, ell_t=np.nan, ok=False, reason="")
     if not s > 0:
@@ -282,15 +344,22 @@ def second_maximum(t, lam, flux, err, peak_lam, measure_lam, n_draws=500, seed=0
     c = linalg.cho_factor(K(th, Dt, Dl) + np.diag(e ** 2 + np.exp(th[3])), lower=True)
     Y = np.column_stack([y, y[:, None] + e[:, None] * np.random.default_rng(seed).standard_normal((len(y), n_draws))])
     A = linalg.cho_solve(c, Y)
-    g = np.round(np.arange(-15.0, 50.0 + 1e-9, DT), 4)
+    # Cover both windows for every candidate peak, including the integration
+    # endpoints. A fixed grid ending at +50 truncated late windows.
+    lo, hi = min(-10., t2_window[0], f2_window[0]) - 10., max(10., t2_window[1], f2_window[1]) + 10.
+    g = np.round(DT * np.arange(np.floor(lo / DT), np.ceil(hi / DT) + 1), 4)
     Kp = K(th, np.subtract.outer(g, t), np.subtract.outer(np.full(len(g), peak_lam), lam))
     dt = np.subtract.outer(g, t)
     Km = K(th, dt, np.subtract.outer(np.full(len(g), measure_lam), lam))
     m, m2 = Km @ A, (Km * (dt ** 2 / lt ** 4 - 1 / lt ** 2)) @ A
     w = (g >= -10) & (g <= 10)
     tp = g[w][np.argmax((Kp @ A)[w], axis=0)]
+    if abs(tp[0]) >= 10:
+        return o | dict(reason="peak_at_window_edge", t_peak=float(tp[0]))
     t2, F2 = np.full(n_draws + 1, np.nan), np.full(n_draws + 1, np.nan)
     for j in range(n_draws + 1):
+        if abs(tp[j]) >= 10:
+            continue
         k = (g >= tp[j] + t2_window[0]) & (g <= tp[j] + t2_window[1])
         sg = np.sign(m2[k, j])
         hit = np.flatnonzero((sg[:-1] > 0) & (sg[1:] <= 0))
@@ -298,9 +367,10 @@ def second_maximum(t, lam, flux, err, peak_lam, measure_lam, n_draws=500, seed=0
             i, a, b = hit[0], m2[k, j][hit[0]], m2[k, j][hit[0] + 1]
             t2[j] = g[k][i] + (a / (a - b) if b != a else 0.5) * DT - tp[j]
         pkv = m[(g >= tp[j] - 10) & (g <= tp[j] + 10), j].max()
-        k = (g >= tp[j] + f2_window[0]) & (g <= tp[j] + f2_window[1])
         if pkv > 0:
-            F2[j] = np.trapezoid(m[k, j] / pkv, g[k]) / (f2_window[1] - f2_window[0])
+            left, right = tp[j] + f2_window[0], tp[j] + f2_window[1]
+            nodes = np.r_[left, g[(g > left) & (g < right)], right]
+            F2[j] = np.trapezoid(np.interp(nodes, g, m[:, j]) / pkv, nodes) / (right - left)
     sd = lambda x: float(np.nanstd(x[1:], ddof=1)) if np.isfinite(x[1:]).sum() > 2 else np.nan  # noqa: E731
     return o | dict(t2=t2[0], t2_err=sd(t2), F2=F2[0], F2_err=sd(F2), t_peak=float(tp[0]), t2_defined=float(np.isfinite(t2[1:]).mean()),
                     ok=bool(np.isfinite(t2[0])), reason="" if np.isfinite(t2[0]) else "no_inflection_in_window")
@@ -308,7 +378,9 @@ def second_maximum(t, lam, flux, err, peak_lam, measure_lam, n_draws=500, seed=0
 
 def second_max_coverage(t, band, flux, err, measure_band):
     """Deckers+25 Sect. 2.2 rules on nightly points (S/N >= 3 = detection); returns '' or the failed rules."""
-    t, band, d = np.asarray(t, float), np.asarray(band).astype(str), np.asarray(flux, float) / np.asarray(err, float) >= 3
+    t, flux, err, valid = _observations(t, flux, err)
+    band = row_labels(band, len(t), "band").astype(str)
+    d = valid & (flux >= 3 * err)
     why = [r for r, bad in (("lt7_detections", d.sum() < 7), ("lt2_bands_detected", len(set(band[d])) < 2),
                             ("no_band_2_before_2_after", not any(np.sum(d & (band == b) & (t < 0)) >= 2 and np.sum(d & (band == b) & (t > 0)) >= 2 for b in set(band))),
                             ("lt4_detections_10_40", np.sum(d & (band == measure_band) & (t >= 10) & (t <= 40)) < 4)) if bad]
@@ -322,8 +394,8 @@ def tail_slope(phase, flux, err, window=(40.0, 90.0), pivot=60.0):
     Returns dict(s [mag/d], s_err, A [flux at pivot], A_err, ok, reason in n_lt6, n70_lt2, not_converged, snr_lt5).
     The slope barely sees trapping (+.0003 mag/d for 3-8 d of t_gamma): use m(+60) - m(peak) for that.
     """
-    p, f, e = (np.asarray(v, float) for v in (phase, flux, err))
-    k = (p >= window[0]) & (p <= window[1]) & (e > 0)
+    p, f, e, valid = _observations(phase, flux, err)
+    k = (p >= window[0]) & (p <= window[1]) & valid
     o = dict(s=np.nan, s_err=np.nan, A=np.nan, A_err=np.nan, n=int(k.sum()), n70=int(np.sum(k & (p >= 70))), ok=False, reason="")
     if o["n"] < 6 or o["n70"] < 2:
         return o | dict(reason="n_lt6" if o["n"] < 6 else "n70_lt2")
@@ -346,7 +418,11 @@ def pseudo_bolometric(lam, flam, lam_uv_end=None, ir_tail=True):
     """Integral of f_lambda over band nodes (trapezoid), plus an optional linear UV wedge to lam_uv_end and a
     Rayleigh-Jeans tail f lam / 3 beyond the reddest node.  lam (n,) ascending in A; flam (n, ...) dereddened f_lambda
     at the band effective wavelengths (convert magnitudes with the band's own zero point, not AB by default)."""
-    lam, flam = np.asarray(lam, float), np.asarray(flam, float)
+    lam, flam = floats(lam), floats(flam)
+    if lam.ndim != 1 or len(lam) < 2 or not np.isfinite(lam).all() or lam[0] <= 0 or np.any(np.diff(lam) <= 0):
+        raise ValueError("lam must contain at least two finite positive wavelengths in strictly increasing order")
+    if flam.ndim == 0 or flam.shape[0] != len(lam):
+        raise ValueError("first axis of flam must match lam")
     tot = np.sum(0.5 * (flam[1:] + flam[:-1]) * np.diff(lam).reshape((-1,) + (1,) * (flam.ndim - 1)), axis=0)
     if lam_uv_end is not None:
         tot = tot + 0.5 * flam[0] * max(lam[0] - lam_uv_end, 0.0)
@@ -381,7 +457,7 @@ def t_gamma(ratio, days_after_peak=60.0, t_rise=17.0):
     """
     def one(r):
         f = lambda t0: deposition(days_after_peak + t_rise, t0) / sum(_eps(t_rise)) - r  # noqa: E731
-        return optimize.brentq(f, 5.0, 150.0, xtol=1e-4) if np.isfinite(r) and r > 0 and f(5.0) < 0 < f(150.0) else np.nan
+        return optimize.brentq(f, 5.0, 150.0, xtol=1e-4) if np.isfinite(r) and r > 0 and f(5.0) <= 0 <= f(150.0) else np.nan
     return np.vectorize(one, otypes=[float])(ratio)
 
 

@@ -44,6 +44,7 @@ class Family(unittest.TestCase):
         self.assertTrue(L.REMOVE.isdisjoint({"normal", "91T", "unknown"}))
 
     def test_years(self):
+        self.assertEqual(L.years_of("SN 2020abcde"), {2020})
         cases = {"SN 2019abc": {2019}, "AT2026anrn": {2026}, "ZTF18aaqcozd": {2018}, "PS1-13ab": {2013}, "PS15bwh": {2015}, "ASASSN-14lp": {2014},
                  "iPTF13ebh": {2013}, "SNF20080514-002": {2008}, "LSQ12gdj": {2012}, "1999ac": {1999}, "DES14X3taz": {2014}, "M101": set(), "foo": set()}
         self.assertEqual({k: L.years_of(k, pivot=26) for k in cases}, cases)
@@ -55,6 +56,34 @@ class Family(unittest.TestCase):
 
 class Merge(unittest.TestCase):
     """SYNTHETIC label sets for one supernova."""
+    def test_photometric_suffix_never_vetoes_a_spectrum(self):
+        for label in ("SN II (phot)", "SN II Photometric", "SN II (PHOTOMETRIC) "):
+            m = L.merge(["SN Ia", label])
+            self.assertEqual((m["family"], m["remove"]), ("normal", False))
+            self.assertEqual([r["label"] for r in m["photometric"]], [label])
+        self.assertIsNone(L.merge(["SN Ia (phot)"])["family"])
+
+    def test_year_and_date_checks_use_distinct_information(self):
+        # A spectrum observed in 2019 does not turn an old designation into a 2019 event. With no
+        # designation year for a source, test the MJD window even within the same calendar year.
+        m = L.merge(["SN Ia", "SN II", "91bg"], names=["2019abc", "2009abc", "M101-SN"],
+                    sn_names=["SN 2019abc"], mjd=[58500., 58501., 58750.], sn_mjd=58500.)
+        self.assertEqual((m["family"], m["remove"]), ("normal", False))
+        self.assertEqual(len(m["ignored"]), 2)
+        self.assertIn("250 d apart", m["reason"])
+        self.assertIsNone(L.merge(["SN II"], mjd=[58750.], sn_mjd=58500.)["family"])
+
+    def test_scalar_and_nullable_metadata(self):
+        self.assertEqual(L.merge("SN Ia")["family"], "normal")
+        wrong_year = L.merge(["SN II"], names="SN 2009abc", sn_names="SN 2019abc")
+        self.assertIsNone(wrong_year["family"])
+        m = L.merge(["SN Ia", "SN II"], names=["2019abc", pd.NA], match=[pd.NA, " Position "],
+                    kinds=[pd.NA, "spec"], mjd=[pd.NA, pd.NA])
+        self.assertEqual(m["family"], "normal")
+        self.assertEqual(len(m["ignored"]), 1)
+        with self.assertRaises(ValueError):
+            L.merge(["SN Ia", "91bg"], names=["2019abc"])
+
     def test_subtype_wins_over_plain_and_rule_a(self):
         m = L.merge(["SN Ia", "91bg"], sources=["TNS", "ZTF DR2"], names=["2019abc", "ZTF19aaaaaaa"], sn_names=["SN 2019abc", "ZTF19aaaaaaa"])
         self.assertEqual((m["family"], m["remove"], m["conflict"], m["subtype_given"]), ("91bg", True, False, True))
@@ -102,6 +131,16 @@ class Merge(unittest.TestCase):
 
 
 class Compare(unittest.TestCase):
+    def test_missing_ids_do_not_establish_a_match(self):
+        for key in (None, float("nan"), "  "):
+            with self.assertRaisesRegex(ValueError, "missing"):
+                L.compare({key: "SN II"}, {key: "SN Ia"})
+
+    def test_duplicate_ids_cannot_be_matched_by_row_order(self):
+        a = pd.Series(["SN Ia", "SN II"], index=["same", "same"])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            L.compare(a, a.iloc[::-1])
+
     def test_missing_family_on_either_side(self):
         a = pd.Series(["91bg", pd.NA, "SN Ia", None, "SN Ia?"], dtype="string")
         b = pd.Series([None, "91T", "unclassified", pd.NA, "SN Ia"], dtype="string")

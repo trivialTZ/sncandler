@@ -39,7 +39,7 @@ import numpy as np
 import pandas as pd
 
 from . import __version__, sky
-from ._redshifts import GLADE_ZMIN, glade_spectroscopic, host_spec_mask, ned_spectroscopic
+from ._redshifts import DESI_DELTACHI2_MIN, GLADE_ZMIN, glade_spectroscopic, host_spec_mask, ned_spectroscopic, positive_flag
 
 MIN_GAP = {"default": 0.5, "www.legacysurvey.org": 1.0, "datalab.noirlab.edu": 1.0}     # seconds between calls to one host
 AT_ONCE = {"default": 4, "datalab.noirlab.edu": 3}     # calls in flight to one host from all processes (NOIRLab's pool fills up)
@@ -203,13 +203,18 @@ def fetch(url, params=None, check=None, timeout=25, tries=2, refresh=False, suff
             if not err:
                 _down.pop(host, None)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix(f".tmp{os.getpid()}")
-                tmp.write_bytes(body)
-                tmp.replace(path)
+                tmp = path.with_name(f"{path.name}.tmp{os.getpid()}.{threading.get_ident()}")
+                try:
+                    tmp.write_bytes(body)
+                    tmp.replace(path)
+                finally:
+                    tmp.unlink(missing_ok=True)
                 with open(path.parent / "INDEX.jsonl", "a") as f:
                     f.write(json.dumps({"file": path.name, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "url": full}) + "\n")
                 return body
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as e:   # HTTPException: cut off half-way
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
             err = f"{type(e).__name__}: {e}"
             ours = (isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500 and e.code != 429) or "CERTIFICATE" in str(e)
             if ours or "timed out" in str(e).lower():       # asking a stalled service again at once only doubles the wait
@@ -220,15 +225,19 @@ def fetch(url, params=None, check=None, timeout=25, tries=2, refresh=False, suff
     raise SourceDown(f"{host}: {err[:200]}")
 
 
-def _csv_check(first):
-    """The reply is a table with a column named `first`.  The name inside a sentence does not count: 'operation timed out' and
+def _csv_check(first, *others):
+    """The reply is a table with each required column.  The name inside a sentence does not count: 'operation timed out' and
     'temporarily unavailable' hold the letters of 'ra', and a message read as a header is an empty sky."""
     def f(b):
         head = b[:4000].decode("utf-8", "replace").lower()
         if "<html" in head or "<!doctype" in head or "query_status\" value=\"error" in head or "<votable" in head:
             return "error page instead of a table: " + " ".join(head.split())[-160:]
         names = next((x for x in head.splitlines() if x.strip()), "").split(",")
-        return "" if first.lower() in [c.strip().strip('"') for c in names] else f"column {first} not in the reply: {head[:120]!r}"
+        names = {c.strip().strip('"') for c in names}
+        for c in (first, *others):
+            if c.lower() not in names:
+                return f"column {c} not in the reply: {head[:120]!r}"
+        return ""
     return f
 
 
@@ -309,8 +318,11 @@ def _where(ra, dec, radius, cols=("ra", "dec")):
 def tap(service, adql, must_have, **kw):
     url = {"noirlab": "https://datalab.noirlab.edu/tap/sync", "ned": "https://ned.ipac.caltech.edu/tap/sync",
            "simbad": "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"}.get(service, service)
-    b = fetch(url, {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql}, _csv_check(must_have), suffix="csv", **kw)
-    return pd.read_csv(io.BytesIO(b), low_memory=False)
+    columns = (must_have,) if isinstance(must_have, str) else tuple(must_have)
+    b = fetch(url, {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql}, _csv_check(*columns), suffix="csv", **kw)
+    t = pd.read_csv(io.BytesIO(b), low_memory=False)
+    expected = {c.lower(): c for c in columns}
+    return t.rename(columns=lambda c: expected.get(c.strip().lower(), c))
 
 
 VIZIER = ("https://vizier.cfa.harvard.edu", "https://vizier.cds.unistra.fr", "https://vizier.nao.ac.jp")
@@ -330,6 +342,8 @@ def vizier(table, ra, dec, radius, columns=("*",), row_limit=2000, where=()):
         t = b[:3000].decode("utf-8", "replace")
         if not (t.startswith("#") and "VizieR" in t):
             return "not a VizieR table: " + " ".join(t.split())[:120]
+        if b"\n#ERROR" in b or b"not currently reachable" in b:
+            return "VizieR reported a server-side failure"
         return "" if b"\n#Table" in b else "VizieR sent no table block (server-side failure)"
     b = first_that_works(*[lambda m=m: fetch(m + "/viz-bin/asu-tsv", q, ok, suffix="tsv", tries=4 if m == VIZIER[0] else 2) for m in VIZIER])
     lines = [x for x in b.decode("utf-8", "replace").splitlines() if x.strip() and not x.startswith("#")]
@@ -370,9 +384,10 @@ def fits_table(b, columns=None):
     return pd.DataFrame(out)
 
 
-def legacy_surveys(ra, dec, radius=60.0, layers=("ls-dr10", "ls-dr9-south", "ls-dr9-north"), photo_z=False):
+def legacy_surveys(ra, dec, radius=60.0, layers=("ls-dr10", "ls-dr9-south", "ls-dr9-north"), photo_z=False, *, all_columns=False):
     """Tractor sources (nanomaggies, not dereddened).  Adds ls_id, sep, layer.  Empty where the survey has no coverage.
 
+    all_columns=True keeps every scalar column, including W3, W4 and model diagnostics.
     The viewer's ls-dr10 layer also holds the DR9 north.  The other layers are asked only if it fails to answer.
     photo_z=True also joins z_phot_l95/median/u95 and z_spec from NOIRLab for the nearest 80.  If that service fails the sources
     are still returned, without them, and attrs['down'] says so.
@@ -386,9 +401,9 @@ def legacy_surveys(ra, dec, radius=60.0, layers=("ls-dr10", "ls-dr9-south", "ls-
         return lay, fetch(f"https://www.legacysurvey.org/viewer/{lay}/cat.fits",
                           {"ralo": f"{a:.6f}", "rahi": f"{b:.6f}", "declo": f"{c:.6f}", "dechi": f"{d:.6f}"}, ok, suffix="fits")
     lay, raw = first_that_works(*[lambda y=y: ask(y) for y in layers])
-    out = fits_table(raw, set(TRACTOR)) if raw[:6] == b"SIMPLE" else pd.DataFrame()
+    out = fits_table(raw, None if all_columns else set(TRACTOR)) if raw[:6] == b"SIMPLE" else pd.DataFrame()
     if len(out):
-        out = _cone(out[out.brick_primary.astype(bool)] if "brick_primary" in out else out, ra, dec, radius)
+        out = _cone(out[positive_flag(out.brick_primary)] if "brick_primary" in out else out, ra, dec, radius)
     if len(out):
         out["ls_id"] = pd.array([(int(x) << 40) | (int(y) << 16) | int(z) for x, y, z in zip(out.release, out.brickid, out.objid)], dtype="Int64")
         out["layer"] = lay
@@ -396,7 +411,8 @@ def legacy_surveys(ra, dec, radius=60.0, layers=("ls-dr10", "ls-dr9-south", "ls-
         dr = "ls_dr10" if int(out.release.iloc[0]) >= 10000 else "ls_dr9"
         try:
             ids = ",".join(str(int(x)) for x in out.ls_id[:80])          # nearest 80: a longer list overflows the URL
-            p = tap("noirlab", f"SELECT ls_id, z_phot_l95, z_phot_median, z_phot_u95, z_spec, survey FROM {dr}.photo_z WHERE ls_id IN ({ids})", "ls_id")
+            p = tap("noirlab", f"SELECT ls_id, z_phot_l95, z_phot_median, z_phot_u95, z_spec, survey FROM {dr}.photo_z WHERE ls_id IN ({ids})",
+                    ("ls_id", "z_phot_l95", "z_phot_median", "z_phot_u95", "z_spec", "survey"))
             out = out.merge(p.astype({"ls_id": "Int64"}), on="ls_id", how="left")
         except SourceDown as e:
             warnings.warn(f"no photo-z: {e}")
@@ -417,7 +433,7 @@ def panstarrs(ra, dec, radius=60.0):
                   lambda x: "" if (not x.strip() or x[:5] == b"objID") else "not a table: " + x[:100].decode("utf-8", "replace"), suffix="csv")
         if not b.strip():
             return pd.DataFrame()
-        t = pd.read_csv(io.BytesIO(b))
+        t = pd.read_csv(io.BytesIO(b), dtype={"objID": "string"})
         if len(t) < page:
             break
     else:
@@ -476,7 +492,8 @@ def galaxy_atlas(ra, dec, radius=1800.0):
         name = low.get("galaxy") or low.get("name")
         o = pd.DataFrame({"galaxy": t[name] if name else "", "ra": t.ra.astype(float), "dec": t.dec.astype(float), "a_arcsec": col("d26") * 30,     # arcmin diameter
                           "q": col("b/a", "ba"), "pa_deg": col("pa"), "z": col("z-leda", "zleda", "z_leda", "z")})
-        o["a_arcsec"] = o.a_arcsec.fillna(col("d25-leda", "d25leda", "d25") * 30)
+        d25 = col("d25-leda", "d25leda", "d25")
+        o["a_arcsec"] = o.a_arcsec.where(o.a_arcsec > 0, d25.where(d25 > 0) * 30)
         return o
 
     def noirlab():
@@ -491,63 +508,93 @@ def galaxy_atlas(ra, dec, radius=1800.0):
     return _cone(o, ra, dec, radius) if len(o) else o
 
 
+def _glade_matches(leda, aliases, glade):
+    """Assign a GLADE+ record to at most one galaxy, by PGC, alias or an unambiguous position."""
+    by_id, by_name, matches = {}, {}, {}
+    for i, r in enumerate(leda.itertuples()):
+        if pd.notna(r.pgc) and r.pgc > 0:
+            by_id.setdefault(r.pgc, set()).add(i)
+        for name in aliases.iat[r.row].split():
+            if name.lower() not in ("nan", "none", "-", "--", "<na>"):
+                by_name.setdefault(name, set()).add(i)
+    ra, dec = leda.ra.to_numpy(float), leda.dec.to_numpy(float)
+    for r in glade.itertuples():
+        rows, priority = by_id.get(r.pgc), 0
+        if not rows:
+            rows, priority = by_name.get(str(getattr(r, "HyperLEDA", "")).strip()), 1
+        if not rows:
+            rows, priority = np.flatnonzero(sky.separation(r.ra, r.dec, ra, dec) <= 5.), 2
+        if len(rows) != 1:
+            continue
+        i = next(iter(rows))
+        pgc = leda.pgc.iat[i]
+        if pd.notna(pgc) and pgc > 0 and pd.notna(r.pgc) and r.pgc > 0 and r.pgc != pgc:
+            continue                 # proximity cannot overrule two distinct identifiers
+        matches.setdefault(i, []).append((priority, r.f_dL != 3, float(r.zhelio), float(r.ra), float(r.dec)))
+    for i, choices in matches.items():
+        best = min(choices)[:2]      # identity first, then spectra before distances
+        rows = {r[2:] for r in choices if r[:2] == best}
+        if len(rows) == 1:          # disagreeing entries have no distinguished first row
+            leda.loc[i, ["z", "z_ra", "z_dec"]] = rows.pop()
+            leda.loc[i, ["z_kind", "z_src"]] = "distance" if best[1] else "spec", "GLADE+"
+
+
 def nearby_galaxies(ra, dec, radius=1800.0):
     """Catalogued galaxies with isophotal sizes, all sky: HyperLEDA (VizieR VII/237), with a heliocentric redshift from GLADE+
     (VII/291, spectroscopic) or else 2MRS (J/ApJS/199/26, K < 11.75) or else GLADE+ (computed from a distance).  GLADE+ values
     below GLADE_ZMIN are not used (see vizier_redshifts).
 
     Columns: name, pgc, ra, dec, a_arcsec (D25 / 2, B = 25 mag/arcsec^2), q (b/a), pa_deg (north through east; NaN if unknown),
-    z, z_kind ('spec', 'distance', '' = none), z_src, sep.  Rows without a D25 are dropped.  attrs['down'] lists redshift tables that
+    z, z_kind ('spec', 'distance', '' = none), z_src, z_ra, z_dec (original redshift position), sep.
+    Rows without a D25 are dropped.  attrs['down'] lists redshift tables that
     failed (the sizes are still returned); SourceDown if HyperLEDA fails.  HyperLEDA reaches B of about 18: complete for the
     hosts of nearby transients, not for dwarfs.  Three requests to VizieR.
     """
     t = vizier("VII/237", ra, dec, radius, ("PGC", "OType", "logD25", "logR25", "PA", "ANames"), row_limit=5000)
-    cols = ["name", "pgc", "ra", "dec", "a_arcsec", "q", "pa_deg", "z", "z_kind", "z_src", "sep"]
+    cols = ["name", "pgc", "ra", "dec", "a_arcsec", "q", "pa_deg", "z", "z_kind", "z_src", "z_ra", "z_dec", "sep"]
     if not len(t) or "logD25" not in t:
         return pd.DataFrame(columns=cols)
     d25 = pd.to_numeric(t.logD25, errors="coerce")
-    o = pd.DataFrame({"name": t.ANames.astype(str).str.split().str[0].fillna("") if "ANames" in t else "", "pgc": pd.to_numeric(t.PGC, errors="coerce"),
+    aliases = t.get("ANames", pd.Series("", index=t.index)).astype("string").fillna("")
+    o = pd.DataFrame({"name": aliases.str.split().str[0].astype("string").fillna(""), "pgc": pd.to_numeric(t.PGC, errors="coerce"),
                       "ra": t.ra.astype(float), "dec": t.dec.astype(float), "a_arcsec": 3.0 * 10 ** d25,       # log of D25 in 0.1 arcmin
                       "q": 10 ** -pd.to_numeric(t.logR25, errors="coerce").fillna(0.0), "pa_deg": pd.to_numeric(t.PA, errors="coerce")})
     o["row"] = np.arange(len(o))
     o = o[d25.notna().to_numpy()].reset_index(drop=True)
-    o.loc[o.name.isin(["", "nan"]), "name"] = "PGC" + o.pgc.astype("Int64").astype(str)
+    o.loc[o.name.isin(["", "nan", "-", "--"]) & o.pgc.gt(0), "name"] = "PGC" + o.pgc.astype("Int64").astype(str)
     o["z"], o["z_kind"], o["z_src"], down = np.nan, "", "", []
+    o["z_ra"], o["z_dec"] = np.nan, np.nan
     try:
         g = vizier("VII/291/gladep", ra, dec, radius, ("PGC", "HyperLEDA", "zhelio", "f_dL"), row_limit=5000, where=(("f_dL", ">1"),))
     except SourceDown as e:
         g, down = pd.DataFrame(), down + [f"GLADE+: {e}"]
     if len(o) and len(g) and {"zhelio", "f_dL"} <= set(g):
         g = g.assign(f_dL=pd.to_numeric(g.f_dL, errors="coerce"), zhelio=pd.to_numeric(g.zhelio, errors="coerce"))
-        g = g[g.f_dL.isin([2, 3]) & g.zhelio.ge(GLADE_ZMIN)]
+        g = g[g.f_dL.isin([2, 3]) & np.isfinite(g.zhelio) & g.zhelio.ge(GLADE_ZMIN)]
         led = pd.to_numeric(g.HyperLEDA, errors="coerce") if "HyperLEDA" in g else np.nan       # the PGC number for galaxies without a common name
         g = g.assign(pgc=pd.to_numeric(g.PGC, errors="coerce").fillna(led) if "PGC" in g else led).reset_index(drop=True)
-        names = {n: k for k, n in enumerate(g.HyperLEDA.astype(str).str.strip())} if "HyperLEDA" in g else {}
-        for i, r in o.iterrows():          # by PGC number, else by any of HyperLEDA's names, else by position
-            m = g.index[g.pgc == r.pgc]
-            if not len(m):
-                m = [names[n] for n in str(t.ANames.iat[int(r["row"])]).split() if n in names][:1] if "ANames" in t else []
-            if not len(m):
-                s = sky.separation(r.ra, r.dec, g.ra.to_numpy(float), g.dec.to_numpy(float))
-                m = g.index[s <= 5.0]
-            if len(m):
-                o.loc[i, ["z", "z_kind", "z_src"]] = float(g.zhelio[m[0]]), "spec" if g.f_dL[m[0]] == 3 else "distance", "GLADE+"
+        _glade_matches(o, aliases, g)
     if len(o) and (o.z_kind != "spec").any():
         try:
             m2 = vizier("J/ApJS/199/26/table3", ra, dec, radius, ("cz",), row_limit=5000)
         except SourceDown as e:
             m2, down = pd.DataFrame(), down + [f"2MRS: {e}"]
         if len(m2) and "cz" in m2:      # 2MASS centres a merging pair between its nuclei: give each entry to the galaxy whose core holds it
-            m2 = m2[pd.to_numeric(m2.cz, errors="coerce").notna()]
+            m2 = m2[np.isfinite(pd.to_numeric(m2.cz, errors="coerce"))]
             core = np.maximum(6.0, 0.25 * o.a_arcsec.to_numpy(float))
             got = {}
             for r in m2.itertuples():
                 u = sky.separation(r.ra, r.dec, o.ra.to_numpy(float), o.dec.to_numpy(float)) / core
+                u = np.where(np.isfinite(u), u, np.inf)
                 i = int(np.argmin(u))
-                if u[i] <= 1 and o.z_kind.iat[i] != "spec" and u[i] < got.get(i, (np.inf,))[0]:
-                    got[i] = (u[i], float(r.cz) / sky.C_KMS)
-            for i, (_, zz) in got.items():
-                o.iloc[i, [o.columns.get_loc(c) for c in ("z", "z_kind", "z_src")]] = zz, "spec", "2MRS"
+                if u[i] <= 1 and o.z_kind.iat[i] != "spec" and np.isclose(u, u[i], rtol=0, atol=1e-10).sum() == 1:
+                    got.setdefault(i, []).append((u[i], float(r.cz) / sky.C_KMS, float(r.ra), float(r.dec)))
+            for i, rows in got.items():
+                best = min(rows)[0]
+                closest = {r[1:] for r in rows if abs(r[0] - best) <= 1e-10}
+                if len(closest) == 1:
+                    o.loc[i, ["z", "z_ra", "z_dec"]] = closest.pop()
+                    o.loc[i, ["z_kind", "z_src"]] = "spec", "2MRS"
     o = _cone(o[cols[:-1]], ra, dec, radius)
     o.attrs["down"] = down
     return o
@@ -556,12 +603,16 @@ def nearby_galaxies(ra, dec, radius=1800.0):
 # ------------------------------------------------------------------ redshifts
 def sdss_redshifts(ra, dec, radius=60.0):
     """SDSS DR17 spectra with ZWARNING = 0: ra, dec, z, z_err, class.  Heliocentric."""
+    def check(raw):
+        if not raw.startswith(b"#Table"):
+            return "not a table: " + raw[:100].decode("utf-8", "replace")
+        header = b"\n".join(line for line in raw[:4000].splitlines() if not line.startswith(b"#"))
+        return _csv_check("ra", "dec", "z")(header)
+
     sql = f"SELECT ra, dec, z, zErr AS z_err, class FROM SpecObj WHERE {_where(ra, dec, radius)} AND zWarning = 0 AND class <> 'STAR'"
-    raw = fetch("https://skyserver.sdss.org/dr17/SkyServerWS/SearchTools/SqlSearch", {"format": "csv", "cmd": sql},
-                lambda x: "" if x[:6] == b"#Table" else "not a table: " + x[:100].decode("utf-8", "replace"), suffix="csv")
+    raw = fetch("https://skyserver.sdss.org/dr17/SkyServerWS/SearchTools/SqlSearch", {"format": "csv", "cmd": sql}, check, suffix="csv")
     t = pd.read_csv(io.BytesIO(raw), comment="#")
-    if not {"ra", "dec", "z"} <= set(t.columns):
-        return pd.DataFrame(columns=["ra", "dec", "z", "z_err", "class", "sep"])
+    t.columns = t.columns.str.strip().str.lower()
     return _cone(t, ra, dec, radius)
 
 
@@ -569,7 +620,7 @@ def desi_redshifts(ra, dec, radius=60.0):
     """DESI DR1 primary spectra, ZWARN = 0, galaxies and quasars, DELTACHI2 > 40.  Heliocentric (redrock z)."""
     t = tap("noirlab", "SELECT mean_fiber_ra AS ra, mean_fiber_dec AS dec, z, zerr AS z_err, spectype FROM desi_dr1.zpix WHERE "
             + _where(ra, dec, radius, ("mean_fiber_ra", "mean_fiber_dec")) + " AND zwarn = 0 AND zcat_primary = 't' "
-            "AND spectype <> 'STAR' AND deltachi2 > 40", "ra")
+            f"AND spectype <> 'STAR' AND deltachi2 > {DESI_DELTACHI2_MIN}", ("ra", "dec", "z"))
     return _cone(t, ra, dec, radius)
 
 
@@ -583,7 +634,8 @@ def ned_redshifts(ra, dec, radius=60.0):
     not a galaxy.
     """
     t = tap("ned", "SELECT prefname, prefphytype, ra, dec, z, zunc, zflag, z_bibcode FROM NEDTAP.objdir WHERE z IS NOT NULL AND "
-            f"CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {_ra(ra)}, {dec:.6f}, {radius / 3600:.6f})) = 1", "prefname")
+            f"CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {_ra(ra)}, {dec:.6f}, {radius / 3600:.6f})) = 1",
+            ("prefname", "prefphytype", "ra", "dec", "z", "zflag"))
     t = t[t.prefphytype.astype(str).str.strip().isin(["G", "QSO", "AGN"])]
     t = t.rename(columns={"prefname": "name", "zunc": "z_err", "z_bibcode": "bibcode"})
     t["is_spec"] = ned_spectroscopic(t.zflag) if "zflag" in t else False
@@ -690,15 +742,19 @@ def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=
     one gathering serves decide_tables at each.  Rows of tables['ls'] carry `fetched`: 'cone' around the transient, or 'atlas' /
     'leda' around the centre of a big galaxy whose centre lies outside the cone (its knots cannot be folded back otherwise).
     'ls_centres' lists those circles as (ra, dec, radius, tag, answered); one that failed is in problems as 'ls_centre'.
+    'down' keeps the failed archive names so an offline replay can distinguish missing coverage from an empty field.
+    'z_err' keeps the transient's redshift uncertainty for offline replay.
     extras: where Legacy Surveys has no source, or a gap at the transient (hosts.image_gap), ask Gaia DR3 ('gaia': proper motions and
     parallaxes mark the stars); where Pan-STARRS1 has none either, ask the NOIRLab Source Catalog DR2 ('nsc') and the 2MASS
     extended-source catalogue ('xsc').  'radii' holds the search radii covered.  find_host(nearby=False) leaves the extras out, as the
     original rule did.
     """
     from . import hosts as H
+    ra, dec = H._position(ra, dec)
     rules = rules or (H.NEARBY if nearby else H.RULES)
     z, *z_also = zs = [H.known_z(x) for x in (z, *z_also)]
     T, bad = surroundings(ra, dec, z, photo_z=photo_z, verbose=verbose, z_also=z_also)
+    T["z_err"] = z_err
     if _rows(T["ls"]):
         T["ls"] = T["ls"].assign(fetched="cone")
     big = H.isophote_vote(ra, dec, T["sga"]) if T["sga"] is not None else None
@@ -717,7 +773,10 @@ def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=
             T["leda"], bad["leda"] = None, str(e)
     T["radii"] = {k: max(radii(x)[k] for x in zs) for k in ("images", "atlas", "spectra", "leda")}
     r_img, T["ls_centres"] = T["radii"]["images"], []
-    for cra, cdec, rad, tag in centres if T["ls"] is not None else []:
+    for cra, cdec, rad, tag in centres:
+        if T["ls"] is None:
+            T["ls_centres"].append((cra, cdec, rad, tag, False))
+            continue
         have = [(ra, dec, r_img)] + [c[:3] for c in T["ls_centres"] if c[4]]         # circles asked, not the farthest row: that one may lie elsewhere
         ok = any(sky.separation(cra, cdec, x, y) + rad <= r for x, y, r in have)
         if not ok:
@@ -730,6 +789,7 @@ def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=
                 bad["ls_centre"] = " | ".join(filter(None, [bad.get("ls_centre"), f"{cra:.5f} {cdec:+.5f}: {e}"]))
         T["ls_centres"].append((cra, cdec, rad, tag, ok))
     if not extras:
+        T["down"] = sorted(bad)
         return T, bad
     gap = not _rows(T["ls"])
     if not gap:
@@ -746,10 +806,11 @@ def gather(ra, dec, z=np.nan, z_err=np.nan, photo_z=True, verbose=False, nearby=
                 T[k] = f()
             except SourceDown as e:
                 T[k], bad[k] = None, str(e)
+    T["down"] = sorted(bad)
     return T, bad
 
 
-def _review_centre(d, tables, spec, rules):
+def _review_stars(d, tables):
     """Check the selected centre across catalogues, even for a blended or extended candidate."""
     h = d.host
     if h is None:
@@ -766,7 +827,7 @@ def _review_centre(d, tables, spec, rules):
             continue
         t = nearby(t, 1.)
         if key == "gaia":
-            pm, plx = t.pm_snr, t.plx_snr
+            pm, plx = t.pm_snr.astype(float), t.plx_snr.astype(float)
         elif {"pmra", "pmdec", "parallax", "pmra_ivar", "pmdec_ivar", "parallax_ivar"} <= set(t):
             def significance(col):
                 return t[col].astype(float) * np.sqrt(t[col + "_ivar"].astype(float).clip(lower=0))
@@ -777,31 +838,34 @@ def _review_centre(d, tables, spec, rules):
             d.require_review("stellar_overlap", f"significant motion or parallax within 1 arcsec of centre ({key})")
             break
 
-    if not len(spec.t):
-        return
-    t = nearby(spec.t, max(5., rules.spec_arcsec))
-    t = t[np.isfinite(t.z)].sort_values("offset_arcsec")
-    core = t[t.offset_arcsec <= rules.spec_arcsec]
-    if not np.isfinite(h.zspec):
-        d.nearby_spectra = [f"{r.src} z={r.z:.7g} at {r.offset_arcsec:.2f} arcsec" for r in t.itertuples()]
-    if spec.discordant(core, rules):
-        details = ", ".join(f"{r.src} {r.z:.7g}" for r in core.itertuples())
-        d.require_review("discordant_spectra", f"conflicting central redshifts ({details})")
 
-
-def decide_tables(ra, dec, z, T, z_err=np.nan, extra_votes=(), nearby=True, **kw):
+def decide_tables(ra, dec, z, T, z_err=None, extra_votes=(), nearby=True, **kw):
     """The host decision from replies gather collected: offline and fast.  Returns a HostDecision.
 
     The tables are first cut to the search radii find_host uses at this z, so replies gathered for several trial redshifts (gather's
     z_also) give at each the answer of a fresh find_host.  Tables made elsewhere (no 'radii' entry) are used as they are.
+    Uses the uncertainty saved by gather unless a new z_err is supplied. Pass np.nan to request the default tolerance.
+    Excluding NEDLVS, GLADE or LEDA removes that catalogue's redshift evidence too. Other compilations may share its inputs.
     """
     from . import hosts as H
+    ra, dec = H._position(ra, dec)
     rules = kw.pop("rules", H.NEARBY if nearby else H.RULES)
     z = H.known_z(z)
     near = bool(nearby and H.is_nearby(z, rules))
     R = radii(z)
     T = dict(T)
-    centres = [c for c in T.get("ls_centres", ()) if c[3] == "atlas" or near]
+    if isinstance(z_err, dict):        # documented shorthand: decide_tables(ra, dec, z, *gather(...))
+        T["down"], z_err = sorted(z_err), None
+    if z_err is None:
+        z_err = T.get("z_err", np.nan)
+    exclude = kw["exclude"] = set(kw.get("exclude", ()))
+    omitted = {key for key, voter in (("ned", "NEDLVS"), ("glade", "GLADE"), ("sga", "SGA"), ("leda", "LEDA")) if voter in exclude}
+    for key in omitted:
+        T.pop(key, None)
+    tags = {"atlas"} if "sga" not in omitted else set()
+    if near and "leda" not in omitted:
+        tags.add("leda")
+    centres = [c for c in T.get("ls_centres", ()) if c[3] in tags]
     if isinstance(T.get("radii"), dict):        # gathered, perhaps for several redshifts: keep what a search at this z would have found
         def cut(t, rad):
             return t[sky.separation(ra, dec, t.ra.to_numpy(float), t.dec.to_numpy(float)) <= rad + 1e-6] if _rows(t) else t
@@ -814,7 +878,7 @@ def decide_tables(ra, dec, z, T, z_err=np.nan, extra_votes=(), nearby=True, **kw
             inside = sky.separation(ra, dec, ls.ra.to_numpy(float), ls.dec.to_numpy(float)) <= R["images"] + 1e-6
             for c in centres:       # a centre inside the wider cone of another trial redshift: a search at this z would have fetched it
                 inside |= sky.separation(c[0], c[1], ls.ra.to_numpy(float), ls.dec.to_numpy(float)) <= c[2] + 1e-6
-            T["ls"] = ls[((f == "cone") & inside) | (f == "atlas") | ((f == "leda") & near)]
+            T["ls"] = ls[((f == "cone") & inside) | np.isin(f, list(tags))]
     more = rules.extras              # the original rule knew no Gaia test and no fallback catalogues
     cands, votes, tried = [], list(extra_votes), {v.family for v in extra_votes}
     big = H.isophote_vote(ra, dec, T["sga"]) if T.get("sga") is not None else None
@@ -830,7 +894,7 @@ def decide_tables(ra, dec, z, T, z_err=np.nan, extra_votes=(), nearby=True, **kw
     for key, src in (("desi", "DESI"), ("sdss", "SDSS"), ("glade", "GLADE"), ("ned", "NED")):
         t = T.get(key)
         if t is not None and len(t):
-            t = t[host_spec_mask(t, default=key in ("desi", "sdss"))]
+            t = t[host_spec_mask(t.assign(src=src), default=key in ("desi", "sdss"))]
             rows.append(pd.DataFrame({"ra": t.ra, "dec": t.dec, "z": t.z, "src": src, "rank": SPEC_RANK[src],
                                       "spectype": t.get("spectype", t.get("class")), "pedigree": t.get("pedigree", "independent")}))
     spec = H.SpecZ(pd.concat(rows, ignore_index=True) if rows else None)
@@ -845,7 +909,7 @@ def decide_tables(ra, dec, z, T, z_err=np.nan, extra_votes=(), nearby=True, **kw
     for key, name in (("glade", "GLADE"), ("ned", "NEDLVS")):
         if T.get(key) is not None:
             tried.add("CAT")
-            s = H.redshift_vote(ra, dec, z, T[key], voter=name)
+            s = H.redshift_vote(ra, dec, z, T[key], voter=name, rules=rules)
             if s:
                 votes.append(s)
     if not near:
@@ -858,7 +922,18 @@ def decide_tables(ra, dec, z, T, z_err=np.nan, extra_votes=(), nearby=True, **kw
     if rules.calibrated:
         if not all(c[4] for c in centres):
             decision.require_review("centre_not_fetched", "Legacy Surveys did not answer around the centre of a large galaxy")
-        _review_centre(decision, T, spec, rules)
+        _review_stars(decision, T)
+    missing = set(T.get("down", ())) - {"photo_z"} - omitted    # photo-z affects which candidate, not whether there is one
+    if "leda" not in tags:
+        missing -= {"leda", "leda_z"}
+    if not more:
+        missing -= {"gaia", "nsc", "xsc"}
+    if T.get("ls_centres") and all(c[4] for c in centres):
+        missing.discard("ls_centre")
+    if missing and decision.host is None:
+        decision.status = decision.klass = "incomplete"
+        decision.p_host = decision.p_none = np.nan
+        decision.reasons.append(("incomplete archive coverage: " + ", ".join(sorted(missing)), 0.))
     return decision
 
 
@@ -867,6 +942,7 @@ def find_host(ra, dec, z=np.nan, z_err=np.nan, extra_votes=(), photo_z=True, ver
 
     Returns (HostDecision, problems, tables).  problems lists the archives that did not answer.
     z: heliocentric; negative for the nearest galaxies.  nan, None or a sentinel such as -9 or -99 is no redshift.
+    z_cmb: optional redshift for physical separation and mass proxy. Both use z as an approximation if omitted.
     refresh=True asks for fresh catalogue replies, including from the parallel position queries.
     nearby: below hosts.NEARBY.near_zmax (z = .03) also ask HyperLEDA, GLADE+ and 2MRS for catalogued galaxies with D25 sizes and
     redshifts (table 'leda') and let them review the answer (hosts.decide_nearby); at any z a host named by galaxy catalogues
@@ -877,12 +953,7 @@ def find_host(ra, dec, z=np.nan, z_err=np.nan, extra_votes=(), photo_z=True, ver
     rules = kw.pop("rules", H.NEARBY if nearby else H.RULES)
     with _refreshing(refresh):
         T, bad = gather(ra, dec, z, z_err, photo_z=photo_z, verbose=verbose, nearby=nearby, rules=rules, extras=rules.extras)
-    decision = decide_tables(ra, dec, z, T, z_err, extra_votes, nearby=nearby, rules=rules, **kw)
-    missing = set(bad) - {"photo_z"}            # a photo-z can change which galaxy is named, not whether there is one
-    if missing and decision.host is None:
-        decision.status = decision.klass = "incomplete"
-        decision.p_host = decision.p_none = np.nan
-        decision.reasons.append(("incomplete archive coverage: " + ", ".join(sorted(missing)), 0.))
+    decision = decide_tables(ra, dec, z, dict(T, down=sorted(bad)), z_err, extra_votes, nearby=nearby, rules=rules, **kw)
     return decision, bad, T
 
 
@@ -890,6 +961,9 @@ def _find_one(args):
     r, kw = args
     t0 = time.time()
     o = {k: r.get(k) for k in ("name", "ra", "dec", "z", "z_err")}
+    if "_z_cmb" in r:
+        o["_z_cmb"] = r["_z_cmb"]
+        kw = dict(kw, z_cmb=r["_z_cmb"])
     try:
         if not all(np.isfinite(_num(r[k])) for k in ("ra", "dec")):
             raise ValueError("finite ra and dec required")
@@ -911,7 +985,7 @@ def _num(x):
     return x if np.isfinite(x) else np.nan
 
 
-RULES_REVISION = 4       # raise it with every change of the host rules or of what is fetched: rows saved under another number are decided again
+RULES_REVISION = 5       # raise it with every change of the host rules or of what is fetched: rows saved under another number are decided again
 
 
 def _batch_signature(options):
@@ -935,7 +1009,7 @@ def _batch_signature(options):
 
 
 def _host_key(row):
-    return (str(row["name"]), *(_plain(_num(row.get(k))) for k in ("ra", "dec", "z", "z_err")))
+    return (str(row["name"]), *(_plain(_num(row.get(k))) for k in ("ra", "dec", "z", "z_err", "_z_cmb")))
 
 
 def _host_results(parts, signature):
@@ -963,17 +1037,21 @@ def _host_results(parts, signature):
     return last
 
 
-def find_hosts(table, out, workers=1, retry_down=True, verbose=True, **kw):
+def find_hosts(table, out, workers=1, retry_down=True, verbose=True, *, z_cmb_column=None, **kw):
     """find_host for a list of transients, one row each in the csv `out`; resumable.
 
     table: DataFrame or csv path with name, ra, dec (degrees) and optional z, z_err (heliocentric). Each finished transient is
     appended at once to <out>.parts.jsonl. Reuse requires matching name, ra, dec, z, z_err, options and package version.
+    Set z_cmb_column to the name of a distance-redshift column to use it per row, including in the cache key.
+    Missing entries then give no physical separation or mass proxy. By default extra columns, even one named z_cmb,
+    are copied only and find_host uses z as an approximation unless given a scalar z_cmb.
     Identical inputs share a lookup. The CSV preserves every input row in order, including duplicate names.
     With retry_down, rows whose `down` column names a failed archive (or 'error') are asked again. refresh=True also
     bypasses the reply cache. Old records without option metadata or from an older RULES_REVISION are recomputed. Columns: name, ra,
     dec, z, z_err, HostDecision.row() (host_class, p_host, p_other, p_none, host and runner-up ...), down, problems, secs (seconds for
     that transient) and last every other column of the input, unchanged (text, if table is a file; 'in_' before a name that is taken).
-    workers > 1 runs several transients at once. kw goes to find_host (nearby, photo_z, rules ...).
+    workers > 1 starts spawned processes. Guard script calls with if __name__ == "__main__".
+    kw goes to find_host (nearby, photo_z, rules ...).
     """
     from pathlib import Path
     from . import hosts as H
@@ -987,13 +1065,21 @@ def find_hosts(table, out, workers=1, retry_down=True, verbose=True, **kw):
     for col in ("ra", "dec", "z", "z_err"):
         if col in T:
             T[col] = T[col].map(_num)
-    rows = T.to_dict("records")
+    rows = T[[k for k in ("name", "ra", "dec", "z", "z_err") if k in T]].to_dict("records")
+    if z_cmb_column is not None:
+        if z_cmb_column not in T or "z_cmb" in kw:
+            raise ValueError("z_cmb_column must name an input column and cannot be combined with z_cmb")
+        for row, value in zip(rows, T[z_cmb_column]):
+            row["_z_cmb"] = _num(value)
     keys = [_host_key(r) for r in rows]
     unique = dict(zip(keys, rows))
     options = {k: v for k, v in kw.items() if k != "refresh"}
+    if z_cmb_column is not None:
+        options["z_cmb_column"] = z_cmb_column
     options.setdefault("rules", H.NEARBY if kw.get("nearby", True) else H.RULES)
     signature = _batch_signature(options)
     out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
     parts = out.with_name(out.name + ".parts.jsonl")
     last = _host_results(parts, signature)
     todo = [r for key, r in unique.items() if kw.get("refresh") or key not in last or (retry_down and last[key]["down"])]
@@ -1002,14 +1088,14 @@ def find_hosts(table, out, workers=1, retry_down=True, verbose=True, **kw):
     if todo:
         jobs = [(r, kw) for r in todo]
         if workers > 1:
-            from multiprocessing import Pool
-            with Pool(workers) as p:
+            from multiprocessing import get_context
+            with get_context("spawn").Pool(workers) as p:
                 _collect(p.imap(_find_one, jobs, chunksize=1), parts, last, verbose, len(todo), signature)
         else:
             _collect(map(_find_one, jobs), parts, last, verbose, len(todo), signature)
     # Mixed integer IDs and missing rows otherwise pass through float64 before CSV output.
     records = [last[k] for k in keys]
-    res = pd.DataFrame(records) if rows else T.copy()
+    res = pd.DataFrame(records).drop(columns="_z_cmb", errors="ignore") if rows else T.copy()
     for col in ("host_source_id", "alt_source_id"):
         if col in res:
             res[col] = pd.array([r.get(col) for r in records], dtype="string")
@@ -1018,7 +1104,7 @@ def find_hosts(table, out, workers=1, retry_down=True, verbose=True, **kw):
             new = col
             while new in res:
                 new = f"in_{new}"
-            res[new] = T[col].to_numpy()
+            res[new] = T[col].array       # nullable integer IDs must not cross float64
     res.to_csv(out, index=False)
     return res
 

@@ -67,6 +67,8 @@ class TestMoments(unittest.TestCase):
         b=slope_moments(F,self.Y,self.err,w,[0],group=self.g)
         self.assertFalse(b.ok.any())
         self.assertTrue(np.isnan(b.mean).all() and np.isnan(b.spread).all())
+        same=slope_moments(self.F,self.Y,self.err,self.w,[0],group=np.zeros(20),zero_is_missing=False)
+        self.assertFalse(same.ok.any())
     def test_weighted(self):
         fixed=weighted_fits(self.F,self.Y,self.w)
         varied=weighted_fits(self.F,np.stack([self.Y,-self.Y,2*self.Y]),self.w)
@@ -75,9 +77,23 @@ class TestMoments(unittest.TestCase):
             s=np.sqrt(w[:,None])
             np.testing.assert_allclose(v,np.linalg.lstsq(s*self.F,s*self.Y,rcond=None)[0],atol=1.e-12)
         with self.assertRaises(ValueError):weighted_fits(self.F,self.Y,-self.w)
+
+    def test_design_units(self):
+        units=np.array([1.,1.e9,1.e-8,1.])
+        ref=weighted_fits(self.F,self.Y,self.w)
+        res=weighted_fits(self.F*units,self.Y,self.w)
+        np.testing.assert_allclose(res*units[:,None],ref,atol=1.e-11)
+        a=slope_moments(self.F,self.Y,self.err,self.w,[1,2],group=self.g)
+        b=slope_moments(self.F*units,self.Y,self.err,self.w,[1,2],group=self.g)
+        self.assertTrue(b.ok.all())
+        np.testing.assert_allclose(b.mean*units[1:3,None],a.mean,atol=1.e-11)
+        np.testing.assert_allclose(b.spread*units[1:3,None,None],a.spread,atol=1.e-11)
+
     def test_invalid(self):
         F,y,v,w=self.F,self.Y,self.err,self.w
-        for x in [[F,y,v,-w,[0]],[F,y,v[:,:2],w,[1]],[F,y,v,w,[4]],[F,y,np.nan*v,w,[3]]]:
+        bad=v.copy()
+        bad[0,0,1]=bad[0,1,0]=.15  # .15² > .2 × .06
+        for x in [[F,y,v,-w,[0]],[F,y,v[:,:2],w,[1]],[F,y,v,w,[4]],[F,y,np.nan*v,w,[3]],[F,y,bad,w,[0]]]:
             with self.assertRaises(ValueError):slope_moments(*x)
 
 if __name__=='__main__':unittest.main()

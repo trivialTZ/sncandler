@@ -34,15 +34,17 @@ Find what you want to do; the second column is what to call. Every module's docs
 |---|---|---|
 | Everything public on one supernova | `dossier.build`, `run_list`, `sncandler sn` | Says for every archive whether it answered |
 | To read a light curve | `lightcurves.read_*`, `good_rows` | SNANA (text and FITS), ZTF DR2, ZTF and ATLAS forced photometry; one table format in flux; bad rows are counted |
-| To clean forced photometry and fit SALT | `lightcurves.clean_ztf_forced`, `fit_salt` | Baseline, error scaling, full covariance of mB, x1 and c; `quality` says whether the fit can be used |
+| To clean forced photometry and fit SALT | `lightcurves.clean_ztf_forced`, `flux_covariance`, `fit_salt` | Shared baseline errors and the covariance of mB, x1 and c. Inspect `quality`, `chi2_prob` and phase coverage |
 | Peak, Δm15, second maximum, tail | `lcparams` | No light-curve model |
 | Photometry on public ZTF images | `ztfimg.light_curve`, `centroid`, `recover`, `bias_table` | Plants fake supernovae to measure its own bias; select rows with `usable` |
 | Line velocities and widths, stacks | `snspec` | Si II with calibrated errors, and nan where it cannot be trusted; Na I D; synthetic magnitudes |
 | Extinction laws and colour distributions | `dustlaw.band_extinction`, `one_law`, `fit_core_tail`, `fit_joint_core_tail` | Always names the law and the scale of an R_V |
 | One label from many classifications | `labels.family`, `merge`, `compare` | Shows where sources disagree, and which labels it could not read |
-| To find the same supernova in several surveys | `samples.merge_supernovae` | By name, position, redshift and date |
+| To find the same supernova in several surveys | `samples.merge_supernovae`, `validation_groups`, `host_folds` | Review conflicts first. Link physical SNe and hosts before splitting |
 
 ## Statistics
+
+Internal helpers `_arrays` and `_covariance` handle masked measurements, short arrays and checks on measurement covariances. Install the package as a whole.
 
 | You want | Use | Good to know |
 |---|---|---|

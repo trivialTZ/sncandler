@@ -123,6 +123,19 @@ class _Env:
 
 
 class SyntheticBasis(unittest.TestCase):
+    def test_agn_halpha_limit_is_not_an_sfr_measurement(self):
+        with tempfile.TemporaryDirectory() as d, _Env(synthetic_basis(Path(d) / "synthetic_grid.npz")):
+            t, _ = ssp_spectrum(sn=60., seed=3, lines=dict(Halpha=70., NII6584=100., Hbeta=14., OIII5007=100.))
+            m = HS.measure(t, z=.05, z_cmb=.05, ebv_mw=0., method="nnls", populations=False, n_draws=0)
+        self.assertEqual(m.at[0, "class"], "AGN")
+        self.assertTrue(np.isnan(m.at[0, "log_sfr_ha_ap"]))
+        self.assertTrue(np.isfinite(m.at[0, "log_sfr_ha_ap_upper"]))
+        self.assertEqual(m.at[0, "log_sfr_ha_ap_limit_kind"], "agn_halpha")
+        self.assertIn("agn_halpha", [f["code"] for f in m.at[0, "flags"]])
+        best = HS.combine(m)
+        self.assertNotIn("log_sfr_ha_ap", best.quantity.tolist())
+        self.assertIn("ew_ha", best.quantity.tolist())
+
     def test_fit_and_lines_on_a_synthetic_grid(self):
         with tempfile.TemporaryDirectory() as d, _Env(synthetic_basis(Path(d) / "synthetic_grid.npz")):
             self.assertEqual(H._basis()[1].shape[1], 52)
@@ -226,6 +239,32 @@ class LineGaps(unittest.TestCase):
     """What measure says when a line is not observed or not detected (method 'local': no template grid needed)."""
     kw = dict(ebv_mw=0.0, method="local", populations=False)
 
+    def test_sfr_inherits_bad_balmer_flags_and_requires_calibrated_flux(self):
+        t = line_spectrum(dict(Halpha=60., NII6584=12., Hbeta=15., OIII5007=15.), 0.02, 4700., 7450., draw=False)
+        m = HS.measure(t, z=0.02, **self.kw)
+        self.assertEqual(m.at[0, "ebv_balmer_flag"], "bad")
+        self.assertEqual(m.at[0, "log_sfr_ha_ap_flag"], "bad")
+        self.assertEqual(HS.combine(m, quantities=("log_sfr_ha_ap",)).at[0, "n"], 0)
+        for u, flag in ((None, False), (1e-17, "False"), (np.nan, True)):
+            t.attrs.update(flux_calibrated=flag, flux_unit=u)
+            m = HS.measure(t, z=0.02, **self.kw).iloc[0]
+            self.assertFalse(m["flux_calibrated"])
+            self.assertTrue(np.isnan(m["log_sfr_ha_ap"]) and np.isnan(m["log_sfr_ha_ap_unclipped"]))
+            self.assertTrue(np.isfinite(m["log_n2ha"]))
+
+    def test_unusable_or_absent_redshift(self):
+        t = line_spectrum({}, 0.03, 4700., 7300.)
+        for z, ok in ((None, True), (np.nan, True), ("unknown", True), (0.03, False), (0.03, "False")):
+            t.attrs.update(z_archive=z, z_ok=ok)
+            m = HS.measure(t, **self.kw)
+            self.assertTrue(any(f["code"] == "no_redshift" for f in m.at[0, "flags"]))
+            self.assertEqual(HS.combine(m).quantity.size, 0)
+        self.assertEqual(HS.measure(t, z=0.03, **self.kw).at[0, "z"], 0.03)
+
+    def test_bad_method_is_not_a_request_for_a_local_fit(self):
+        with self.assertRaisesRegex(ValueError, "method"):
+            HS.measure([], z=0.03, method="ppfx")
+
     def test_halpha_outside_the_spectrum_is_not_passive(self):
         m = HS.measure(line_spectrum(dict(Hbeta=30.0, OIII5007=30.0), 0.4, 6000.0, 8800.0), z=0.4, **self.kw).iloc[0]
         self.assertGreater(m["f_Hbeta"] / m["f_Hbeta_err"], 20)
@@ -299,6 +338,83 @@ class LineGaps(unittest.TestCase):
 
 
 class Combine(unittest.TestCase):
+    def test_unreported_aperture_stays_separate(self):
+        m = pd.DataFrame(dict(survey="SYNTHETIC", id=["a", "b"], represents="centre",
+                              aperture_arcsec=[None, "1.5"], ew_ha=[15., 30.], ew_ha_err=1.))
+        best = HS.combine(m, quantities=("ew_ha",))
+        self.assertEqual(best.apertures.tolist(), [[], [1.5]])
+        self.assertEqual(best.value.tolist(), [15., 30.])
+
+    def test_line_flux_uses_one_unit_and_aperture(self):
+        """SYNTHETIC: a second instrument reports the same flux in 1e-20 instead of 1e-17 cgs."""
+        t = line_spectrum(dict(Halpha=60., NII6584=12.), .02, 6400., 7100., draw=False)
+        b = t.assign(flux=t.flux * 1000, ivar=t.ivar / 1e6)
+        b.attrs.update(id="scaled", flux_unit=1e-20)
+        r = t.copy()
+        r.attrs.update(id="relative", flux_calibrated=False)
+        c = t.copy()
+        c.attrs.update(id="wide", aperture_arcsec=1.5)
+        m = HS.measure([t, b, r, c], z=.02, z_cmb=.02, method="local", ebv_mw=0., populations=False)
+        np.testing.assert_allclose(m.flux_unit, [1e-17, 1e-20, np.nan, 1e-17])
+        self.assertAlmostEqual(m.at[1, "f_Halpha"] / m.at[0, "f_Halpha"], 1000., delta=.01)
+        best = HS.combine(m, quantities=("f_Halpha",))
+        self.assertEqual(best.n.tolist(), [2, 1])
+        self.assertEqual(best.at[0, "contradictions"], [])
+        self.assertIn("relative", str(best.at[0, "left_out"]))
+        np.testing.assert_allclose(best.flux_unit, 1e-17)
+        np.testing.assert_allclose(best.value, m.at[0, "f_Halpha"], rtol=1e-5)
+        self.assertAlmostEqual(best.at[0, "err"], m.at[0, "f_Halpha_err"] / np.sqrt(2.), delta=1e-5)
+
+    def test_same_observation_id_without_file_hash(self):
+        t = line_spectrum(dict(Halpha=60., NII6584=12.), .02, 6400., 7100., draw=False)
+        kw = dict(z=.02, z_cmb=.02, method="local", ebv_mw=0., populations=False)
+        m = HS.measure([t, t.copy()], **kw)
+        c = HS.combine(m, quantities=("ew_ha",)).iloc[0]
+        self.assertEqual(c.n, 1)
+        self.assertEqual(len(c.left_out), 1)
+        self.assertAlmostEqual(c.err, m.at[0, "ew_ha_err"])
+        # Positional keys assigned by separate calls are not observation IDs, even for identical SYNTHETIC data.
+        del t.attrs["id"]
+        independent = pd.concat([HS.measure(t, **kw), HS.measure(t.copy(), **kw)])
+        self.assertEqual(HS.combine(independent, quantities=("ew_ha",)).at[0, "n"], 2)
+
+    def test_duplicate_choice_is_per_quantity_region_and_aperture(self):
+        m = pd.DataFrame(dict(survey="SYNTHETIC", id=["a", "b", "c", "d"], content="same",
+                              represents=["centre", "centre", "centre", "supernova site"], aperture_arcsec=[1., 1., 2., 1.],
+                              ew_ha=[10., 20., 30., 40.], ew_ha_err=1., ew_ha_flag=["bad", "", "", ""],
+                              dn4000=[1.3, 1.4, 1.5, 1.6], dn4000_err=[.02, .04, .05, .03]))
+        for rows in (m, m.iloc[::-1]):
+            c = HS.combine(rows, quantities=("dn4000", "ew_ha"))
+            self.assertEqual(sorted(c.loc[c.quantity == "ew_ha", "value"]), [20., 30., 40.])
+            d = c[c.quantity == "dn4000"].set_index("represents")
+            self.assertEqual(d.at["centre", "used"], ["SYNTHETIC:a"])
+            self.assertEqual(d.at["supernova site", "used"], ["SYNTHETIC:d"])
+            self.assertEqual(len(d.at["centre", "left_out"]), 2)
+            self.assertEqual(d.at["supernova site", "left_out"], [])
+
+    def test_datacentral_combined_and_its_epochs(self):
+        """SYNTHETIC Data Central reply: a coadd and both of its inputs are public."""
+        base = dict(obs_collection="OzDES DR2", target_name="SYNTHETIC", s_ra=150., s_dec=2., em_min=4.e-7,
+                    em_max=8.e-7, em_res_power=1300., em_snr=20., redshift=.02)
+        reply = pd.DataFrame([dict(base, dataproduct_subtype=kind, access_url=f"synthetic?IDX={i}")
+                              for i, kind in enumerate(("epoch", "combined", "epoch"))])
+        a, b = [line_spectrum(dict(Halpha=60., NII6584=12.), .02, 6400., 7100., seed=i) for i in (1, 2)]
+        coadd = a.assign(flux=(a.flux + b.flux) / 2, ivar=a.ivar + b.ivar)
+        link = pd.DataFrame(dict(semantics=["#this"], access_url=["https://example.org/synthetic.fits"]))
+        with mock.patch.object(HS.query, "fetch", return_value=b""), mock.patch.object(HS, "_votable", side_effect=[reply, link, link, link]), \
+                mock.patch.object(HS.query, "cache_dir", return_value=Path(".")), mock.patch.object(H, "read_slit", side_effect=[a, coadd, b]):
+            rows = HS._datacentral(150., 2., 3.)
+            tabs = [HS.fetch(r) for r in rows.itertuples()]
+        m = HS.measure(tabs, z_cmb=.02, method="local", ebv_mw=0., populations=False)
+        self.assertEqual(len(m), 3)
+        for order in (m, m.iloc[::-1]):
+            c = HS.combine(order, quantities=("ew_ha",)).iloc[0]
+            self.assertEqual(c.used, ["OzDES:SYNTHETIC:combined:1"])
+            self.assertEqual(len(c.left_out), 2)
+            self.assertAlmostEqual(c.err, m.at[1, "ew_ha_err"])
+        m.at[1, "ew_ha_flag"] = "bad"
+        self.assertEqual(HS.combine(m, quantities=("ew_ha",)).at[0, "n"], 2)
+
     def test_no_spectrum_is_an_empty_table(self):
         c = HS.combine(HS.measure([], z=0.02))
         self.assertEqual(len(c), 0)
@@ -333,6 +449,47 @@ class Combine(unittest.TestCase):
 
 
 class Search(unittest.TestCase):
+    def test_site_incomplete_only_at_halpha(self):
+        """SYNTHETIC: losing spaxels only at Halpha must not turn star formation into an AGN classification."""
+        from astropy.wcs import WCS
+        wcs = WCS(naxis=2)
+        wcs.wcs.ctype, wcs.wcs.crval, wcs.wcs.crpix = ["RA---TAN", "DEC--TAN"], [150., 2.], [6., 6.]
+        wcs.wcs.cdelt = [-.5 / 3600, .5 / 3600]
+        t = line_spectrum(dict(Halpha=50., NII6584=15., Hbeta=14., OIII5007=10.), .02, 4750., 7100., draw=False)
+        data = t.flux.to_numpy()[:, None, None] * np.ones((1, 11, 11))
+        cube = dict(wcs=wcs, data=data, var=np.full_like(data, .01), fwhm=t.fwhm.to_numpy(), unit=1e-17,
+                    instrument="MUSE", id="SYNTHETIC", wave_vac=t.wave_vac.to_numpy(), frame_in="vacuum")
+        opts = dict(z=.02, z_cmb=.02, radius_arcsec=1., register=False, method="local", ebv_mw=0., populations=False)
+        full = HS.site(cube, 150., 2., **opts)["site"]
+        self.assertEqual(full["class"], "star-forming")
+        gap = np.abs(cube["wave_vac"] - H.air_to_vac(H.LAM["Halpha"]) * 1.02) < 7.5
+        cube["var"][gap, :, 5:] = np.nan
+        cube["var"][0] = np.nan                                   # completely masked channel
+        cut = H.extract_aperture(cube, 150., 2., 1.)
+        self.assertAlmostEqual(cut.completeness.median(), 1.)
+        self.assertTrue((cut.flux[gap] > 0.).all())               # raw partial sums retained
+        self.assertTrue((cut.ivar[gap] == 0.).all())
+        m = HS.site(cube, 150., 2., **opts)
+        self.assertIn("incomplete", [f["code"] for f in m["flags"]])
+        self.assertEqual(m["site"]["class"], "unknown")
+        self.assertTrue(np.isnan(m["site"]["log_n2ha"]))
+        self.assertAlmostEqual(m["site"]["f_Hbeta"], full["f_Hbeta"], delta=1.)
+
+    def test_failed_archive_is_not_empty_sky(self):
+        with mock.patch.object(HS.query, "fetch", return_value=b"#Table1\nError\nno such column\n"):
+            r = HS.search(150., 2., surveys=("SDSS",))
+            self.assertIn("SDSS", r.attrs["down"])
+        with mock.patch.object(HS.query, "fetch", return_value=b"#Table1\nplate,ra,dec\n"):
+            self.assertEqual(HS.search(150., 2., surveys=("SDSS",)).attrs["down"], {})
+
+    def test_sparcl_respects_cache_only(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, SNCANDLER_CACHE=d), \
+                mock.patch.object(HS.query._LOCAL, "cache_only", True, create=True), mock.patch.object(HS.urllib.request, "urlopen") as get:
+            get.return_value.__enter__.return_value.read.return_value = b"[]"
+            with self.assertRaisesRegex(HS.SourceDown, "cache"):
+                HS._post(HS.SPARCL + "/find/", {})
+            get.assert_not_called()
+
     def test_desi_parser_and_fetch(self):
         find = [{"HEADER": {}}, dict(sparcl_id="u1", targetid=7, ra=150.0, dec=2.0, redshift=0.05, redshift_err=1e-5, redshift_warning=0, spectype="GALAXY",
                                        data_release="DESI-DR1", survey="main", program="bright", specprimary=True, healpix=1, wavemin=3600.0, wavemax=9824.0),
@@ -347,6 +504,10 @@ class Search(unittest.TestCase):
         self.assertAlmostEqual(t["fwhm"].iloc[0], 0.7 * H.FWHM, 6)
         self.assertEqual(t["ivar"].iloc[-1], 0.0)
         self.assertEqual(t.attrs["survey"], "DESI")
+        self.assertTrue(t.attrs["z_ok"])
+        with mock.patch.object(HS, "_post", return_value=json.dumps([spec[0], dict(spec[1], sparcl_id="other")]).encode()):
+            with self.assertRaisesRegex(HS.SourceDown, "u1"):
+                HS.fetch(r.iloc[0])
         with mock.patch.object(HS, "_sparcl_find", return_value=pd.DataFrame(
                 [dict(find[1], specprimary=p) for p in (True, False, "False", "0", None)])):
             self.assertEqual(HS._desi(150., 2., 3.).primary.tolist(), [True, False, False, False, False])
@@ -384,6 +545,32 @@ class Search(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "radius_arcsec"):
                 HS.site(dict(survey="MaNGA", kind="ifu", id="1-2", url="x", size_mb=35.0), 150.0, 2.0, z)      # refused before any download
 
+    def test_site_and_centre_have_separate_coverage_and_use_distance_redshift(self):
+        from sncandler import starpop
+        # SYNTHETIC apertures supplied in place of an IFU cube. A nearby blueshift is not a distance.
+        z, z_cmb = -0.0008, 0.002
+        t = line_spectrum(dict(Halpha=60., NII6584=12., Hbeta=15., OIII5007=15.), z, 4300., 7100., draw=False)
+        t["completeness"] = 1.
+        c = t.copy()
+        t.attrs["coverage"], c.attrs["coverage"] = .65, 1.
+        extracted = dict(site=t, centre=c, ra_used=150., dec_used=2.)
+        with mock.patch.object(starpop, "site_spectrum", return_value=extracted):
+            m = HS.site(dict(instrument="MUSE", data=None), 150., 2., z, z_cmb=z_cmb, host=(150.01, 2.),
+                        register=False, method="local", ebv_mw=0., populations=False)
+        self.assertAlmostEqual(m["radius_arcsec"], 1 / HS.sky.COSMO.kpc_per_arcsec(z_cmb))
+        self.assertEqual(m["site"]["z"], z)
+        self.assertEqual(m["site"]["log_n2ha_flag"], "bad")
+        self.assertNotEqual(m["centre"]["log_n2ha_flag"], "bad")
+        self.assertNotIn("partial_coverage", [f["code"] for f in m["centre"]["flags"]])
+        v = HS.combine(pd.DataFrame([m["site"], m["centre"]]), quantities=("log_n2ha",))
+        self.assertEqual(dict(zip(v.represents, v.n)), {"centre": 1, "supernova site": 0})
+
+    def test_datalink_without_file_is_a_service_failure(self):
+        link = pd.DataFrame(dict(semantics=["#error"], access_url=[""]))
+        with mock.patch.object(HS, "_votable", return_value=link), mock.patch.object(HS.query, "fetch", return_value=b""):
+            with self.assertRaises(HS.SourceDown):
+                HS.fetch(dict(kind="fibre", survey="GAMA", release="gama", url="synthetic"))
+
     def test_search_marks_down_and_cube_coverage(self):
         cube = pd.DataFrame([dict(survey="MaNGA", release="DR17", kind="ifu", id="1-2", ra=150.0, dec=2.0, aperture_arcsec=6.25, size_mb=35.0)])
         fib = pd.DataFrame([dict(survey="SDSS", release="DR17", kind="fibre", id="spec", ra=150.0002, dec=2.0, aperture_arcsec=1.5)])
@@ -416,6 +603,14 @@ class Search(unittest.TestCase):
 
 
 class Readers(unittest.TestCase):
+    def test_no_download_applies_to_spectral_templates(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, SNCANDLER_CACHE=d, SNCANDLER_TEMPLATES="",
+                                                                SNCANDLER_NO_DOWNLOAD="1"), mock.patch.object(HS.query, "fetch") as get:
+            get.return_value = b""
+            with self.assertRaisesRegex(FileNotFoundError, "NO_DOWNLOAD"):
+                HS.templates("emiles", download=True)
+            get.assert_not_called()
+
     def test_read_lamost_bintable(self):
         from astropy.io import fits
         w = np.linspace(3700, 9000, 100)

@@ -21,7 +21,7 @@ def test_one_version():
 def test_documented_counts():
     traps = sources._read(sources.DATA / "traps.tsv")
     assert re.findall(r"(\d+) documented pitfalls", README) == [str(len(traps))]
-    assert re.findall(r"(\d+) curated public datasets", README) == [str(len(sources.table(private=False)))]
+    assert re.findall(r"(\d+) curated dataset records", README) == [str(len(sources.table(private=False)))]
     assert (traps != "").all().all() and not traps.duplicated().any()
 
 

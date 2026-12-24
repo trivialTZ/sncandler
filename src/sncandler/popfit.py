@@ -36,7 +36,7 @@ host=t.HOST_LOGMASS - 10, host_err=t.HOST_LOGMASS_ERR instead of p_low; every sl
 
 Likelihood: p(mB, x1, c | host, distance, errors) / P(selected | host, distance, errors) for every supernova.  The integral over E
 is done in closed form, with functions that stay exact far in the tails.  The selected fraction is part of the likelihood, not a
-correction afterwards: closed form for a magnitude limit or a colour window alone, 24 x 5 nodes of quadrature for both.  A host
+correction afterwards: closed form for a magnitude limit or a colour window alone, usually 24 x 5 nodes of quadrature for both.  A host
 class known with probability p_low, or a host value with an error, is averaged over in numerator and denominator.  The gradient is
 analytic; 1,000 supernovae take 2 to 5 s of processor time (0.2 s without a magnitude limit), 2,000 about 6 s.
 
@@ -90,14 +90,16 @@ Limits:
 """
 from __future__ import annotations
 
+from copy import copy
 from functools import lru_cache
 
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
-from scipy.special import erfcx, gammaln, log_ndtr
+from scipy.special import erfcx, gammaln, log_ndtr, roots_legendre
 
-from .eiv import _inv3, _log_window
+from .eiv import _inv3, _log_window, check_covariance
+from .samples import floats, host_key, row_labels
 from .standardize import FACTOR
 
 PLAIN = {"lsx0": "sx", "lsc0": "sc", "lt0": "tau0", "lsi0": "sigma_int", "lw": "width"}       # logarithms and their plain values
@@ -180,7 +182,7 @@ def _log_cdf(L, S2, k, shape=1):
     return lp, dL, dS2, -dL * S / a * rho[-1]                     # the last factor: mean of e among sums equal to L
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=32)
 def _cut_normal_rule(n):
     """Gauss rules for the weight exp(-s^2/2 + a s) on s > 0, on a grid of a: nodes and log weights (sum 1)."""
     a = np.arange(-40.0, 12.01, 0.25)
@@ -254,32 +256,50 @@ def _magnitude_only(A, kc, w2, shape, m, V, R, tau):
 
 
 def _colour_only(lo, hi, shape, m, V, tau):
-    """Selected fraction with a colour window alone: difference of two closed forms."""
-    e = tau / shape
-    a, aL, aS, ak = _log_cdf(hi - m[2], V[5], e, shape)
-    b, bL, bS, bk = _log_cdf(lo - m[2], V[5], e, shape)
-    f = np.exp(np.minimum(b - a, -1e-15))
-    up, dn = 1 / (1 - f), f / (1 - f)
+    """Use the survival function on the red side, where both CDFs can round to one.
+    Reflecting the colour also puts the open end of a one-sided cut at minus infinity."""
+    sign = np.where((lo >= m[2]) | np.isposinf(hi), -1., 1.)
+    upper = np.where(sign > 0, hi - m[2], m[2] - lo)
+    lower = np.where(sign > 0, lo - m[2], m[2] - hi)
+    e = sign * tau / shape
+    a, aL, aS, ak = _log_cdf(upper, V[5], e, shape)
+    finite = np.isfinite(lower)
+    b, bL, bS, bk = _log_cdf(np.where(finite, lower, 0.), V[5], e, shape)
+    delta = np.where(finite, np.minimum(b - a, -1e-15), -np.inf)
+    gap = -np.expm1(delta)
+    up, dn = 1 / gap, np.exp(delta) / gap
     D = np.zeros((11, len(a)))
-    D[2], D[8], D[10] = -(up * aL - dn * bL), up * aS - dn * bS, e * (up * ak - dn * bk)
-    return a + np.log1p(-f), D
+    D[2], D[8], D[10] = -sign * (up * aL - dn * bL), up * aS - dn * bS, e * (up * ak - dn * bk)
+    return a + np.log(gap), D
+
+
+_legendre = lru_cache(maxsize=64)(roots_legendre)
 
 
 def _both(A, kc, w2, lo, hi, shape, m, V, R, tau, n_c=24, n_e=5):
     """Selected fraction with a magnitude limit and a colour window: Gauss-Legendre in the observed colour, and the Gauss
     rule of the cut normal for the dust colour at that observed colour.  All terms are positive, so small fractions keep
     their relative precision."""
-    x, w = np.polynomial.legendre.leggauss(n_c)
     t = np.sqrt(V[5])
     a0, b0 = np.maximum(lo, m[2] - 7 * t), np.minimum(hi, m[2] + 7 * t + 25 * tau)
     empty = b0 <= a0
-    a0, b0 = np.where(empty, lo, a0), np.where(empty, hi, b0)
+    # A cut entirely in a tail still needs a finite interval for quadrature.
+    a0 = np.where(empty & (hi <= m[2]), np.maximum(lo, hi - 7 * t), a0)
+    b0 = np.where(empty & (lo >= m[2]), np.minimum(hi, lo + 7 * t + 25 * tau), b0)
+    # The blue edge of the distribution has width t, even for a long red dust tail.
+    # Near an endpoint Gauss-Legendre node spacing scales as the span divided by n^2.
+    span = np.max((b0 - a0) / t)
+    x, w = _legendre(max(n_c, int(np.ceil(8 * np.sqrt(min(576., span))))))
     c = a0[:, None] + (b0 - a0)[:, None] * (x + 1) / 2
     b, z = V[2] / V[5], (c - m[2][:, None]) / t[:, None]
     S2 = w2 + V[0] - V[2] * b
     S = np.sqrt(S2)
     lam = shape / tau
     a = z - (t * lam)[:, None]
+    # At fixed observed colour, a change t in E moves the argument of Phi by (b - R) t / S.
+    # Resolve that transition for sharp limits and the s**(shape - 1) factor for gamma dust.
+    sharp = np.max(np.abs(R - b) * t / S)
+    n_e = max(n_e, int(np.ceil(min(32., shape + 4 * sharp))))
     s, lw = _cut_normal(a, n_e)
     if shape > 1:
         lw = lw + (shape - 1) * np.log(s)
@@ -305,11 +325,14 @@ def _both(A, kc, w2, lo, hi, shape, m, V, R, tau, n_c=24, n_e=5):
 def _inside_width(inner, lo, hi, m, V, R, tau, n_x=10):
     """Selected fraction with an x1 window on top of the selection inner(k, m, V, R, tau): Gauss-Legendre in the observed x1,
     with the means and covariance of brightness and colour given x1."""
-    x, w = np.polynomial.legendre.leggauss(n_x)
     t = np.sqrt(V[3])
     a0, b0 = np.maximum(lo, m[1] - 7 * t), np.minimum(hi, m[1] + 7 * t)
     empty = b0 <= a0
-    a0, b0 = np.where(empty, lo, a0)[:, None], np.where(empty, hi, b0)[:, None]
+    a0 = np.where(empty & (hi <= m[1]), np.maximum(lo, hi - 7 * t), a0)[:, None]
+    b0 = np.where(empty & (lo >= m[1]), np.minimum(hi, lo + 7 * t), b0)[:, None]
+    # Ten nodes across fourteen sigma miss 2.6% of even an untruncated normal.
+    n_x = max(n_x, int(np.ceil(1.6 * min(14., np.max((b0 - a0)[:, 0] / t)))))
+    x, w = _legendre(n_x)
     d = a0 + (b0 - a0) * (x + 1) / 2 - m[1][:, None]
     v, b1, b3 = V[3], V[1] / V[3], V[4] / V[3]
     k = np.repeat(np.arange(len(t)), n_x)
@@ -332,8 +355,8 @@ def _inside_width(inner, lo, hi, m, V, R, tau, n_x=10):
 def _log_selected(D, m, V, R, lt, shape=1):
     """ln of the fraction of supernovae like this row (same distance, host and errors) that the survey keeps, and derivatives.
 
-    A wide x1 window (over 5 standard deviations) enters as a factor computed without the colour window, exact to 1e-3;
-    a tighter one is integrated together with it."""
+    An x1 window extending at least 2.5 observed standard deviations either side of the survey mean enters as a factor
+    computed without the colour window. A tighter or one-sided window is integrated together with it."""
     lp, G, tau = np.zeros(D.N), np.zeros((11, D.N)), np.exp(lt)
     mag = lambda k: lambda i, *a: _magnitude_only(D.A[k][i], D.kc[k][i], D.w2[k][i], shape, *a)                                     # noqa: E731
     col = lambda k: lambda i, m, V, R, tau: _colour_only(D.clo[k][i], D.chi[k][i], shape, m, V, tau)                                # noqa: E731
@@ -341,8 +364,9 @@ def _log_selected(D, m, V, R, lt, shape=1):
 
     def put(where, inner, add=False, back=False, x=False, **n):
         rows = np.flatnonzero(where)
-        for q in range(0, len(rows), 600):                        # blocks that stay in the processor's cache
-            k = rows[q:q + 600]
+        block = 50 if x and inner is two else 600                 # the joint rule adds an axis of width nodes
+        for q in range(0, len(rows), block):
+            k = rows[q:q + block]
             a = m[:, k], V[:, k], R[k], tau[k]
             l, g = _inside_width(inner(k, **n), D.xlo[k], D.xhi[k], *a) if x else inner(k)(slice(None), *a)
             sign = -1 if back else 1
@@ -350,7 +374,7 @@ def _log_selected(D, m, V, R, lt, shape=1):
     plain = ~D.has_x | ~D.tight
     put(D.has_mag, mag)
     dim = D.has_mag & (lp < -1e-9)                                # for the brighter rows the magnitude limit does not matter
-    put(D.has_x & D.has_mag & ~D.has_c, mag, x=True)
+    put(D.has_x & dim & ~D.has_c, mag, x=True)
     put(D.has_x & D.tight & D.has_c & ~dim, col, x=True)
     put(D.has_x & D.tight & D.has_c & dim, two, x=True, n_c=16, n_e=5)
     put(D.has_c & plain & ~dim, col)
@@ -358,7 +382,7 @@ def _log_selected(D, m, V, R, lt, shape=1):
     wide = D.has_x & plain & D.has_c
     put(wide & dim, mag, add=True, x=True)
     put(wide & dim, mag, add=True, back=True)
-    k = np.flatnonzero(D.has_x & ~dim & (plain | ~D.has_c) & ~(D.has_mag & ~D.has_c))
+    k = np.flatnonzero(D.has_x & ~dim & (plain | ~D.has_c))
     if len(k):
         t = np.sqrt(V[3, k])
         a, b = (D.xlo[k] - m[1, k]) / t, (D.xhi[k] - m[1, k]) / t
@@ -388,41 +412,70 @@ def _true_host(x, noise, sample, mean_noise):
     return mean + np.einsum("nij,nj->ni", G, (x - mean) / sd) * sd, 0.5 * (P + P.transpose(0, 2, 1)) * ss
 
 
+def _clusters(cluster, n):
+    if cluster is None:
+        return np.arange(n)
+    hosts, index = np.unique(host_key(cluster, n), return_inverse=True)
+    if len(hosts) < 2:
+        raise ValueError("clustered errors need at least two independent host galaxies")
+    return index
+
+
+def _window(name, value):
+    if value is None:
+        return None
+    limits = floats(value)
+    if limits.shape != (2,) or not limits[0] < limits[1]:
+        raise ValueError(f"{name} must have two increasing limits")
+    return tuple(limits)
+
+
 class _Data:
     """Supernovae, their rows (one per host node) and the survey selection."""
 
     def __init__(self, mB, x1, c, cov, mu, sigma_mu=0.0, host=None, host_err=None, p_low=None, groups=None, selection=None,
                  host_prior="normal", n_host=3, check=True):
-        self.y = np.array([np.asarray(a, float) for a in (mB, x1, c)])
+        self.y = np.array([floats(a) for a in (mB, x1, c)])
+        if self.y.ndim != 2 or not self.y.shape[1]:
+            raise ValueError("mB, x1 and c must be nonempty one-dimensional columns of equal length")
         self.n = n = self.y.shape[1]
-        self.mu, self.v = np.asarray(mu, float), np.broadcast_to(np.asarray(sigma_mu, float) ** 2, (n,)).copy()
-        self.cov = np.asarray(cov, float).reshape(n, 3, 3)
+        self.mu = np.broadcast_to(floats(mu), (n,)).copy()
+        sigma_mu = np.broadcast_to(floats(sigma_mu), (n,))
+        if (sigma_mu < 0).any():
+            raise ValueError("sigma_mu must be nonnegative")
+        self.v = sigma_mu ** 2
+        self.cov = floats(cov)
+        if self.cov.shape != (n, 3, 3):
+            raise ValueError(f"cov must have shape ({n}, 3, 3) in (mB, x1, c) order")
+        check_covariance(self.cov)
         self.C = np.array([self.cov[:, i, j] for i, j in ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))])
-        self.g = np.zeros(n, int).astype(str) if groups is None else np.asarray(groups).astype(str)
+        self.g = np.zeros(n, int).astype(str) if groups is None else row_labels(groups, n, "groups").astype(str)
         self.groups = sorted(set(self.g.tolist()))
         if host is not None and p_low is not None:
             raise ValueError("give host or p_low, not both; for a class you are sure of, pass a 0/1 column in host")
-        bad = ~(np.isfinite(self.y).all(0) & np.isfinite(self.mu) & np.isfinite(self.v) & np.isfinite(self.C).all(0))
+        if host is None and host_err is not None:
+            raise ValueError("host_err needs host; for a class include the uncertainty in p_low")
+        bad = ~(np.isfinite(self.y).all(0) & np.isfinite(self.mu) & np.isfinite(self.v))
         if host is not None:
-            host = np.asarray(host, float).reshape(n, -1)
-            e = np.asarray(0.0 if host_err is None else host_err, float)
+            if np.ndim(host) not in (1, 2) or len(host) != n or np.size(host) == 0:
+                raise ValueError(f"host must have shape ({n},) or ({n}, q)")
+            host = floats(host).reshape(n, -1)
+            e = floats(0.0 if host_err is None else host_err)
             host_err = np.broadcast_to(e[:, None] if e.shape == (n,) else e, host.shape).copy()
+            if (host_err < 0).any():
+                raise ValueError("host_err must be nonnegative")
             bad |= ~(np.isfinite(host).all(1) & np.isfinite(host_err).all(1))
         if p_low is not None:
-            p_low = np.asarray(p_low, float)
+            p_low = np.broadcast_to(floats(p_low), (n,)).copy()
             bad |= ~((p_low >= 0) & (p_low <= 1))
         if bad.any():
-            raise ValueError(f"{int(bad.sum())} rows have a value that is not finite, or p_low outside 0 to 1: remove them first")
-        if check:
-            r = np.abs(self.C[[1, 2, 4]]) > (1 + 1e-6) * np.sqrt(np.maximum(self.C[[0, 0, 3]] * self.C[[3, 5, 5]], 0))
-            k = r.any(0) | (np.minimum(self.C[[0, 3, 5]].min(0), 0) < 0)
-            if k.any():
-                raise ValueError(f"{int(k.sum())} rows have a negative variance or a correlation above 1: released tables do; drop or repair them")
+            raise ValueError(f"{int(bad.sum())} rows have a masked value, a value that is not finite, or p_low outside 0 to 1: remove them first")
         self._selection(selection, check)
+        self.host_prior = host_prior
         self._rows(host, host_err, p_low, host_prior, n_host, check)
 
     def _selection(self, selection, check):
-        s = {} if selection is None else selection
+        s = {} if selection is None else {str(u): q for u, q in selection.items()}
         if set(s) <= set(SELECTION):
             s = {u: s for u in self.groups}
         miss = [u for u in self.groups if u not in s]
@@ -432,6 +485,12 @@ class _Data:
         for u, q in self.sel.items():
             if set(q) != set(SELECTION):
                 raise ValueError(f"unknown selection keys {sorted(set(q) - set(SELECTION))}")
+            if not (np.isfinite(q["m_lim"]) or np.isposinf(q["m_lim"])) or not np.isfinite(q["k_c"]):
+                raise ValueError("selection needs a finite m_lim (or +inf for no limit) and a finite k_c")
+            if not np.isfinite(q["width"]) or q["width"] < 0:
+                raise ValueError("selection width must be finite and nonnegative")
+            for name in ("c_window", "x1_window"):
+                q[name] = _window(name, q[name])
         a = {k: np.array([self.sel[u][k] for u in self.g], float) for k in ("m_lim", "width", "k_c")}
         win = lambda k: np.array([self.sel[u][k] or (-np.inf, np.inf) for u in self.g], float).T            # noqa: E731
         self.lim, self.wid, self.kco, (clo, chi), (xlo, xhi) = a["m_lim"], a["width"], a["k_c"], win("c_window"), win("x1_window")
@@ -489,8 +548,11 @@ class _Data:
         self.kc = self.kco[i]
         self.clo, self.chi, self.xlo, self.xhi = (w_[i] for w_ in self.windows)
         self.has_mag, self.has_c, self.has_x = np.isfinite(self.lim)[i], np.isfinite(self.clo) | np.isfinite(self.chi), np.isfinite(self.xlo) | np.isfinite(self.xhi)
-        sd = np.array([self.y[1][self.gi == j].std() for j in range(len(self.groups))])
-        self.tight = (self.xhi - self.xlo < 5 * sd[self.gi[i]]) if check else np.zeros(self.N, bool)
+        widths = [self.y[1][self.gi == j] for j in range(len(self.groups))]
+        center = np.array([x.mean() for x in widths])[self.gi[i]]
+        sd = np.array([x.std() for x in widths])[self.gi[i]]
+        half = np.minimum(self.xhi - center, center - self.xlo)
+        self.tight = self.has_x & ((half <= 2.5 * sd) | np.isinf(self.xhi - self.xlo)) if check else np.zeros(self.N, bool)
         self.Cr, self.vr, self.y0 = self.C[:, i], self.v[i], np.array([self.y[0] - self.mu, self.y[1], self.y[2]])[:, i]
         self.any_sel = bool((self.has_mag | self.has_c | self.has_x).any())
         self.limit(self.lim, self.wid)
@@ -523,6 +585,8 @@ class _Layout:
         self.host_names = list(host_names) if host_names is not None else ([""] if q == 1 else [str(j) for j in range(q)])
         if len(self.host_names) != q and q:
             raise ValueError(f"{q} host variables but {len(self.host_names)} names")
+        if len(set(self.host_names)) != len(self.host_names):
+            raise ValueError("host_names must be distinct")
         self.names, self.kind = [], []                            # kind: (table key, host index or None)
         many = len(self.groups) > 1
 
@@ -644,6 +708,8 @@ class _Free:
         if wrong or set(fixed) & set(shared) or set(shared) & set(shared.values()):
             raise ValueError(f"fixed / shared: {wrong or 'a parameter is used twice'}; the parameters of this model are {lay.names}")
         self.names = [k for k in lay.names if k not in fixed and k not in shared]
+        if not self.names:
+            raise ValueError("fit needs at least one free parameter")
         self.index = np.array([lay.names.index(k) for k in self.names])
         self.T, self.t = np.zeros((lay.K, len(self.names))), np.zeros(lay.K)
         self.T[self.index, np.arange(len(self.names))] = 1
@@ -704,6 +770,8 @@ def _information(fun, u, s):
 
 def _invert(H, s):
     """Inverse of an information matrix.  Directions the data do not fix get a huge variance, never a small one."""
+    if not len(s):
+        return np.empty_like(H), False
     v, U = np.linalg.eigh(H * s[:, None] * s)
     C = (U / np.maximum(v, 1e-8)) @ U.T
     return C * s[:, None] * s, bool(v.min() > 1e-6)
@@ -731,7 +799,8 @@ def fit(mB, x1, c, cov, mu, *, host=None, host_err=None, p_low=None, sigma_mu=0.
                "width_scatter", "scatter"
     fixed      {parameter: value};  shared {parameter: other parameter}, e.g. {"R0": "beta"} for one colour slope
     fit_selection  ("m_lim",) or ("m_lim", "width"): fit them, starting from the values given
-    cluster    name of the host galaxy, for errors that allow for two supernovae in one galaxy
+    cluster    name of the host galaxy, for errors that allow for two supernovae in one galaxy. Also used by bootstrap.
+               Each row still contributes to the likelihood. Reconcile repeat observations of the same supernova before fitting.
     n_start    number of starting points; warm: a fit, or a dict of parameters, to start from instead
 
     Returns a dict:
@@ -741,17 +810,30 @@ def fit(mB, x1, c, cov, mu, *, host=None, host_err=None, p_low=None, sigma_mu=0.
       at_bound           parameters that ran to the edge of the allowed range; they are nan in params and err
       weak, correlated   parameters the data do not measure, and pairs known only in combination (|correlation| > 0.95)
       notes              the same in words; read them
-      nll                negative log likelihood of the selected sample; twice the difference between nested fits is a chi-square
+      nll                negative log likelihood of the selected sample. The usual chi-square approximation to twice the difference
+                         between nested fits requires identifiable parameters away from bounds and a large sample.
       cov, cov_sandwich  covariance of the parameters in names
       starts             nll reached from each start
     The other keys (_data ...) carry what bootstrap, simulate, decompose and transfer need.
     """
     D = _Data(mB, x1, c, cov, mu, sigma_mu, host, host_err, p_low, groups, selection, host_prior, n_host)
+    D.cluster = _clusters(cluster, D.n)
     lay = _Layout(D.q, D.groups, depends, per_group, fit_selection, host_names, dust_shape)
     F = _Free(lay, fixed, shared)
     if fit_selection and not all(np.isfinite(D.lim[D.gi == i][0]) for i in range(len(D.groups))):
         raise ValueError("fit_selection needs a starting m_lim (and width) for every group")
+    if "m_lim" in fit_selection and "width" not in fit_selection and (D.wid == 0).any():
+        raise ValueError("fitting m_lim requires a positive width or fitting width as well")
+    if warm is None and (not isinstance(n_start, (int, np.integer)) or n_start < 1):
+        raise ValueError("n_start must be a positive integer")
     s, lo, hi, weak = (lay.table(j, D.hs)[F.index] for j in (2, 0, 1, 3))
+    # A change of magnitude zero point moves M and its allowed range by the same amount.
+    location = D.y[0] - D.mu + .14 * D.y[1] - 3.1 * D.y[2]
+    for j, k in enumerate(F.index):
+        if lay.kind[k][0] == "M":
+            shift = np.median(location[lay.base[0, D.gi] == k]) - (lo[j] + hi[j]) / 2
+            lo[j] += shift
+            hi[j] += shift
     fun = lambda u: _project(_evaluate(F.full(u), D, lay), F)     # noqa: E731
     best, tried = None, []
     if warm is not None:
@@ -767,7 +849,7 @@ def fit(mB, x1, c, cov, mu, *, host=None, host_err=None, p_low=None, sigma_mu=0.
         if best is None or r.fun < best[0].fun:
             best = r, a, b
     r, a, b = best
-    return _finish(r.x, r, tried, D, lay, F, fun, s, a, b, weak, cluster)
+    return _finish(r.x, r, tried, D, lay, F, fun, s, a, b, weak)
 
 
 def _project(e, F):
@@ -785,11 +867,12 @@ def _minimise(fun, u0, a, b, s, maxiter=400):
     return r
 
 
-def _finish(u, r, tried, D, lay, F, fun, s, a, b, weak, cluster):
+def _finish(u, r, tried, D, lay, F, fun, s, a, b, weak):
     """Newton polish, information matrix, sandwich, flags."""
     f, g = fun(u)
     edge = lambda q: (q - a < 0.02 * s) | (b - q < 0.02 * s)       # noqa: E731
     H = _information(fun, u, s)
+    polished = False
     inside = ~edge(u)
     k = np.flatnonzero(inside)
     for _ in range(4):
@@ -803,14 +886,16 @@ def _finish(u, r, tried, D, lay, F, fun, s, a, b, weak, cluster):
         if not f2 < f:
             break
         u, f, g = np.clip(new, a, b), f2, g2
+        polished = True
+    if polished:                                                  # errors and bound flags belong to the polished fit
+        inside = ~edge(u)
+        k = np.flatnonzero(inside)
+        H = _information(fun, u, s)
     C, definite = _invert(H[np.ix_(k, k)], s[k])
     edm = float(0.5 * g[k] @ C @ g[k])
     _, S = _evaluate(F.full(u), D, lay, scores=True)
     G = (F.T.T @ S)[k]
-    ci = np.arange(D.n) if cluster is None else np.unique(np.asarray(cluster).astype(str), return_inverse=True)[1]
-    if len(ci) != D.n:
-        raise ValueError("cluster needs one entry per supernova")
-    G = np.array([np.bincount(ci, q) for q in G])
+    G = np.array([np.bincount(D.cluster, q) for q in G]).reshape(len(k), D.cluster.max() + 1)
     n_c = G.shape[1]
     Cr = C @ (G @ G.T) @ C * n_c / max(n_c - 1, 1)
     whole = np.zeros((2, len(u), len(u)))
@@ -864,11 +949,20 @@ def _finish(u, r, tried, D, lay, F, fun, s, a, b, weak, cluster):
                 starts=tried, n=D.n, dust_shape=lay.dust_shape, n_eval=int(r.nfev), _u=u, _theta=th, _data=D, _layout=lay, _free=F, _range=(a, b), _scale=s)
 
 
+def _draws(fit, boot):
+    if len(boot["draws"]) < 2:
+        raise ValueError("at least two successful bootstrap draws are needed for a covariance")
+    draws = boot["draws"][fit["names"]].to_numpy()
+    if np.all(draws == draws[0]):
+        raise ValueError("all successful bootstrap draws are identical. Check the host groups and increase n_boot")
+    return draws
+
+
 def _spread(fit, boot=None):
     """Covariance of the searched parameters to use for derived errors: the larger of Hessian and sandwich in every direction,
     or that of the bootstrap draws."""
     if boot is not None:
-        return np.cov(boot["draws"][fit["names"]].to_numpy().T)
+        return np.atleast_2d(np.cov(_draws(fit, boot).T))
     s = fit["_scale"]
     v, U = np.linalg.eigh(fit["cov"] / np.outer(s, s))
     B = (U * np.sqrt(np.maximum(v, 1e-30))) @ U.T
@@ -878,7 +972,8 @@ def _spread(fit, boot=None):
 
 
 def bootstrap(fit, cluster=None, n_boot=100, seed=0):
-    """Resample whole host galaxies (within each survey) and refit.  cluster: name of the host galaxy per supernova.
+    """Resample whole host galaxies and refit.  cluster: name of the host galaxy per supernova, as given to fit by default.
+    Resampling is within each survey. Galaxies spanning several surveys are resampled together within that combination of surveys.
 
     Returns dict(draws (one row per refit), sd, err = 1.10 x the largest of sd, Hessian and sandwich error (the rule of
     standardize.se), n_failed, n_at_bound).  Refits that failed are counted, not hidden.  Pass the result as boot= to decompose
@@ -886,17 +981,24 @@ def bootstrap(fit, cluster=None, n_boot=100, seed=0):
     About 0.3 s of processor time per draw for 1,000 supernovae.
     """
     D, lay, F, (a, b) = fit["_data"], fit["_layout"], fit["_free"], fit["_range"]
-    ci = np.arange(D.n) if cluster is None else np.unique(np.asarray(cluster).astype(str), return_inverse=True)[1]
+    ci = D.cluster if cluster is None else _clusters(cluster, D.n)
     rng = np.random.default_rng(seed)
-    first = np.unique(ci, return_index=True)[1]
-    strata = [np.flatnonzero(D.gi[first] == i) for i in range(len(D.groups))]
+    memberships = [set() for _ in range(ci.max() + 1)]
+    for i, g in zip(ci, D.gi):
+        memberships[i].add(g)
+    by_survey = {}
+    for i, groups in enumerate(memberships):
+        by_survey.setdefault(tuple(sorted(groups)), []).append(i)
+    strata = [by_survey[g] for g in sorted(by_survey)]
+    if all(len(q) == 1 for q in strata):
+        raise ValueError("cannot resample hosts: each survey or combination of surveys has only one host")
     s, u0 = fit["_scale"], fit["_u"]
     lost = np.array([k in fit["at_bound"] for k in fit["names"]])
     v, U = np.linalg.eigh(fit["cov"] / np.outer(s, s) + np.diag(lost.astype(float)))
     B = (U * np.sqrt(np.clip(v, 1e-4, 25.0))) * s[:, None]        # search in units of the errors of the fit
     rows, failed, edge = [], 0, 0
     for _ in range(n_boot):
-        m = np.zeros(len(first))
+        m = np.zeros(len(memberships))
         for q in strata:
             m[q] = rng.multinomial(len(q), np.ones(len(q)) / len(q))
         w = m[ci]
@@ -921,11 +1023,11 @@ def bootstrap(fit, cluster=None, n_boot=100, seed=0):
 
 
 # ------------------------------------------------------------------ SYNTHETIC samples from the fitted model
-def _draw(theta, D, lay, rng, gi, own=False, max_rounds=60):
+def _draw(theta, D, lay, rng, gi, max_rounds=60):
     """One accepted supernova per object of D: (3, n) values and (q, n) true host values.  Rejection acts on the pair
     (host value, supernova), so the host class of the survivors is right as well.  nan where nothing was accepted."""
     y, h, todo, k = np.full((3, D.n), np.nan), np.full((D.q, D.n), np.nan), np.arange(D.n), 3
-    lim, wid = _limits(theta, D, lay) if own else (D.lim, D.wid)    # own: a limit that was fitted belongs to the fitted survey only
+    lim, wid = D.lim, D.wid
     v, U = np.linalg.eigh(D.cov)
     root = U * np.sqrt(np.maximum(v, 0))[:, None, :]
     for _ in range(max_rounds):
@@ -952,11 +1054,12 @@ def _draw(theta, D, lay, rng, gi, own=False, max_rounds=60):
     return y, h
 
 
-def _dress(data, selection):
+def _dress(data, selection, host_prior="normal"):
     """A _Data without supernova values: only distances, errors, hosts and selection."""
     d = {k: data[k] for k in INPUTS if k in data and data[k] is not None}
     z = np.zeros(len(np.asarray(d["mu"])))
-    return _Data(**{**d, "mB": z, "x1": z, "c": z}, selection=data.get("selection") if selection is None else selection, check=False)
+    return _Data(**{**d, "mB": z, "x1": z, "c": z}, selection=data.get("selection") if selection is None else selection,
+                 host_prior=data.get("host_prior", host_prior), check=False)
 
 
 def _group_index(lay, D, survey):
@@ -976,7 +1079,8 @@ def _layout_of(params, D, dust_shape=1):
     wrong = [f"{k} and {logs[k]}" for k in params if k in logs and not np.isclose(params[k], np.exp(params[logs[k]]), equal_nan=True)]
     if wrong:
         raise ValueError(f"{wrong} disagree: change the logarithm")
-    params = {k: v for k, v in params.items() if k not in logs}
+    # Like a fitted model applied to new data, the parameter dictionary supplies the population only.
+    params = {k: v for k, v in params.items() if k not in logs and k.split("[")[0] not in ("m_lim", "lw")}
     word = {s: w for _, s, w in _LOCAL if w}
     split = [(k.split("[")[0], k.split("[")[1][:-1] if "[" in k else None) for k in params]
     hosts = list(dict.fromkeys(b for a, b in split if a in word and b is not None))
@@ -984,7 +1088,10 @@ def _layout_of(params, D, dust_shape=1):
     miss, extra = [k for k in lay.names if k not in params], [k for k in params if k not in lay.names]
     if miss or extra:
         raise ValueError(f"parameters missing: {miss}; not understood: {extra}")
-    return lay, np.array([params[k] for k in lay.names], float)
+    theta = np.array([params[k] for k in lay.names], float)
+    if not np.isfinite(theta).all():
+        raise ValueError("simulation needs finite parameter values. Check at_bound in the fit")
+    return lay, theta
 
 
 def simulate(model, data=None, selection=None, survey=None, seed=0, dust_shape=1):
@@ -992,30 +1099,56 @@ def simulate(model, data=None, selection=None, survey=None, seed=0, dust_shape=1
 
     model      a fit, or a dict of parameters with the names of fit()["params"] (M, gamma, alpha, beta, mx0 ... lsi0; TRUTH is one)
     data       dict with cov, mu and, where they apply, sigma_mu, host, host_err, p_low, groups; default: the data of the fit
-    selection  as in fit; default data["selection"], or that of the fit
+               host_prior defaults to the fit's choice, or "normal" for a dict of parameters
+    selection  as in fit. Replaces the selection if given. Defaults to data["selection"] or, without new data, the fitted selection.
+               With new data, m_lim and width from the original fit or its parameter dict do not apply.
     survey     which survey's own parameters (M, mx0, mc0) the new data take, when the fit has several
     dust_shape for a dict of parameters, as in fit; a fit brings its own
     Returns the columns of fit plus host_true, kept (False: no draw passed the selection, values are nan) and SYNTHETIC = True.
     fit(**inputs(sample)) fits it again: that is the parametric bootstrap and the test of your own configuration.
     """
     if "_data" in model:
-        lay, theta, D = model["_layout"], model["_theta"], (model["_data"] if data is None else _dress(data, selection))
+        lay, theta = model["_layout"], model["_theta"]
+        if data is None:
+            D = copy(model["_data"])
+            if selection is None:
+                # Use the fitted limit and width in the draw and the metadata for refitting.
+                lim, wid = _limits(theta, D, lay)
+                first = np.unique(D.gi, return_index=True)[1]
+                selection = {u: dict(D.sel[u], m_lim=lim[i], width=wid[i]) for u, i in zip(D.groups, first)}
+            D._selection(selection, check=False)
+        else:
+            D = _dress(data, selection, model["_data"].host_prior)
+            if lay.q and D.q != lay.q:
+                raise ValueError(f"model has {lay.q} host variables, data have {D.q}")
     elif data is None:
         raise ValueError("a dict of parameters needs data=: cov, mu and the host columns of the supernovae to draw")
     else:
         D = _dress(data, selection)
         lay, theta = _layout_of(model, D, dust_shape)
-    y, h = _draw(theta, D, lay, np.random.default_rng(seed), _group_index(lay, D, survey), own="_data" in model and data is None)
+    y, h = _draw(theta, D, lay, np.random.default_rng(seed), _group_index(lay, D, survey))
     o = dict(mB=y[0], x1=y[1], c=y[2], cov=D.cov, mu=D.mu, sigma_mu=np.sqrt(D.v), groups=D.g, selection=D.sel)
     o |= {"p_low": D.p} if D.p is not None else {"host": D.h_obs, "host_err": D.h_obs_err} if D.q else {}
+    if D.h_obs is not None and D.host_prior != "normal":
+        o["host_prior"] = D.host_prior
     return o | dict(host_true=h.T, kept=np.isfinite(y[0]), SYNTHETIC=True)
 
 
 def inputs(sample):
     """The columns of a SYNTHETIC sample (simulate, world) that fit takes, without rows that no draw could fill:
     fit(**inputs(sample))."""
-    k = np.asarray(sample.get("kept", np.ones(len(sample["mu"]), bool)))
-    o = {a: np.broadcast_to(np.asarray(sample[a]), (len(k),))[k] if np.ndim(sample[a]) == 0 else np.asarray(sample[a])[k] for a in INPUTS if sample.get(a) is not None}
+    n = len(sample["mB"])
+    k = np.asanyarray(sample.get("kept", np.ones(n, bool)))
+    if k.shape != (n,) or np.ma.is_masked(k) or k.dtype.kind not in "biu" or not np.isin(k, (0, 1)).all():
+        raise ValueError("kept must contain one boolean or 0/1 flag per row")
+    k = np.asarray(k, bool)
+    o = {}
+    for a in INPUTS:
+        if sample.get(a) is not None:
+            v = np.asanyarray(sample[a]) if a == "groups" else floats(sample[a])
+            o[a] = (np.repeat(v, n) if v.ndim == 0 else v)[k]
+    if "host_prior" in sample:
+        o["host_prior"] = sample["host_prior"]
     return o | {"selection": sample.get("selection")}
 
 
@@ -1063,12 +1196,13 @@ def decompose(fit, h1=1.0, h0=0.0, alpha=0.0, beta=0.0, boot=None, survey=None):
         J = np.array([(parts(u + e) - parts(u - e)) / (2 * e.sum()) for e in np.diag(1e-3 * s)]).T
         C = J @ _spread(fit) @ J.T
     else:
-        C = np.cov(np.array([parts(q) for q in boot["draws"][fit["names"]].to_numpy()]).T)
+        C = np.cov(np.array([parts(q) for q in _draws(fit, boot)]).T)
     one = np.ones(4)
     table = pd.DataFrame(dict(part=[*PARTS, "total"], value=[*v, v.sum()], err=np.sqrt([*np.diag(C), one @ C @ one]),
                               meaning=[*PARTS.values(), "sum of the four"]))
-    used = {lay.names[i] for i in (*lay.base[:, g[0]], *lay.slope[lay.slope >= 0])}
-    lost = {n.split("[")[0] for n in fit["at_bound"] if n in used}
+    used = (*lay.base[:, g[0]], *lay.slope[lay.slope >= 0])
+    bound = F.T[:, np.isin(F.names, fit["at_bound"])].any(axis=1)  # includes shared parameters
+    lost = {lay.kind[i][0] for i in used if bound[i]}
     no_scale = max(lay.local(fit["_theta"], g, q)[7, 0] for q in h) > 0           # mean dust colour above 1 mag: no dust amount was found
     gone = np.array([bool(lost & set(q)) for q in NEEDS] + [False]) | (not fit["converged"]) | np.array([False, False, no_scale, False, no_scale])
     table.loc[gone, ["value", "err"]] = np.nan
@@ -1077,15 +1211,16 @@ def decompose(fit, h1=1.0, h0=0.0, alpha=0.0, beta=0.0, boot=None, survey=None):
 
 # ------------------------------------------------------------------ does one set of parameters describe another survey?
 def _table_statistics(y, mu, W, alpha, beta, free):
-    """Mean and scatter of x1, c and the residual for each column of weights W (n, bins), and the overall mean residual."""
+    """Mean and scatter for each column of normalised weights W (n, bins), and the overall mean residual."""
     res = y[0] - mu + alpha * y[1] - beta * y[2]
-    k = np.isfinite(res)
-    W = W[k] / W[k].sum(0)
-    off = res[k].mean()
+    lost = int((~np.isfinite(res)).sum())
+    if lost:
+        raise ValueError(f"{lost} supernovae of B could not be drawn. Check the model and selection before comparing the samples")
+    off = res.mean()
     o = []
-    for q in (y[1][k], y[2][k], res[k] - (off if free else 0.0)):
+    for q in (y[1], y[2], res - (off if free else 0.0)):
         m = q @ W
-        o += [m, np.sqrt(np.maximum((q ** 2) @ W - m ** 2, 0))]
+        o += [m, np.sqrt(((q[:, None] - m) ** 2 * W).sum(0))]
     return np.append(np.array(o).T.ravel(), off)
 
 
@@ -1094,16 +1229,21 @@ def transfer(fit_a, data_b, selection_b=None, bins=3, along=0, n_sim=300, zero_p
     """Freeze ALL parameters found in survey A and predict survey B: mean and scatter of x1, c and the residual along the host.
 
     data_b      dict with the columns of fit (mB ... groups), for the same kind of host variable; selection_b as in fit
+                host_prior defaults to the choice made in A
     bins        number of equal-count bins of the host variable, or their edges; along: which host variable.  p_low: two classes
+                if it varies, otherwise a single comparison for the whole sample. A known 0/1 host column also gets
+                two classes unless you give edges or request a single bin. Each class needs an effective size
+                (sum(w)**2 / sum(w**2)) of at least 10.
     zero_point  "frozen": survey A's M must hold in B.  "free": one offset between the surveys is removed first (it is reported)
     survey      which survey of A lends its own parameters, when A had several
     alpha, beta reference slopes of the residual mB - mu + alpha x1 - beta c; default: from A.  They define a plot, not a fit
     n_sim       SYNTHETIC copies of B, drawn at B's distances, hosts and errors through B's selection, each with parameters drawn
-                from their covariance in A (or from boot, the bootstrap of A)
+                from their covariance in A (or the covariance of boot, the bootstrap of A)
     Returns dict(table, chi2, dof, p, offset, err_offset, ...).  In the table pull = (observed - predicted) / error, where the
     error holds the sampling of B (err_sampling) and the parameter error of A (err_parameters).  p is for all rows together,
     with their covariance.  A failure says which quantity does not carry over; a wrong selection of B looks the same, so repeat
     with m_lim 0.2 mag brighter and fainter.  notes says when the errors of A are so wide that agreement means little.
+    Check for shared supernovae, host galaxies and calibration between A and B first. The comparison assumes independent samples.
     """
     from scipy.stats import f as f_dist
     if zero_point not in ("frozen", "free"):
@@ -1111,7 +1251,7 @@ def transfer(fit_a, data_b, selection_b=None, bins=3, along=0, n_sim=300, zero_p
     if not fit_a["converged"]:
         raise ValueError("the fit of survey A did not converge")
     sel = data_b.get("selection") if selection_b is None else selection_b
-    D = _Data(**{k: data_b[k] for k in INPUTS if data_b.get(k) is not None}, selection=sel)
+    D = _Data(**{k: data_b[k] for k in INPUTS if data_b.get(k) is not None}, selection=sel, host_prior=data_b.get("host_prior", fit_a["_data"].host_prior))
     lay, F, u0, (a, b) = fit_a["_layout"], fit_a["_free"], fit_a["_u"], fit_a["_range"]
     if D.q != lay.q:
         raise ValueError(f"survey A was fitted with {lay.q} host variables, survey B brings {D.q}")
@@ -1120,44 +1260,68 @@ def transfer(fit_a, data_b, selection_b=None, bins=3, along=0, n_sim=300, zero_p
     if alpha is None:
         alpha = float(f[1].mean())
     if beta is None:                                               # the slope of brightness with colour over both kinds of colour
-        s2, t2 = np.exp(2 * f[6]), np.exp(2 * f[7])
+        s2, t2 = np.exp(2 * f[6]), np.exp(2 * f[7]) / lay.dust_shape   # tau is the mean of E, its variance is tau^2 / shape
         beta = float(np.mean((f[2] * s2 + f[8] * t2) / (s2 + t2)))
-    if D.p is not None:
-        W, label = np.column_stack([D.p, 1 - D.p]), ["class 1 (p_low)", "class 0"]
+    prob = D.p
+    if prob is None and D.q and np.ndim(bins) == 0 and bins > 1:
+        x = D.h_obs[:, along]
+        if np.isin(x, (0., 1.)).all() and not D.h_obs_err[:, along].any():
+            prob = x
+    # Below this variation the squared contrast is at machine precision in the covariance.
+    constant_p = prob is not None and np.ptp(prob) <= np.sqrt(np.finfo(float).eps)
+    if constant_p:
+        W, label = np.ones((D.n, 1)), ["all"]
+    elif prob is not None:
+        W, label = np.column_stack([prob, 1 - prob]), ["class 1 (p_low)" if D.p is not None else "class 1", "class 0"]
     elif D.q:
         x = D.h_obs[:, along]
-        e = np.quantile(x, np.linspace(0, 1, bins + 1)) if np.ndim(bins) == 0 else np.asarray(bins, float)
+        e = np.quantile(x, np.linspace(0, 1, bins + 1)) if np.ndim(bins) == 0 else floats(bins)
+        if e.ndim != 1 or len(e) < 2 or not (e[1:] > e[:-1]).all() or e[0] > x.min() or e[-1] < x.max():
+            raise ValueError("bin edges must increase and cover all host values in B")
         j = np.clip(np.searchsorted(e, x, side="right") - 1, 0, len(e) - 2)
         W, label = np.eye(len(e) - 1)[j], [f"{e[i]:.3g} to {e[i + 1]:.3g}" for i in range(len(e) - 1)]
-        if (W.sum(0) < 10).any():
-            raise ValueError("a bin of the host variable holds fewer than 10 supernovae")
     else:
         W, label = np.ones((D.n, 1)), ["all"]
+    total = W.sum(0)
+    if D.q and not constant_p and ((total == 0) | (total ** 2 < (10 - 1e-12) * np.sum(W ** 2, axis=0))).any():
+        raise ValueError("a bin of the host variable holds fewer than 10 effective supernovae")
+    W = W / total
     free = zero_point == "free"
+    K = 6 * len(label) - int(free)
+    if n_sim <= K:
+        raise ValueError(f"n_sim must exceed {K} to estimate the covariance of {K} statistics")
     stat = lambda y: _table_statistics(y, D.mu, W, alpha, beta, free)         # noqa: E731
     obs = stat(D.y)
-    C = _spread(fit_a) if boot is None else np.cov(boot["draws"][fit_a["names"]].to_numpy().T)
+    C = _spread(fit_a, boot)
     v, U = np.linalg.eigh(C)
     B = U * np.sqrt(np.maximum(v, 0))
-    fixed, moved, lost = [], [], 0
+    fixed, moved = [], []
     for _ in range(n_sim):
         fixed.append(stat(_draw(F.full(u0), D, lay, rng, gi)[0]))
         y = _draw(F.full(np.clip(u0 + B @ rng.normal(size=len(u0)), a, b)), D, lay, rng, gi)[0]
-        lost = max(lost, int(np.isnan(y[0]).sum()))
         moved.append(stat(y))
     fixed, moved = np.array(fixed), np.array(moved)
     pred, tot, samp = moved.mean(0), moved.std(0, ddof=1), fixed.std(0, ddof=1)
     names = [(g, q, m) for g in label for q in ("x1", "c", "residual") for m in ("mean", "scatter")]
     t = pd.DataFrame(names + [("all", "residual", "mean")], columns=["host", "quantity", "statistic"])
     t["observed"], t["predicted"], t["err_sampling"], t["err_parameters"] = obs, pred, samp, np.sqrt(np.maximum(tot ** 2 - samp ** 2, 0))
-    t["pull"] = (obs - pred) / tot
+    t["pull"] = np.divide(obs - pred, tot, out=np.full_like(tot, np.nan), where=tot > 0)
     use = np.arange(len(obs) - 1)                                 # the overall mean residual follows from the bins
     if free:
         use = np.setdiff1d(use, [6 * (len(label) - 1) + 4])        # with a free zero point one mean residual is not independent
-    d, K = (obs - pred)[use], len(use)
-    T2 = float(d @ np.linalg.solve(np.cov(moved[:, use].T), d)) / (1 + 1 / n_sim)
+    # Compute the Mahalanobis distance from centred simulations directly. Forming and
+    # inverting their covariance squares the condition number for nearly identical bins.
+    scale = np.where(tot[use] > 0, tot[use], 1.)
+    Z = (moved[:, use] - pred[use]) / scale
+    d = (obs - pred)[use] / scale
+    coeff, _, rank, _ = np.linalg.lstsq(Z.T, d, rcond=np.sqrt(np.finfo(float).eps))
+    if rank < K or (np.ptp(moved[:, use], axis=0) == 0).any():
+        raise ValueError("singular prediction covariance: check the host bins and the number of independent simulations")
+    T2 = float(coeff @ coeff) * (n_sim - 1) / (1 + 1 / n_sim)
     p = float(f_dist.sf(T2 * (n_sim - K) / (K * (n_sim - 1)), K, n_sim - K)) if n_sim > K + 5 else np.nan
-    notes = [f"{lost} supernovae of B could not be drawn: the model says the survey would not have kept them"] * (lost > 0)
+    notes = []
+    if constant_p:
+        notes.append("p_low is effectively constant in B: only the whole population can be compared, with no host contrast")
     wide = t[t.err_parameters > 3 * t.err_sampling]
     if len(wide):
         notes.append(f"survey A leaves {len(wide)} of {len(t)} rows open by more than 3 times the sampling error of B: agreement there says little")
@@ -1183,6 +1347,7 @@ def world(n=1000, survey="near", host="class", seed=0, dust_shape=1.0, logistic=
     x1 this far apart), bend (extra slope of brightness with x1 below 0).  correlated=False switches off the correlations of
     the errors, limit=False the magnitude limit, pairs puts a share of the supernovae in the galaxy of another one.
     Returns the columns of fit, z, logm, logm_err, galaxy, host_true, selection, truth and SYNTHETIC = True.
+    Raises ValueError after 32 consecutive batches with no accepted supernovae.
     """
     from .sky import C_KMS, COSMO
     from scipy.special import ndtr
@@ -1195,10 +1360,20 @@ def world(n=1000, survey="near", host="class", seed=0, dust_shape=1.0, logistic=
         o = {k: np.concatenate([q[k] for q in w]) for k in w[0] if isinstance(w[0][k], np.ndarray)}
         o["galaxy"] = np.concatenate([[f"{u}-{g}" for g in q["galaxy"]] for u, q in zip(survey, w)])
         return o | dict(selection={u: q["selection"] for u, q in zip(survey, w)}, truth=w[0]["truth"], SYNTHETIC=True)
+    if host not in ("class", "linear"):
+        raise ValueError("host must be 'class' or 'linear'")
+    if not isinstance(n, (int, np.integer)) or n < 1:
+        raise ValueError("n must be a positive integer")
+    if not np.isfinite([noise, sigma_v, logm_err, width]).all() or min(noise, sigma_v, logm_err, width) < 0:
+        raise ValueError("noise, sigma_v, logm_err and width must be finite and nonnegative")
+    if not np.isfinite(dust_shape) or dust_shape <= 0:
+        raise ValueError("dust_shape must be positive and finite")
+    c_window, x1_window = _window("c_window", c_window), _window("x1_window", x1_window)
     q, S, rng, out, have = {**TRUTH, **truth}, SURVEYS[survey], np.random.default_rng(seed), [], 0
     g = np.linspace(*S["z"], 2000)
     d = COSMO.comoving_mpc(g)
     cum = np.cumsum(d ** 2 * np.gradient(d, g) * (1 + g) ** 0.5)
+    empty_batches = 0
     while have < n:
         N = int(max(3 * (n - have), 2000))
         z, gal = np.interp(rng.random(N), cum / cum[-1], g), np.arange(N)
@@ -1221,11 +1396,14 @@ def world(n=1000, survey="near", host="class", seed=0, dust_shape=1.0, logistic=
         C[:, [0, 1, 2], [0, 1, 2]] = sg ** 2
         for i, j, rho in ((0, 2, 0.6), (0, 1, 0.2), (1, 2, 0.1)):
             C[:, i, j] = C[:, j, i] = rho * sg[:, i] * sg[:, j] * correlated
-        e = np.einsum("nij,nj->ni", np.linalg.cholesky(C), rng.normal(size=(N, 3)))
+        e = np.einsum("nij,nj->ni", np.linalg.cholesky(C) if noise else C, rng.normal(size=(N, 3)))
         s_mu = 5 / np.log(10) * sigma_v / (C_KMS * z)
         o = dict(mB=mB + e[:, 0], x1=x + e[:, 1], c=u + E + e[:, 2], cov=C, mu=mu + rng.normal(0, s_mu), sigma_mu=s_mu, z=z, logm=measured,
                  logm_err=np.full(N, logm_err), host_true=H, galaxy=gal + have * 1000003, groups=np.full(N, survey))
-        o |= {"p_low": ndtr((10 - measured) / logm_err)} if host == "class" else {"host": measured - 10, "host_err": np.full(N, logm_err)}
+        if host == "class":
+            o["p_low"] = ndtr((10 - measured) / logm_err) if logm_err else H.copy()
+        else:
+            o.update(host=measured - 10, host_err=np.full(N, logm_err))
         k = np.ones(N, bool)
         if limit:
             t = rng.logistic(0, 0.6 * width, N) if logistic else rng.normal(0, width, N)
@@ -1233,6 +1411,9 @@ def world(n=1000, survey="near", host="class", seed=0, dust_shape=1.0, logistic=
         for col, win in (("c", c_window), ("x1", x1_window)):
             if win is not None:
                 k &= (o[col] > win[0]) & (o[col] < win[1])
+        empty_batches = 0 if k.any() else empty_batches + 1
+        if empty_batches >= 32:
+            raise ValueError(f"no SYNTHETIC supernova passed selection in {empty_batches} consecutive batches. Check the cuts and model")
         out.append({a: b[k] for a, b in o.items()})
         have += int(k.sum())
     o = {a: np.concatenate([b[a] for b in out])[:n] for a in out[0]}

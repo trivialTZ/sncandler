@@ -18,7 +18,7 @@ Python 3.10 or newer. The core needs only `numpy` 2, `scipy`, `pandas` and `astr
 | `all` | all of the above | |
 | `dev` | `pytest`, `ruff` and helpers | Changing the package |
 
-For an analysis that must stay reproducible, install a fixed version: put `@v0.9.2` after `.git`.
+For a reproducible analysis append a published tag or a specific commit after `.git@`. For a development checkout, keep the local changes and record `sncandler --version` and the installed dependency versions. Install from that checkout to use those changes.
 
 ## To change the code
 
@@ -45,5 +45,9 @@ The masses, star-formation rates and ages rest on star templates whose authors d
 |---|---|
 | `~/.cache/sncandler` | Replies of the archives and templates; safe to delete, slow to fetch again |
 | `~/.config/sncandler/sources.tsv` | Your private dataset table, merged into `sncandler data`. Keep paths and unreleased data here, never in the repository |
-| `$SNCANDLER_NO_DOWNLOAD=1` | Forbids fetching templates |
+| `$SNCANDLER_NO_DOWNLOAD=1` | Blocks the package's stellar template downloads. Archive queries and sncosmo's own model, passband and reference spectrum downloads are separate |
 | `$TNS_API_KEY`, `$TNS_TNS_ID`, `$TNS_MARKER_TYPE`, `$TNS_MARKER_NAME` | Your bot on the [Transient Name Server](https://www.wis-tns.org/bots). Without them TNS is not asked, and types and names come from SIMBAD |
+
+For an offline check, run `python -m pytest -q -ra` in the checkout. Missing optional dependencies and uncached templates appear in the skip summary. No live service credentials are required.
+
+`sncandler data --publishable` filters records by their policy text. A matching row can include paths from your private table. Check the release terms and the fields you intend to share. Use `sources.table(private=False)` for the bundled registry alone.

@@ -8,7 +8,7 @@
 **Give it a supernova's name. Get its host galaxy, spectra and ZTF light curve, with errors and sources.**
 
 [![CI](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml/badge.svg)](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.9.2-D97706)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.10.0-D97706)](CHANGELOG.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-2563EB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0D9488)](LICENSE)
 
@@ -77,13 +77,15 @@ Each picture is made by a script in [`examples/`](examples/README.md), from publ
 
 - **Mass, star formation and age are graded** `ok`, `weak` or `bad`. A `bad` value is left out of its column, and the reason is kept beside it.
 - **Large nearby galaxies are measured on images**, because catalogues cut them into pieces.
-- **Known mistakes come with the code:** 210 documented pitfalls (`sncandler traps`) and 66 curated public datasets (`sncandler data`). One of these, the Rubin previews, is not public yet: only data-rights holders can use it.
+- **Check the data before fitting.** Search 210 documented pitfalls with `sncandler traps` and 66 curated dataset records with `sncandler data`. Some records have access restrictions. Read the policy for the data release you use.
 
 ## Tested against published data
 
+Hosts, masses, light-curve fits and line velocities were run again with version 0.10.0. The other two rows are from 0.9.0; the [validation record](docs/VALIDATION.md) says what was repeated.
+
 | Question | Test | Result |
 |---|---|---|
-| Is it the published galaxy? | 779 supernovae from five samples | 751 agree; of 650 graded `firm`, 643 |
+| Is it the published galaxy? | 779 supernovae from five samples | 752 agree; of 653 graded `firm`, 646 |
 | Is the stellar mass right? | 446 SDSS galaxies against GSWLC-X2 | −0.06 dex, scatter 0.09 |
 | Also for large nearby galaxies? | 60 galaxies against z0MGS | −0.05 dex, scatter 0.10 (catalogue photometry: −0.34, 0.50) |
 | Are light-curve fits right? | 60 SALT2 fits against ZTF DR2 | x1 +0.004, scatter 0.05; c 0.000, scatter 0.010 |

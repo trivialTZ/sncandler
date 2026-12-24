@@ -41,6 +41,34 @@ class TestCeiling(unittest.TestCase):
         np.testing.assert_allclose(r.residual[:,0],a.sd**2)
         np.testing.assert_allclose(slack(-a.sd,a.sd**2,.36).rms_excess,.8*a.sd)
         np.testing.assert_allclose(slack(-.6,1.,.36).replacement,0.)
+
+    def test_dimensionless_slack(self):
+        for units in (1.,1.e-5):
+            with self.assertRaises(ValueError):
+                slack(10.*units,units**2,.1)
+        with self.assertRaises(ValueError):
+            slack(.5,1.,np.nan)
+
+    def test_paired_draws_and_large_response_origin(self):
+        a=self.p
+        g=project(a,self.K,self.s).g
+        y=self.x*.001
+        r=response(a,y)
+        # A change of time origin can change the raw moment, never the residual.
+        np.testing.assert_allclose(response(a,y+60000.).residual,r.residual,rtol=1.e-6)
+        q=slack(r.cov,r.v,g)
+        self.assertEqual(q.limit.shape,r.cov.shape)
+        np.testing.assert_allclose(q.limit[:,0],np.sqrt(r.v[:,0]*g))
+        from sncandler.delay_capacity import min_reweight_ratio
+        self.assertEqual(slack(r.cov,1.,g).limit.shape,r.cov.shape)
+        self.assertEqual(slack(r.cov,r.v[:,0],g).limit.shape,r.cov.shape)
+        self.assertEqual(min_reweight_ratio(q.rho,g).shape,r.cov.shape)
+
+    def test_missing_stratum_is_not_a_new_response_law(self):
+        s=self.s.astype(float)
+        s[0]=np.nan
+        with self.assertRaises(ValueError):
+            project(self.p,self.K,s)
     def test_miss(self):
         a=self.p
         h=.13
@@ -88,6 +116,18 @@ class TestRatio(unittest.TestCase):
 
 class TestMulti(unittest.TestCase):
     setUp=TestCeiling.setUp
+    def test_units(self):
+        import sncandler.delay_capacity as dc
+        a=self.p
+        r=dc.latent_moments(a,a.pr[:,None,:],self.K,self.s)
+        phi=np.c_[np.ones(4),[.1,.3,1.,7.]]
+        proj=dc.combine_latent(r,phi,True)
+        for scale in (1.e9,1.e-9):
+            np.testing.assert_allclose(dc.combine_latent(r,phi*[1.,scale],True),proj,atol=1.e-10)
+            t=dc.prepare(self.F*[1.,1.,scale,1.,1.],self.x*scale,self.m)
+            np.testing.assert_allclose(t.pr,a.pr,atol=1.e-10)
+            np.testing.assert_allclose(dc.project(t,self.K,self.s).g,dc.project(a,self.K,self.s).g,atol=1.e-10)
+
     def test_gram(self):
         import sncandler.delay_capacity as dc
         rng=np.random.default_rng(5)
@@ -133,6 +173,8 @@ class TestShape(unittest.TestCase):
         np.testing.assert_allclose(y.upper,[np.sqrt(2.75),0.])
         np.testing.assert_allclose(y.lower,y.upper)
         self.assertTrue((y.weights>=0.).all())
+        with self.assertRaises(ValueError):
+            cone_length(np.array([[1.,.5],[.1,1.]])*1.e-16,[1.e-8,1.e-8])
     def test_order(self):
         import sncandler.delay_capacity as dc
         a=self.p

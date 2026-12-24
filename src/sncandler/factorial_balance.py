@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
 from scipy.linalg import solve
+from .samples import floats
 
 
 @dataclass(frozen=True)
@@ -33,13 +34,13 @@ def layout(bits,features,unrestricted=None):
     Their scalings are held fixed during resampling.
     """
     from itertools import combinations
-    a=np.asarray(bits); f=np.asarray(features,float)
+    a=floats(bits); f=floats(features)
     if a.ndim!=2 or not np.all((a==0)|(a==1)):raise ValueError('Use binary labels')
     n,k=a.shape
     if not 1<=k<=5:raise ValueError('Choose one to five factors')
     if f.ndim!=2 or len(f)!=n or not np.isfinite(f).all():raise ValueError('Check features')
     p=f.shape[1]
-    r=np.full(p,-1) if unrestricted is None else np.asarray(unrestricted)
+    r=np.full(p,-1) if unrestricted is None else floats(unrestricted)
     if r.shape!=(p,) or not np.all(np.isin(r,np.arange(-1,k))):raise ValueError('Check allowed differences')
     r=r.astype(int)
     g=2**k
@@ -58,7 +59,8 @@ def layout(bits,features,unrestricted=None):
             for v in (0,1):mu[np.ix_(pat[:,h]==v,idx)]=f[np.ix_(a[:,h]==v,idx)].mean(0)
     rem=f-mu[group]
     sd=rem.std(0)
-    valid=sd>1.e-10
+    # Compare the residual dispersion with roundoff in the original units.
+    valid=sd>64*np.finfo(float).eps*np.max(np.abs(f),axis=0)
     z=rem/np.where(valid,sd,1.)
     ix,iy=np.where((r[None,:]!=np.arange(g-1)[:,None])&valid[None,:])
     G=np.eye(g)[group]
@@ -83,8 +85,8 @@ def fit_target(features,target,counts=None,penalty=1.,tol=2.e-9,maxiter=65):
     Features and target share units. Scale columns in advance to give the
     entries comparable importance. Inspect achieved discrepancies separately.
     """
-    x=np.asarray(features,float)
-    v=np.asarray(target,float)
+    x=floats(features)
+    v=floats(target)
     if x.ndim!=2 or not len(x) or v.shape!=(x.shape[1],):
         raise ValueError('One target per feature and a nonempty sample required')
     if not np.isfinite(x).all() or not np.isfinite(v).all():
@@ -96,11 +98,11 @@ def fit_target(features,target,counts=None,penalty=1.,tol=2.e-9,maxiter=65):
 
 def _solve(A,group,g,counts,penalty,tol,maxiter):
     n,k=A.shape
-    m=np.ones(n) if counts is None else np.asarray(counts,float)
+    m=np.ones(n) if counts is None else floats(counts)
     if m.shape!=(n,) or not np.isfinite(m).all() or (m<0).any():raise ValueError('Check multiplicities')
     sizes=np.bincount(group,weights=m,minlength=g)
     if sizes.min()<=0:raise ValueError('No support for one or more cells')
-    if not (penalty>=0 and np.isfinite(penalty)):raise ValueError('Use nonnegative finite penalty')
+    if not (0<=penalty<np.inf and 0<tol<np.inf):raise ValueError('Use finite nonnegative penalty and positive tolerance')
     if penalty==0:
         return m/sizes[group],dict(it=0,error=0.,loss=0.)
     b=np.zeros(k);b[:g]=1.

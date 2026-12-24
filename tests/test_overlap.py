@@ -58,6 +58,28 @@ class Balance(unittest.TestCase):
             overlap_weights(x, np.arange(8) % 2, -np.ones(8))
         np.testing.assert_allclose(overlap_weights(x * 0, np.arange(8) % 2), 0.5)
 
+    def test_only_the_draw_sets_the_numerical_scale(self):
+        x = np.array([0., 1., 2., 3., 1.e14])[:, None]
+        g = np.array([0, 1, 0, 1, 1])
+        got = overlap_weights(x, g, [1., 1., 1., 1., 0.])
+        np.testing.assert_allclose(got[:-1], overlap_weights(x[:-1], g[:-1]))
+        self.assertEqual(got[-1], 0.)
+
+    def test_separation_with_ties_and_an_extreme_but_supported_case(self):
+        for x in ([0., 1., 1., 2.], [-1., -1.e-11, 1.e-11, 1.]):
+            with self.assertRaises(ValueError):
+                overlap_weights(np.array(x)[:, None], [0, 0, 1, 1])
+        # An extreme fitted probability alone is not a separating direction.
+        x = np.array([-1.e3, -1., 0., 1., 2., 3., 1.e3])[:, None]
+        g = np.array([0, 0, 1, 0, 1, 1, 1])
+        a = overlap_weights(x, g)
+        self.assertLess(a.min(), 1.e-8)
+        np.testing.assert_allclose((a*g)@x, (a*(1-g))@x, atol=1.e-6)
+        counts = np.array([[1]*7, [0, 1, 1, 1, 1, 1, 0]])
+        together = overlap_weights(x, g, counts)
+        np.testing.assert_allclose(together[1], overlap_weights(x, g, counts[1]), atol=1.e-7)
+        np.testing.assert_allclose(together, overlap_weights(x, g, counts[::-1])[::-1], atol=1.e-7)
+
 
 if __name__ == "__main__":
     unittest.main()

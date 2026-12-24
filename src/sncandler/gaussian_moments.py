@@ -16,6 +16,9 @@ from functools import lru_cache
 
 import numpy as np
 
+from ._covariance import check_covariance
+from .samples import floats
+
 
 def weighted_monomials(observed, covariance, axes, derivative):
     """Return a cached callable for rowwise corrected monomials.
@@ -28,17 +31,15 @@ def weighted_monomials(observed, covariance, axes, derivative):
     in any order. An empty tuple gives the measured weight itself. Each call
     returns a new array, so a result may be changed in place.
     """
-    o, v = np.asarray(observed, float), np.asarray(covariance, float)
+    o, v = floats(observed), check_covariance(covariance)
     if o.ndim != 2 or v.shape != (len(o), o.shape[1], o.shape[1]):
         raise ValueError("observed and covariance dimensions do not match")
     n, d = o.shape
     axes = tuple(axes)
     if len(set(axes)) != len(axes) or any(a < 0 or a >= d for a in axes):
         raise ValueError("invalid derivative axes")
-    if not np.isfinite(o).all() or not np.isfinite(v).all():
+    if not np.isfinite(o).all():
         raise ValueError("inputs must be finite")
-    if not np.allclose(v, v.transpose(0, 2, 1), atol=1e-11, rtol=1e-10):
-        raise ValueError("covariance must be symmetric")
 
     @lru_cache(None)
     def moment(indices, orders):

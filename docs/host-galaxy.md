@@ -46,7 +46,13 @@ Survey catalogues cut a large galaxy into pieces, and their numbers for it can b
 | `--out DIR` | Writes the card as `.json` and `.csv`, and a picture; `--theme dark` for a dark one |
 | `--json`, `--lang en\|zh` | Machine-readable output; card in English or Chinese |
 
-From Python: `hostcard.host("SN 2011fe")`. To identify hosts only, for a table of positions: `sncandler hosts table.csv --out hosts.csv --workers 4`.
+Use `hostcard.host("SN 2011fe")` from Python. For a table of positions with a documented CMB-frame redshift for distances, run
+
+```bash
+sncandler hosts table.csv --out hosts.csv --workers 4 --z-cmb-column z_cmb
+```
+
+Keep `z` heliocentric. The distance column is used only when requested. If a requested value is missing, the physical scale and mass proxy are unavailable for that row. From Python use `query.find_hosts(..., z_cmb_column="z_cmb")`. Guard parallel calls with `if __name__ == "__main__":` in a script. Use `--find --json` on a single position to keep the list of services that failed alongside the match.
 
 ## How to read the match
 

@@ -12,68 +12,107 @@ import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
 
+from ._arrays import floats
 from .sky import chord, chord_to_arcsec, unit_vectors
 
 NO_NAME = {"nan", "none", "null", "n/a", "na", "<na>", "nat", "unknown", "anonymous", "anon", "-1", "-9", "-99", "-999", "-9999"}
 
 
+def _text(x):
+    # One catalogue may have cast integer IDs to float to accommodate missing
+    # cells. Keep leading zeroes and all other characters in textual IDs.
+    if isinstance(x, (float, np.floating)) and np.isfinite(x) and x.is_integer():
+        return str(int(x))
+    return (x.decode() if isinstance(x, bytes) else str(x)).strip()
+
+
 def is_missing(name):
     """True for what tables write when there is no name or id: empty, nan, None, N/A, unknown, dashes, and the codes -1, -9, -99 ..."""
-    k = re.sub(r"\.0*$", "", str(name).strip().lower())
+    k = re.sub(r"\.0*$", "", _text(name).lower())
     return k in NO_NAME or not k.strip("-\u2013\u2014.?* ")
 
 
-def floats(v):
-    """v as a float array in which masked, pd.NA and None entries are nan.  np.asarray would use the value under a mask as data."""
-    if isinstance(v, np.ma.MaskedArray):
-        return np.asarray(np.ma.filled(v.astype(float), np.nan))          # an astropy column stays a column otherwise
-    if isinstance(v, (pd.Series, pd.DataFrame, pd.Index, pd.api.extensions.ExtensionArray)):
-        return v.to_numpy(float, na_value=np.nan)
-    return np.asarray(v, float)
+def row_labels(labels, n, name):
+    """Check one survey or fold label per row before casting labels to text."""
+    raw = np.asarray(labels, object)
+    if raw.shape != (n,):
+        raise ValueError(f"{name} has shape {raw.shape}, need ({n},)")
+    bad = np.ma.getmask(labels) | pd.isna(raw)
+    bad |= np.array([not _text(x) for x in raw], dtype=bool)
+    if np.any(bad):
+        k = np.flatnonzero(bad)
+        rows = ", ".join(map(str, k[:8])) + (", ..." if len(k) > 8 else "")
+        raise ValueError(f"{len(k)} of {n} rows have no {name} label (rows {rows})")
+    return np.asarray(labels)
 
 
-def host_key(host, n=None):
+def host_key(host, n=None, *, zero_is_missing=None):
     """Host ids as text, with a name of its own for every row whose id is missing (is_missing, or masked), and a warning with their
     number.  Every fold, bootstrap and cluster error of the package goes through this.  n: rows there must be.
 
     0 is an id, unless at least 5 rows have it, more than 3 times as many as any other id (which then has at most 10): that is a
-    table that writes 0 for "no host", as SNANA files do in HOSTGAL_OBJID."""
-    m = np.ma.getmaskarray(host) if isinstance(host, np.ma.MaskedArray) else None
-    h = np.asarray(host).astype(str)
+    table that writes 0 for "no host", as SNANA files do in HOSTGAL_OBJID.  Set zero_is_missing explicitly
+    if the catalogue convention is known. With False a zero ID gets a reserved group label so that a later
+    resampling step cannot mistake it for missing. Pass large IDs as strings or integers to preserve every digit."""
+    # Converting pandas nullable Int64 or [int, nan] to a plain numpy array first rounds long IDs.
+    h = np.asarray(host, dtype=object)
     if h.ndim != 1 or (n is not None and len(h) != n):
         raise ValueError(f"host ids have shape {h.shape}, the sample has {n if n is not None else 'one id per'} rows")
+    h = np.where(np.ma.getmask(host), None, h)
+    h = np.array([_text(x) for x in h], dtype=str)
     u, gi, count = np.unique(h, return_inverse=True, return_counts=True)
     none, zero = np.array([is_missing(k) for k in u], bool), np.isin(u, ("0", "0.0"))
     most = count[~none & ~zero].max(initial=0)
-    zero &= (count >= 5) & (count > 3 * most) & (most <= 10)
-    miss = (none | zero)[gi] if m is None else (none | zero)[gi] | m
+    zero &= (count >= 5) & (count > 3 * most) & (most <= 10) if zero_is_missing is None else zero_is_missing
+    miss = (none | zero)[gi]
     if miss.any():
         warnings.warn(f"{int(miss.sum())} of {len(h)} rows have no host id{' (0 is read as none)' if zero.any() else ''}: "
                       "each is treated as a host of its own", stacklevel=3)
         h = h.astype(object)
-        h[miss] = [f"~no id, row {i}" for i in np.flatnonzero(miss)]        # sorts last, so the order of real ids is unchanged
+        prefix = "~no id, row "
+        while any(k.startswith(prefix) for k in u):
+            prefix = "~" + prefix
+        h[miss] = [f"{prefix}{i}" for i in np.flatnonzero(miss)]
         h = h.astype(str)
+    if zero_is_missing is not None and not zero_is_missing:
+        for value in ("0", "0.0"):
+            if value in u:
+                alias = f"~host id {value}"
+                while alias in u:
+                    alias = "~" + alias
+                h = np.where(h == value, alias, h)
     return h
 
 
 def normal_name(s):
     """'SN 2011fe', 'sn2011fe', 'AT  2011fe' -> '2011fe'; '1234.0' -> '1234'.  Purely a string rule; survey ids pass through in
     lower case."""
-    k = re.sub(r"\s+", " ", str(s).strip().lower())
+    k = re.sub(r"\s+", " ", _text(s).lower())
     return re.sub(r"^(\d+)\.0+$", r"\1", re.sub(r"^(sn|at)[-_ ]?(?=\d{4})", "", k))
+
+
+def _positions(ra, dec, radius):
+    if not 0 <= radius <= 180 * 3600:
+        raise ValueError("radius must be in arcsec between 0 and 648000")
+    return np.flatnonzero((ra >= 0) & (ra <= 360) & (np.abs(dec) <= 90))
 
 
 def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, dz=0.02, peak=None, dt=35.0, survey=None):
     """Give every row an sn_id, shared by rows of the same physical supernova.
 
-    Rows join on a shared normalised name (bare numbers only within one survey, since '1234' means different objects
-    in two surveys; placeholders such as N/A never) or on position within radius arcsec, nearest pairs first, provided the
+    Rows join on a shared normalised name (give survey= for multiple surveys so numeric ids stay local to one survey),
+    even when other columns disagree. Inspect conflicts before using those matches. Position matches require
+    valid degrees (RA 0 to 360, Dec -90 to 90) within radius arcsec, nearest pairs first, provided the
     redshifts agree to dz and, if a peak date column is given, the dates to dt days: one galaxy can host two supernovae.  The
     two whole groups must agree, so a row without a date cannot link two supernovae whose dates differ.
     Returns (table with sn_id, report).  report['refused_pairs'] are neighbours kept apart.  report['conflicts'] lists the
     groups to read by hand, with the reason: members that disagree in position (5 arcsec), redshift (0.01) or date (dt),
     and rows without redshift or date that match two different supernovae.
     """
+    if "sn_id" in t:
+        raise ValueError("rename the original sn_id column before assigning merged sn_id values")
+    if not (dz >= 0 and dt >= 0):
+        raise ValueError("dz and dt must be non-negative")
     t = t.reset_index(drop=True).copy()
     n = len(t)
     par, members = list(range(n)), {i: [i] for i in range(n)}
@@ -102,18 +141,21 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
         a, b = members[find(i)], members[find(j)]
         return any(abs(v[i] - v[j]) > tol or span(v, a + b) > max(tol, span(v, a), span(v, b)) for v, tol in ((zz, dz), (tt, dt)))
     seen, by = {}, {"name": 0, "position": 0}
-    sv = t[survey].astype(str).to_numpy() if survey else np.array([""] * n)
-    for col in names:
+    sv = t[survey] if survey else None
+    for col in ((names,) if isinstance(names, str) else names):
         for i, v in enumerate(t[col]):
             if is_missing(v):
                 continue
             k = normal_name(v)
-            k = f"{sv[i]}:{k}" if k.isdigit() else k
+            if k.isdigit() and sv is not None:
+                if is_missing(sv[i]):
+                    continue
+                k = (_text(sv[i]), k)
             if k in seen:
                 by["name"] += join(seen[k], i)
             else:
                 seen[k] = i
-    ok = np.flatnonzero(np.isfinite(alpha) & np.isfinite(delta))
+    ok = _positions(alpha, delta, radius)
     refused, xyz = [], np.full((n, 3), np.nan)
     if len(ok):
         xyz[ok] = unit_vectors(alpha[ok], delta[ok])
@@ -142,23 +184,56 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
 
 def crossmatch(a, b, radius=1.0, ra="ra", dec="dec"):
     """Nearest row of b for each row of a.  Returns (index into b or -1, separation in arcsec, number of b rows inside radius).
-    A row without a position matches nothing: -1, nan, 0."""
+    A missing or out-of-range position (RA 0 to 360, Dec -90 to 90 degrees) matches nothing: -1, nan, 0."""
     out = np.full(len(a), -1), np.full(len(a), np.nan), np.zeros(len(a), int)
     (ax, ay), (bx, by) = ((floats(t[ra]), floats(t[dec])) for t in (a, b))
-    p, q = np.flatnonzero(np.isfinite(ax) & np.isfinite(ay)), np.flatnonzero(np.isfinite(bx) & np.isfinite(by))
+    p, q = _positions(ax, ay, radius), _positions(bx, by, radius)
     if not len(p) or not len(q):
         return out
     tree, u = cKDTree(unit_vectors(bx[q], by[q])), unit_vectors(ax[p], ay[p])
     d, j = tree.query(u)
-    s = np.degrees(2 * np.arcsin(np.clip(d / 2, 0, 1))) * 3600
-    out[0][p], out[1][p] = np.where(s <= radius, q[j], -1), np.where(s <= radius, s, np.nan)
-    out[2][p] = [len(x) for x in tree.query_ball_point(u, chord(radius))]
+    limit = chord(radius)
+    out[0][p], out[1][p] = np.where(d <= limit, q[j], -1), np.where(d <= limit, chord_to_arcsec(d), np.nan)
+    out[2][p] = tree.query_ball_point(u, limit, return_length=True)
     return out
 
 
+def validation_groups(sn_id, host, *, zero_is_missing=None):
+    """Link repeated records of one physical SN and all SNe in one galaxy for resampling.
+
+    Use reviewed sn_id from merge_supernovae and a common host ID system. Conflicting
+    assignments keep both hosts together. Missing IDs create no links. Zero is a valid
+    sn_id. This does not remove the extra weight of duplicate measurements in a fit.
+    """
+    sn = np.asarray(sn_id, dtype=object)
+    if sn.ndim != 1:
+        raise ValueError("give one sn_id per row")
+    sn = np.where(np.ma.getmask(sn_id), None, sn)
+    h = host_key(host, len(sn), zero_is_missing=zero_is_missing)
+    parent = list(range(len(h)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for ids in (sn, h):
+        first = {}
+        for i, value in enumerate(ids):
+            if not is_missing(value):
+                j = first.setdefault(_text(value), i)
+                parent[root(i)] = root(j)
+    return np.array([f"group:{root(i)}" for i in range(len(h))], dtype=str)
+
+
 def host_folds(host, n_folds=5, seed=0):
-    """Cross-validation folds that never split a host galaxy between training and test.  Host ids go through host_key."""
+    """Keep hosts together, using at most n_folds folds. For multiple releases pass validation_groups as host."""
+    if not isinstance(n_folds, (int, np.integer)) or n_folds < 2:
+        raise ValueError("n_folds must be an integer of at least two")
     u, gi = np.unique(host_key(host), return_inverse=True)
+    if len(u) < 2:
+        raise ValueError("cross-validation needs at least two independent groups")
     f = np.arange(len(u)) % n_folds
     np.random.default_rng(seed).shuffle(f)
     return f[gi]

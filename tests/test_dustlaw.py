@@ -1,11 +1,11 @@
-"""Offline tests of dustlaw on SYNTHETIC inputs and published coefficients.  Run: python -m unittest tests.test_dustlaw"""
-import importlib.util, sys, unittest, unittest.mock, warnings
+"""Offline tests of dustlaw on SYNTHETIC inputs and published coefficients. Run with python -m pytest tests/test_dustlaw.py"""
+import importlib.util, sys, unittest, unittest.mock
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 from sncandler import dustlaw as D, measure as M
 
-HAS = {m: importlib.util.find_spec(m) is not None for m in ("extinction", "sncosmo", "dust_extinction")}
+HAS = {m: importlib.util.find_spec(m) is not None for m in ("extinction", "sncosmo", "iminuit", "dust_extinction")}
 W = np.geomspace(1100, 30000, 300)
 
 
@@ -100,13 +100,9 @@ class Costs(unittest.TestCase):
         with self.assertRaises(KeyError):
             D.cost_from_rv(3.1, "cardelli")
 
-    @unittest.skipUnless(HAS["sncosmo"], "sncosmo not installed")
+    @unittest.skipUnless(HAS["sncosmo"] and HAS["iminuit"], "requires sncandler[salt]")
     def test_refit_reproduces_supplement(self):
-        warnings.simplefilter("ignore")
-        try:
-            r = D.cost_by_refit(3.1, "ccm89", ("ztfg", "ztfr", "ztfi"), 0.05)
-        except Exception as e:                        # model files not cached and no network
-            self.skipTest(f"sncosmo model unavailable: {e}")
+        r = D.cost_by_refit(3.1, "ccm89", ("ztfg", "ztfr", "ztfi"), 0.05)
         self.assertAlmostEqual(r["cost"], 4.0326, delta=0.01)
 
 

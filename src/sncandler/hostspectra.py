@@ -19,9 +19,13 @@ What a number stands for (column `represents`): 'centre' (a fibre or aperture on
 when known), 'whole galaxy' (an aperture holding most of the light, or fibre_to_total), 'supernova site' (an aperture on the
 supernova), 'off-centre' (anything else).  combine never mixes these.
 
-Units.  Line fluxes in the spectrum's flux unit x A (attrs['flux_unit'] erg/s/cm2/A or None = relative); EWs rest A, emission
-positive; log SFR in Msun/yr (Kroupa, Kennicutt & Evans 2012) inside the aperture, or a 95 % limit without dust correction: log_sfr_ha_ap_upper
-(Halpha not detected) or _lower (Halpha detected, Hbeta not: the dust is unknown); log_sfr_ha_ap_unclipped lets the dust correction go
+Units.  Line fluxes in the spectrum's flux unit x A (attrs['flux_unit'] erg/s/cm2/A or None = relative).
+The measurement column flux_unit converts each line flux and its error to erg/s/cm2 (nan for relative flux).
+EWs rest A, emission
+positive; log SFR in Msun/yr (Kroupa, Kennicutt & Evans 2012) inside the aperture. For non-detections the 95 % limits without
+dust correction are log_sfr_ha_ap_upper (Halpha not detected) or _lower (Halpha detected, Hbeta not). For AGN and composite
+spectra _upper instead gives the conditional bound from attributing all Balmer-corrected Halpha to young stars,
+marked log_sfr_ha_ap_limit_kind = 'agn_halpha'. log_sfr_ha_ap_unclipped lets the dust correction go
 below zero with the noise (for means over many galaxies); E(B-V) mag (CCM89, Case B 2.86); 12+log O/H on
 named calibrations; indices in rest-air A (Dn4000 dimensionless) at zero velocity dispersion and 2.51 A FWHM when a stellar
 model exists (dn4000, hda, hbeta_abs, mgfe; the measured values as *_raw); ages log10 yr, [Z/H] dex, light-weighted over the
@@ -47,10 +51,12 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -61,8 +67,8 @@ import numpy as np
 import pandas as pd
 
 from . import hostspec as H
-from . import query, sky
-from ._redshifts import positive_flag
+from . import _env, query, sky
+from ._redshifts import Z_MIN, positive_flag
 from .query import SourceDown
 
 SKYSERVER = "https://skyserver.sdss.org/dr17/SkyServerWS/SearchTools/SqlSearch"
@@ -81,7 +87,8 @@ DC = {"6dfgs": ("6dFGS", "fibre", 3.35, "air", 1000.0), "2dfgrs": ("2dFGRS", "fi
       "sami": ("SAMI", "aperture", np.nan, "air", 4300.0), "wigglez": ("WiggleZ", "fibre", 1.05, "air", 1300.0),
       "2qz": ("2QZ", "fibre", 1.05, "air", 600.0), "2slaq": ("2SLAQ", "fibre", 1.05, "air", 1300.0)}
 COLUMNS = ["survey", "release", "kind", "id", "ra", "dec", "sep_arcsec", "sep_sn_arcsec", "aperture_arcsec", "wave_min", "wave_max",
-           "resolution", "snr", "z", "z_err", "z_ok", "primary", "flux_calibrated", "size_mb", "covers_centre", "covers_sn", "url", "access", "note"]
+           "resolution", "snr", "z", "z_err", "z_ok", "primary", "flux_calibrated", "size_mb", "covers_centre", "covers_sn", "url", "access", "note",
+           "coadd_id"]
 
 
 def flag(what, code, text, level="note"):
@@ -96,34 +103,36 @@ def _post(url, body, check=None, timeout=60, suffix="json", refresh=False):
     data = json.dumps(body, sort_keys=True).encode()
     host = urllib.parse.urlsplit(url).netloc
     path = query.cache_dir() / host / f"{hashlib.sha1(url.encode() + b'|' + data).hexdigest()}.{suffix}"
-    if path.exists() and not refresh:
+    if path.exists() and not (refresh or getattr(query._LOCAL, "refresh", False)):
         b = path.read_bytes()
         if not check or not check(b):
             return b
+    if getattr(query._LOCAL, "cache_only", False):
+        raise SourceDown(f"{host}: not in the cache")
     n_bad, t_bad = query._down.get(host, (0, 0.0))
     if n_bad >= query.DOWN_AFTER and time.time() - t_bad < query.DOWN_FOR:
         raise SourceDown(f"{host}: failed {n_bad} times in a row, not asked again for {query.DOWN_FOR:.0f} s")
     err, ours = "", False
     for k in range(2):
-        wait = query.MIN_GAP.get(host, query.MIN_GAP["default"]) - (time.time() - query._last.get(host, 0))
-        if wait > 0:
-            time.sleep(wait)
-        query._last[host] = time.time()
         try:
             req = urllib.request.Request(url, data=data, headers={"User-Agent": query.AGENT, "Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=timeout, context=query._tls()) as r:
-                b = r.read()
+            with query._Slot(host):
+                query._turn(host)
+                with urllib.request.urlopen(req, timeout=timeout, context=query._tls()) as r:
+                    b = r.read()
             err = check(b) if check else ""
             if not err:
                 query._down.pop(host, None)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix(f".tmp{os.getpid()}")
+                tmp = path.with_suffix(f".tmp{os.getpid()}.{threading.get_ident()}")
                 tmp.write_bytes(b)
                 tmp.replace(path)
                 with open(path.parent / "INDEX.jsonl", "a") as f:
                     f.write(json.dumps({"file": path.name, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "url": url, "post": body}) + "\n")
                 return b
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as e:
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
             err = f"{type(e).__name__}: {e}"
             ours = isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500 and e.code != 429
             if ours or "timed out" in str(e).lower():
@@ -145,7 +154,9 @@ def _json_list(b):
 def _sql(cmd, first):
     b = query.fetch(SKYSERVER, {"format": "csv", "cmd": cmd}, lambda x: "" if x[:6] == b"#Table" else "not a table: " + x[:100].decode("utf-8", "replace"), suffix="csv", timeout=180)
     t = pd.read_csv(io.BytesIO(b), comment="#")
-    return t if first in t.columns else pd.DataFrame()
+    if first not in t.columns:
+        raise SourceDown(f"SkyServer reply missing column {first}")
+    return t
 
 
 def _votable(b):
@@ -220,21 +231,26 @@ def _datacentral(ra, dec, radius):
     t = _votable(b)
     if not len(t):
         return pd.DataFrame(columns=COLUMNS)
-    rows = []
+    rows, combined = [], {}
     for r in t.itertuples():
         key = next((k for k in DC if str(r.obs_collection).lower().startswith(k)), None)
         sv, kind, ap, frame, R = DC.get(key, (str(r.obs_collection), "fibre", np.nan, "air", np.nan))
         sub = str(getattr(r, "dataproduct_subtype", "") or "")
         rows.append(dict(survey=sv, release=str(r.obs_collection), kind=kind, id=f"{r.target_name}:{sub}:{str(r.access_url).rsplit('IDX=', 1)[-1]}",
+                         target_name=r.target_name,
                          ra=float(r.s_ra), dec=float(r.s_dec), aperture_arcsec=ap, wave_min=float(r.em_min) * 1e10, wave_max=float(r.em_max) * 1e10,
                          resolution=float(r.em_res_power) if np.isfinite(r.em_res_power) else R, snr=float(r.em_snr) if np.isfinite(r.em_snr) else np.nan,
                          z=float(r.redshift) if np.isfinite(r.redshift) and r.redshift > -1 else np.nan, z_ok=bool(np.isfinite(r.redshift) and r.redshift > -1),
                          primary=sub in ("combined", "") or kind == "aperture", flux_calibrated=False, size_mb=0.05, access="public", url=str(r.access_url),
                          note=f"{sub} {getattr(r, 'band_name', '') or ''} frame {frame}".strip()))
-    t = pd.DataFrame(rows)
-    has_comb = set(t.loc[t.primary, "id"].str.split(":").str[0])
-    t.loc[~t.primary & t.id.str.split(":").str[0].isin(has_comb), "note"] += "; single epoch of a combined spectrum"
-    return _rows(t)
+        if sub == "combined" and pd.notna(r.target_name) and str(r.target_name).strip():
+            combined.setdefault((rows[-1]["release"], r.target_name), set()).add(rows[-1]["id"])
+    for row in rows:
+        parents = combined.get((row["release"], row["target_name"]), ())
+        if not row["primary"] and len(parents) == 1:
+            row["coadd_id"] = next(iter(parents))
+            row["note"] += "; single epoch of a combined spectrum"
+    return _rows(pd.DataFrame(rows))
 
 
 def _lamost(ra, dec, radius):
@@ -336,7 +352,8 @@ def search(ra, dec, radius=3.0, sn=None, surveys=tuple(SOURCES), ned=False):
     holds the centre or the supernova (sn = (ra, dec)).  One row per spectrum (COLUMNS): survey, kind ('fibre', 'aperture',
     'ifu', 'slit'), id, position, sep_arcsec from the centre and sep_sn_arcsec from the supernova, aperture_arcsec (fibre or
     aperture RADIUS; for a cube its half-width), wavelength range (A), resolution R, snr (the archive's own median S/N where it
-    gives one), z, z_ok, primary, flux_calibrated, size_mb, covers_centre / covers_sn (cubes), url, access, note.
+    gives one), z, z_ok, primary, flux_calibrated, size_mb, covers_centre / covers_sn (cubes), url, access, note,
+    coadd_id (a Data Central epoch's combined spectrum when uniquely identified in the same collection).
     attrs['down'] = {source: reason} for archives that did not answer (not the same as 'nothing there'); attrs['asked'].
     NED (published slit spectra by object name) only with ned=True.  Positions are sent to public archives."""
     rows, down, asked = [], {}, []
@@ -346,7 +363,7 @@ def search(ra, dec, radius=3.0, sn=None, surveys=tuple(SOURCES), ned=False):
         asked.append(k)
         try:
             t = SOURCES[k](ra, dec, radius, sn=sn) if k == "MUSE" else SOURCES[k](ra, dec, radius)
-        except (SourceDown, ValueError, KeyError) as e:
+        except (SourceDown, ValueError, KeyError, AttributeError, TypeError) as e:
             down[k] = f"{type(e).__name__}: {e}"[:300]
             continue
         if len(t):
@@ -414,7 +431,10 @@ def fetch(row, max_mb=0.0, timeout=120):
     elif sv == "DESI":
         q = urllib.parse.urlencode(dict(include="sparcl_id,targetid,redshift,flux,ivar,mask,wavelength,wave_sigma", format="json", dataset_list=f"DESI-{r['release']}"))
         d = json.loads(_post(f"{SPARCL}/spectras/?{q}", [r["url"]], lambda x: "" if x[:1] == b"[" and b"wavelength" in x[:200000] else "no spectrum in the reply", timeout=timeout))
-        t = H.read_desi(next(x for x in d if isinstance(x, dict) and "flux" in x))
+        matches = [x for x in d if isinstance(x, dict) and "flux" in x and str(x.get("sparcl_id")) == str(r["url"])]
+        if len(matches) != 1:
+            raise SourceDown(f"SPARCL returned {len(matches)} spectra for ID {r['url']}")
+        t = H.read_desi(matches[0])
     elif sv == "LAMOST":
         b = query.fetch(r["url"], None, _fits_ok, suffix="fits", timeout=timeout)
         t = H.read_lamost(io.BytesIO(gzip.decompress(b) if b[:2] == b"\x1f\x8b" else b))
@@ -428,7 +448,12 @@ def fetch(row, max_mb=0.0, timeout=120):
 
         def get(refresh):
             lk = _votable(query.fetch(r["url"], None, _vot_ok, suffix="xml", timeout=timeout, refresh=refresh))
-            u = str(lk.loc[lk.semantics.astype(str) == "#this", "access_url"].iloc[0])
+            if not {"semantics", "access_url"}.issubset(lk.columns):
+                raise SourceDown(f"{sv}: incomplete DataLink reply")
+            links = lk.loc[lk.semantics.astype(str) == "#this", "access_url"].dropna()
+            if not len(links) or not str(links.iloc[0]).strip():
+                raise SourceDown(f"{sv}: DataLink did not give a spectrum URL")
+            u = str(links.iloc[0]).strip()
             return u, query.fetch(u, None, _fits_ok, suffix="fits", timeout=timeout)
         try:
             u, b = get(False)
@@ -438,7 +463,8 @@ def fetch(row, max_mb=0.0, timeout=120):
         R = r.get("resolution")
         t = H.read_slit(p, frame, fwhm=(6000.0 / R) if R and np.isfinite(R) else np.nan)
     t.attrs.update(survey=sv, id=r["id"], kind=r["kind"], aperture_arcsec=r.get("aperture_arcsec"), ra=r.get("ra"), dec=r.get("dec"),
-                   flux_calibrated=bool(r.get("flux_calibrated")) and t.attrs.get("flux_unit") is not None, z_archive=r.get("z"),
+                   flux_calibrated=_positive(r.get("flux_calibrated")) and t.attrs.get("flux_unit") is not None,
+                   z_archive=r.get("z"), z_ok=_positive(r.get("z_ok", True)), coadd_id=r.get("coadd_id"),
                    content=hashlib.sha1(np.ascontiguousarray(t["flux"].to_numpy(float)).tobytes()).hexdigest()[:16])
     return t
 
@@ -462,14 +488,15 @@ def templates(name="emiles", download=False):
     url = f"https://raw.githubusercontent.com/micappe/ppxf_data/main/{fn}"
     if not download:
         raise FileNotFoundError(f"{fn} not found: templates('{name}', download=True) fetches it ({size:.1f} MB) from {url} into {local.parent}")
+    if _env("NO_DOWNLOAD"):
+        raise FileNotFoundError(f"{fn} not found locally and SNCANDLER_NO_DOWNLOAD forbids fetching it")
     b = query.fetch(url, None, lambda x: "" if x[:2] == b"PK" else "not an npz", suffix="npz", timeout=600)
     local.parent.mkdir(parents=True, exist_ok=True)
-    tmp = local.with_suffix(".tmp")
+    tmp = local.with_suffix(f".tmp{os.getpid()}.{threading.get_ident()}")
     tmp.write_bytes(b)
     tmp.replace(local)
     cached = query.cache_dir() / "raw.githubusercontent.com" / f"{hashlib.sha1(url.encode()).hexdigest()}.npz"
-    if cached.exists():
-        cached.unlink()                                             # keep one copy, under its own name
+    cached.unlink(missing_ok=True)                                 # keep one copy, under its own name
     return local
 
 
@@ -485,6 +512,8 @@ def _ppxf_ready(tpl):
 
 # ------------------------------------------------------------------ measuring
 LINES = ("Halpha", "Hbeta", "NII6584", "OIII5007", "SII6716", "SII6731")
+LINE_FLUXES = tuple("f_" + n for n in LINES)
+COMBINED_FLUX_UNIT = 1e-17                            # erg/s/cm2
 CLASS_MAP = {"SF": "star-forming", "N2SF": "star-forming", "COMP": "composite", "SEY": "AGN", "LINER": "AGN"}
 INDEX_SYSTEM = "rest air; zero velocity dispersion and 2.51 A FWHM (MILES) when a stellar model exists; emission removed (Hbeta fit, Hdelta from Case B)"
 
@@ -500,16 +529,9 @@ def _gauss_model(lam, lines, z_lines=("Hbeta",)):
 
 
 def _indices(lam, f, var, good):
-    r = {k: H.lick(lam, f, var, k, good) for k in ("HdA", "Hb", "Mgb", "Fe5270", "Fe5335")}
+    r = {k: H.lick(lam, f, var, k, good, return_gradient=True) for k in ("HdA", "Hb", "Mgb", "Fe5270", "Fe5335")}
     r["Dn4000"] = H.dn4000(lam, f, var, good)
     return r
-
-
-def _mgfe(r):
-    mg, fe = r["Mgb"]["value"], 0.72 * r["Fe5270"]["value"] + 0.28 * r["Fe5335"]["value"]
-    efe = np.hypot(0.72 * r["Fe5270"]["err"], 0.28 * r["Fe5335"]["err"])
-    v = np.sqrt(mg * fe) if mg * fe > 0 else np.nan
-    return v, (0.5 / v * np.hypot(fe * r["Mgb"]["err"], mg * efe) if np.isfinite(v) else np.nan)
 
 
 def _sigma0(lam_t, T, w, sigma_kms, fwhm_extra_A):
@@ -544,8 +566,8 @@ def _represents(kind, sep_c, sep_sn, ap):
 
 def _oiii_agrees(lines):
     """May young stars make a detected [O III]?  The border falls with [N II]/Halpha, so a limit on [N II] tests all below it."""
-    f = lambda k: lines.at[k, "flux"] if lines.at[k, "snr"] >= 3 else lines.at[k, "upper"]                    # noqa: E731
-    if not lines.at["OIII5007", "snr"] >= 3 or not np.isfinite(f("Hbeta")):
+    f = lambda k: lines.at[k, "flux"] if H._detected(lines, (k,), 3) else lines.at[k, "upper"]                    # noqa: E731
+    if not H._detected(lines, ("OIII5007",), 3) or not np.isfinite(f("Hbeta")):
         return True
     return H.bpt_class([np.log10(f("NII6584") / f("Halpha"))], [np.log10(f("OIII5007") / f("Hbeta"))], [True], [9.0])[0] == "SF"
 
@@ -576,13 +598,16 @@ def measure(spectra, z=None, z_cmb=None, ebv_mw="auto", templates_file="emiles",
     """Measure each spectrum the same way; one row per spectrum (see the module text for units and names).
 
     spectra: a hostspec table, a list of them, or a dict name -> table (fetch output; attrs give survey, id, kind,
-    aperture_arcsec, position, flux_calibrated).  z: heliocentric redshift (default: each table's archive redshift); z_cmb for
+    aperture_arcsec, position, flux_calibrated).  z: heliocentric redshift (default: each table's archive redshift unless z_ok
+    marks it unreliable; give an independent z to override).  z_cmb for
     distances (default z).  ebv_mw: Milky Way E(B-V) on the SF11 scale, 'auto' = IRSA at the spectrum's position, None = not
     removed (flagged).  method: 'auto' (pPXF if ppxf and templates_file are available, else the built-in fit), 'ppxf', 'nnls',
     'local' (straight continuum with fixed Balmer troughs: biased Balmer decrement, flagged).  populations: stellar ages and
     [Z/H] (starpop.population with pPXF, n_draws noise draws; or the built-in fit).  host = (ra, dec) of the galaxy centre and
     sn = (ra, dec) decide what the spectrum represents; light_fraction = share of the galaxy's r light inside the aperture.
     Every quantity carries q_err and q_flag; flags lists dict(what, code, text, level)."""
+    if method not in ("auto", "ppxf", "nnls", "local"):
+        raise ValueError("method must be 'auto', 'ppxf', 'nnls' or 'local'")
     if isinstance(spectra, pd.DataFrame):
         spectra = [spectra]
     items = list(spectra.items()) if isinstance(spectra, dict) else [(t.attrs.get("id", str(i)), t) for i, t in enumerate(spectra)]
@@ -593,13 +618,25 @@ def measure(spectra, z=None, z_cmb=None, ebv_mw="auto", templates_file="emiles",
                          for name, t in items])
 
 
+def _positive(value):
+    """Parse a single archived flag, including CSV strings such as 'False'."""
+    return bool(positive_flag(pd.Series([value])).iloc[0])
+
+
 def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, host, sn, light_fraction, oh, seed):
     a = t.attrs
     F, out = [], dict(name=name, survey=a.get("survey", a.get("source", "")), id=a.get("id", name), kind=a.get("kind", "fibre"),
+                      id_known=a.get("id_known", "id" in a), coadd_id=a.get("coadd_id"),
                       aperture_arcsec=a.get("aperture_arcsec", a.get("fibre_radius", np.nan)), content=a.get("content"))
-    zz = z if z is not None else next((a[k] for k in ("z_archive", "z") if a.get(k) is not None and np.isfinite(float(a[k])) and float(a[k]) > -1), None)
-    if zz is None:
-        F.append(flag("all", "no_redshift", "no redshift given or in the archive", "bad"))
+    if z is not None:
+        zz = float(z)
+    elif _positive(a.get("z_ok", True)):
+        zs = pd.to_numeric(pd.Series([a.get("z_archive"), a.get("z")]), errors="coerce")
+        zz = next((v for v in zs if np.isfinite(v) and v > Z_MIN), np.nan)
+    else:
+        zz = np.nan
+    if not np.isfinite(zz) or zz <= -1:
+        F.append(flag("all", "no_redshift", "no usable redshift given or in the archive", "bad"))
         return out | dict(flags=F)
     zz = float(zz)
     zc = float(z_cmb) if z_cmb is not None else zz
@@ -614,8 +651,10 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
                light_fraction=light_fraction if light_fraction is not None else np.nan)
     if out["represents"] == "centre" and np.isfinite(sep_sn) and np.isfinite(ap):
         out["sn_light_in_aperture"] = float(H.fibre_capture(sep_sn, ap))
-    calib = bool(a.get("flux_calibrated", a.get("flux_unit") is not None)) and a.get("flux_unit") is not None
+    unit = pd.to_numeric(a.get("flux_unit"), errors="coerce")
+    calib = _positive(a.get("flux_calibrated", True)) and bool(np.isfinite(unit) and unit > 0)
     out["flux_calibrated"] = calib
+    out["flux_unit"] = float(unit) if calib else np.nan
     if ebv_mw == "auto":
         try:
             ebv_mw = query.irsa_ebv(ra, dec)["sf11"] if ra is not None else None
@@ -658,7 +697,7 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
     out["ew_ha"], out["ew_ha_err"] = (L.at["Halpha", "ew"], L.at["Halpha", "ew_err"]) if has_ha else (np.nan, np.nan)
     if not has_ha:
         F.append(flag("lines", "no_halpha_coverage", "Halpha not covered (or not fitted)", "note"))
-    if has_ha and L.at["Halpha", "snr"] >= 5:                   # redshift check
+    if has_ha and H._detected(L, ("Halpha",), 5):               # redshift check
         out["dv_gas_kms"] = float(L.at["Halpha", "dv"])
     v_star = info.get("v_star", info.get("v_star_kms", np.nan))
     out["dv_star_kms"] = float(v_star) if v_star is not None else np.nan
@@ -674,6 +713,7 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
         F.append(flag("ebv_balmer", "balmer_" + ("negative" if "negative" in be["reason"] else "undetected"), be["reason"], "check" if "negative" in be["reason"] else "note"))
     if out["continuum_method"] == "local":
         F.append(flag("ebv_balmer", "local_continuum", "no stellar model: Hbeta absorption under-corrected (Ha/Hb +0.145 dex on SDSS)", "bad"))
+        F.append(flag("log_sfr_ha_ap", "local_continuum", "dust correction needs a reliable Balmer decrement", "bad"))
     dn = H.dn4000(*H.rest_frame(t, zz))
     ew = out["ew_ha"]
     c = H.classify(L)
@@ -683,21 +723,28 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
         if np.isfinite(out[q]) and (why := H._missing(L, pair)):
             F.append(flag(q, "line_undetected", f"{why}: the ratio is noise", "bad"))
     out["class"] = _class(c, ew, dn["value"], L, out["ew_ha_err"])
-    unit = a.get("flux_unit") or 1e-17
-    s = H.sfr_halpha(L, C, zc, zz, dust=True, flux_unit=unit)
+    s = H.sfr_halpha(L, C, zc, zz, dust=True, flux_unit=unit) if calib else dict(log_sfr=np.nan, err=np.nan, log_sfr_unclipped=np.nan)
     out["log_sfr_ha_ap"], out["log_sfr_ha_ap_err"], out["log_sfr_ha_ap_unclipped"] = s["log_sfr"], s["err"], s["log_sfr_unclipped"]
-    bare = lambda f: H.sfr_halpha(L.assign(flux=f, err=f / 10), C, zc, zz, dust=False, flux_unit=unit)["log_sfr"] if f > 0 else np.nan   # noqa: E731
+    bare = lambda f: np.log10(f) + H._sfr_conversion(zc, zz, unit) if f > 0 else np.nan   # noqa: E731
     if not calib:
         F.append(flag("log_sfr_ha_ap", "relative_flux", "relative flux: no SFR", "bad"))
     elif not zc > 0:
         F.append(flag("log_sfr_ha_ap", "no_distance", f"z_cmb = {zc:g} is no distance: no SFR (for a nearby galaxy give the z_cmb of its distance)", "bad"))
     elif out["class"] in ("AGN", "composite"):
-        F.append(flag("log_sfr_ha_ap", "agn_halpha", f"{out['class']}: part of Halpha is not from young stars (an upper limit)", "check"))
-    elif has_ha and not np.isfinite(s["log_sfr"]) and not L.at["Halpha", "snr"] >= 3:
+        reason = f"{out['class']}: part of Halpha may be powered by an AGN"
+        if np.isfinite(s["log_sfr"]):
+            out["log_sfr_ha_ap_upper"] = s["log_sfr"]
+            out["log_sfr_ha_ap_limit_kind"] = "agn_halpha"
+            out["log_sfr_ha_ap"] = out["log_sfr_ha_ap_err"] = out["log_sfr_ha_ap_unclipped"] = np.nan
+            reason += ". Assigning all Balmer-corrected Halpha to young stars gives a conditional upper limit"
+        F.append(flag("log_sfr_ha_ap", "agn_halpha", reason, "check"))
+    elif has_ha and not np.isfinite(s["log_sfr"]) and not H._detected(L, ("Halpha",), 3):
         out["log_sfr_ha_ap_upper"] = bare(L.at["Halpha", "upper"])
+        out["log_sfr_ha_ap_limit_kind"] = "halpha_undetected"
         F.append(flag("log_sfr_ha_ap", "halpha_undetected", "Halpha below S/N 3: 95 % upper limit in log_sfr_ha_ap_upper, for no dust only (dust raises it)", "note"))
     elif has_ha and not np.isfinite(s["log_sfr"]) and out["class"] != "passive":   # Halpha seen, Hbeta not: often a dusty galaxy
         out["log_sfr_ha_ap_lower"] = bare(2 * L.at["Halpha", "flux"] - L.at["Halpha", "upper"])
+        out["log_sfr_ha_ap_limit_kind"] = "hbeta_undetected"
         F.append(flag("log_sfr_ha_ap", "hbeta_undetected", f"Halpha detected, {s['reason']}: dust unknown; 95 % LOWER limit (no dust correction) in log_sfr_ha_ap_lower"
                       + ("" if out["class"] == "star-forming" else ", if young stars make all of Halpha (class unknown)"), "check"))
     if s.get("reason") and zc > 0:
@@ -731,7 +778,7 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
     if L.at["Hbeta", "det"] and np.isfinite(R["Hb"]["cont"]):
         hb_e = float(np.hypot(hb_e, L.at["Hbeta", "err"] / R["Hb"]["cont"]))
         F.append(flag("hbeta_abs", "emission_removed", f"fitted Hbeta emission removed ({L.at['Hbeta', 'flux'] / R['Hb']['cont']:.2f} A)", "note"))
-    mg, mg_e = _mgfe(R)
+    mg, mg_e = H.mgfe_from_indices(R, var)
     out.update(hda_raw=hda, hda_raw_err=hda_e, hbeta_abs_raw=hb, hbeta_abs_raw_err=hb_e, mgfe_raw=mg, mgfe_raw_err=mg_e)
     # stellar populations
     pop = None
@@ -777,8 +824,8 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
         corr = _sigma0(lamB, TB, np.asarray(nn["weights"]) / np.median(TB[(lamB > nn["rest_range"][0]) & (lamB < nn["rest_range"][1])], axis=0), nn.get("sigma_star_fit", nn["sigma_star"]), _extra_fwhm(t, zz, fwB))
     if corr is not None:
         out.update(dn4000=out["dn4000_raw"] * corr["Dn4000"], hda=hda + corr["HdA"], hbeta_abs=hb + corr["Hb"])
-        R2 = {k: dict(value=R[k]["value"] + corr[k], err=R[k]["err"]) for k in ("Mgb", "Fe5270", "Fe5335")}
-        out["mgfe"], mge = _mgfe(R2)
+        R2 = {k: dict(R[k], value=R[k]["value"] + corr[k]) for k in ("Mgb", "Fe5270", "Fe5335")}
+        out["mgfe"], mge = H.mgfe_from_indices(R2, var)
         sysf = 0.25                                                 # a quarter of the model correction as its own error
         out["dn4000_err"] = float(np.hypot(out["dn4000_raw_err"], sysf * abs(out["dn4000"] - out["dn4000_raw"])))
         out["hda_err"], out["hbeta_abs_err"] = float(np.hypot(hda_e, sysf * corr["HdA"])), float(np.hypot(hb_e, sysf * corr["Hb"]))
@@ -824,29 +871,71 @@ QUANTITIES = ("log_sfr_ha_ap", "ebv_balmer", "oh_pp04_o3n2", "oh_pp04_n2", "oh_d
 # so that the median |difference| / error is 0.674; with it the held-out half B covers 76 / 95 % (Dn4000), 72 / 92 % (Balmer
 # decrement), 65 / 89 % (age), 74 / 94 % ([Z/H]) at 68 / 95 %.  It holds calibration AND aperture (3" against 1.5"):
 # the centre of a galaxy is not one number.  EW(Halpha) and the aperture SFR are combined only within one aperture size.
-PER_APERTURE = ("log_sfr_ha_ap", "ew_ha")
+PER_APERTURE = ("log_sfr_ha_ap", "ew_ha") + LINE_FLUXES
 FLOOR = dict(log_sfr_ha_ap=0.0, ebv_balmer=0.07, oh_pp04_o3n2=0.011, oh_pp04_n2=0.0, oh_d16=0.042, log_n2ha=0.012, ew_ha=0.0, dn4000=0.055,
              hda=0.4, hbeta_abs=0.2, mgfe=0.0, zh_lw=0.09, lage_lw=0.10, zh_mw=0.09, lage_mw=0.10, sigma_star=0.0)
 
 
+def _independent(g, ok, names, levels, v, e):
+    """Choose one usable estimate per observation for this quantity and region. Keep the reasons for every omission."""
+    idx = np.flatnonzero(ok)
+    if idx.size < 2:
+        return idx, []
+
+    def labels(column):
+        if column not in g:
+            return [None] * len(g)
+        return [str(x) if pd.notna(x) and str(x).strip() else None for x in g[column]]
+
+    ids, content, parents = labels("id"), labels("content"), labels("coadd_id")
+    survey = labels("survey")
+    if "id_known" in g:                            # positional names assigned by measure are not observation IDs
+        for i in np.flatnonzero(g["id_known"].notna() & ~positive_flag(g["id_known"])):
+            ids[i] = None
+    available = {(survey[i], ids[i]) for i in idx if ids[i]}
+    by_id, by_file, keep, left = {}, {}, [], []
+    # The first usable copy wins. Prefer a clean measurement, then its quoted error, with stable ties.
+    for i in sorted(idx, key=lambda i: (levels[i] == "check", e[i], ids[i] or "", names[i], v[i])):
+        key = (survey[i], ids[i])
+        if parents[i] and (survey[i], parents[i]) in available:
+            left.append(f"{names[i]} (included in {survey[i]}:{parents[i]})")
+        elif ids[i] and content[i] in by_file:
+            left.append(f"{names[i]} (same file as {by_file[content[i]]})")
+        elif key in by_id:
+            left.append(f"{names[i]} (same observation as {by_id[key]})")
+        else:
+            keep.append(i)
+            if ids[i]:
+                by_id[key] = names[i]
+                if content[i]:
+                    by_file[content[i]] = names[i]
+    return np.asarray(keep, int), left
+
+
 def combine(measured, quantities=QUANTITIES, floor=None, contradiction=3.0):
     """One value per quantity and per region kind ('centre', 'whole galaxy', 'supernova site', ...) from several spectra of a
-    galaxy (measure output).  Rows whose quantity is flagged bad, or that lack an error, are left out (and named).  Weighted
-    mean with weights 1 / (err^2 + floor^2) (floor: FLOOR, the excess scatter between surveys found on repeat galaxies);
+    galaxy (measure output).  Rows whose quantity is flagged bad, or that lack an error, are left out (and named).
+    Within each group a survey ID, an archived file under several names or a combined spectrum and its known epochs
+    count once. Use the epochs if their coadd has no usable measurement. Anonymous spectra are assumed independent.
+    Explicitly requested line fluxes (e.g. f_Halpha) use calibrated spectra only, by aperture, in units of 1e-17 erg/s/cm2
+    (returned as flux_unit). Measured rows retain their native units.
+    Weighted mean with weights 1 / (err^2 + floor^2) (floor: FLOOR, the excess scatter between surveys found on repeat galaxies);
     chi2nu of the values about it; the error is raised by sqrt(chi2nu) when chi2nu > 1, so the scatter between surveys is
     a check of the quoted errors; pairs that differ by more than `contradiction` sigma are listed.  Different apertures of
     one kind (e.g. SDSS 3" and DESI 1.5" centres) are combined but their aperture sizes are listed: a gradient makes them
     differ for a real reason.  Returns a DataFrame: represents, quantity, value, err, n, chi2nu, used, left_out,
     apertures, contradictions, flag."""
-    if not len(measured):                            # no public spectrum: an empty table, not an error
-        return pd.DataFrame(columns=["represents", "quantity", "value", "err", "n", "chi2nu", "used", "left_out", "apertures", "contradictions", "flag"])
+    columns = ["represents", "quantity", "value", "err", "n", "chi2nu", "used", "left_out", "apertures", "contradictions", "flag"]
+    quantities = tuple(quantities)
+    if any(q in LINE_FLUXES for q in quantities):
+        columns.append("flux_unit")
+    if not len(measured) or "represents" not in measured:          # no usable spectra, including the case of no redshifts
+        return pd.DataFrame(columns=columns)
+    measured = measured[measured["represents"].notna()]
+    ap = pd.to_numeric(measured.get("aperture_arcsec", pd.Series(np.nan, measured.index)), errors="coerce")
+    measured = measured.assign(aperture_arcsec=ap.astype(float))
     fl = FLOOR | (floor or {})
-    out, groups, same = [], [], []
-    if "content" in measured and measured["content"].notna().any():   # archives serve one file under several names (GAMA holds 2dFGRS)
-        d = measured["content"].notna() & measured.duplicated("content")
-        first = measured.drop_duplicates("content").set_index("content")
-        same = [f"{a}:{b} (same file as {first.at[c, 'survey']}:{first.at[c, 'id']})" for a, b, c in measured.loc[d, ["survey", "id", "content"]].itertuples(index=False)]
-        measured = measured[~d]
+    out, groups = [], []
     for rep, g in measured.groupby("represents"):
         for q in quantities:
             if q not in g:
@@ -858,35 +947,53 @@ def combine(measured, quantities=QUANTITIES, floor=None, contradiction=3.0):
                 groups.append((rep, q, g))
     for rep, q, g in groups:
         v, e = g[q].to_numpy(float), g.get(q + "_err", pd.Series(np.nan, g.index)).to_numpy(float)
-        bad = g.get(q + "_flag", pd.Series("", g.index)).astype(str).to_numpy() == "bad"
+        levels = g.get(q + "_flag", pd.Series("", g.index)).astype(str).to_numpy()
+        bad = levels == "bad"
+        if q in LINE_FLUXES:
+            unit = pd.to_numeric(g.get("flux_unit", pd.Series(np.nan, g.index)), errors="coerce").to_numpy(float)
+            calibrated = np.isfinite(unit) & (unit > 0)
+            if "flux_calibrated" in g:
+                calibrated &= positive_flag(g["flux_calibrated"]).to_numpy(bool)
+            bad |= ~calibrated
+            scale = np.where(calibrated, unit / COMBINED_FLUX_UNIT, np.nan)
+            v, e = v * scale, e * scale
         ok = np.isfinite(v) & np.isfinite(e) & (e > 0) & ~bad
         names = (g["survey"].astype(str) + ":" + g["id"].astype(str)).to_numpy()
-        left = [f"{n} ({'flagged bad' if b else 'no value or error'})" for n, b, o, vv in zip(names, bad, ok, v) if not o and (np.isfinite(vv) or b)] + same
-        if not ok.any():
+        idx, left = _independent(g, ok, names, levels, v, e)
+        for i in np.flatnonzero(~ok & (np.isfinite(v) | bad)):
+            reason = "flagged bad" if bad[i] else "no value or error"
+            if q in LINE_FLUXES and not calibrated[i]:
+                reason = "relative flux or missing unit"
+            left.append(f"{names[i]} ({reason})")
+        left.sort()
+        if not idx.size:
             if left:
                 out.append(dict(represents=rep, quantity=q, value=np.nan, err=np.nan, n=0, chi2nu=np.nan, used=[], left_out=left, apertures=[],
                                 contradictions=[], flag="bad"))
             continue
-        s2 = e[ok] ** 2 + fl.get(q, 0.0) ** 2
+        s2 = e[idx] ** 2 + fl.get(q, 0.0) ** 2
         w = 1 / s2
-        m = float(np.sum(w * v[ok]) / np.sum(w))
+        m = float(np.sum(w * v[idx]) / np.sum(w))
         err = float(np.sqrt(1 / np.sum(w)))
-        n = int(ok.sum())
-        chi = float(np.sum(w * (v[ok] - m) ** 2) / (n - 1)) if n > 1 else np.nan
+        n = len(idx)
+        chi = float(np.sum(w * (v[idx] - m) ** 2) / (n - 1)) if n > 1 else np.nan
         if n > 1 and chi > 1:
             err *= np.sqrt(chi)
-        cons, idx = [], np.flatnonzero(ok)
+        cons = []
         for i in range(len(idx)):
             for j in range(i + 1, len(idx)):
                 a, b = idx[i], idx[j]
                 d = (v[a] - v[b]) / np.sqrt(s2[i] + s2[j])
                 if abs(d) > contradiction:
                     cons.append(f"{names[a]} {v[a]:.3g} against {names[b]} {v[b]:.3g}: {d:+.1f} sigma")
-        levels = g.get(q + "_flag", pd.Series("", g.index)).astype(str).to_numpy()[ok]
-        out.append(dict(represents=rep, quantity=q, value=m, err=err, n=n, chi2nu=chi, used=list(names[ok]), left_out=left,
-                        apertures=sorted({float(x) for x in g["aperture_arcsec"].to_numpy(float)[ok] if np.isfinite(x)}),
+        levels = levels[idx]
+        out.append(dict(represents=rep, quantity=q, value=m, err=err, n=n, chi2nu=chi, used=list(names[idx]), left_out=left,
+                        apertures=sorted({float(x) for x in g["aperture_arcsec"].to_numpy(float)[idx] if np.isfinite(x)}),
                         contradictions=cons, flag="check" if cons or "check" in levels else ("note" if "note" in levels else "")))
-    return pd.DataFrame(out)
+    result = pd.DataFrame(out, columns=columns)
+    if "flux_unit" in result:
+        result["flux_unit"] = np.where(result.quantity.isin(LINE_FLUXES), COMBINED_FLUX_UNIT, np.nan)
+    return result
 
 
 # ------------------------------------------------------------------ an IFU cube at the supernova
@@ -897,13 +1004,16 @@ def site(cube, sn_ra, sn_dec, z, host=None, radius_kpc=1.0, radius_arcsec=None, 
     """Spectrum of an IFU cube at the supernova, measured like any other (represents 'supernova site'), and at the host centre.
 
     cube: a search() row of kind 'ifu' (downloaded when size_mb <= max_mb), or a hostspec.read_cube dict.  The aperture is a
-    circle of radius_arcsec, or radius_kpc at z (flat LCDM 70 / 0.3; z <= 0 is no distance: ValueError without radius_arcsec),
-    but never smaller than half the PSF FWHM (MaNGA, CALIFA about 2.5": a 1 kpc site is out of reach below z of about 0.02 for MaNGA, and is flagged).  register=True aligns the cube
+    circle of radius_arcsec, or radius_kpc at z_cmb (default z; flat LCDM 70 / 0.3; a non-positive distance redshift
+    requires radius_arcsec), but never smaller than half the PSF FWHM. The heliocentric z still sets the wavelength scale.
+    Each region's coverage flags apply only to its own measurements.  register=True aligns the cube
     with the Legacy Surveys r image first (starpop.register_cube; archive MUSE WCS was off by 0.4-2.9").  Returns dict(site,
     centre: measure rows or None, registration, radius_arcsec, coverage, flags)."""
     from . import imphot, starpop as SP
-    if radius_arcsec is None and not z > 0:
-        raise ValueError(f"site: z = {z} gives no distance, so radius_kpc has no size on the sky: give radius_arcsec")
+    zd = z if measure_kw.get("z_cmb") is None else measure_kw["z_cmb"]
+    scale = float(sky.COSMO.kpc_per_arcsec(zd))
+    if radius_arcsec is None and not (np.isfinite(scale) and scale > 0):
+        raise ValueError(f"site: z = {zd} gives no distance, so radius_kpc has no size on the sky: give radius_arcsec")
     F = []
     if not isinstance(cube, dict) or "data" not in cube:
         r = cube._asdict() if hasattr(cube, "_asdict") else dict(cube)
@@ -913,10 +1023,10 @@ def site(cube, sn_ra, sn_dec, z, host=None, radius_kpc=1.0, radius_arcsec=None, 
     if psf_fwhm is None and inst == "MaNGA" and cube.get("hdul") is not None and "RFWHM" in cube["hdul"][0].header:
         psf_fwhm = float(cube["hdul"][0].header["RFWHM"])                # the cube's own r-band PSF FWHM
     psf = psf_fwhm or PSF_FWHM.get(inst, 1.0)
-    rad = radius_arcsec if radius_arcsec is not None else radius_kpc / sky.COSMO.kpc_per_arcsec(z)
+    rad = radius_arcsec if radius_arcsec is not None else radius_kpc / scale
     if rad < psf / 2:
         F.append(flag("site", "aperture_below_psf", f"aperture {rad:.2f}\" is below half the PSF FWHM ({psf:.1f}\"): {psf / 2:.2f}\" used, "
-                      f"{psf / 2 * sky.COSMO.kpc_per_arcsec(z):.2f} kpc", "check"))
+                      f"{psf / 2 * scale:.2f} kpc", "check"))
         rad = psf / 2
     reg = None
     if register:
@@ -930,22 +1040,31 @@ def site(cube, sn_ra, sn_dec, z, host=None, radius_kpc=1.0, radius_arcsec=None, 
         elif reg.get("shift_as", 0) > psf / 2:
             F.append(flag("site", "registration_shift", f"cube moved by {reg['shift_as']:.2f}\" to match the image", "note"))
     s = SP.site_spectrum(cube, sn_ra, sn_dec, rad, registration=reg if reg is not None else dict(status="not attempted"), centre=host)
-    out = dict(registration=reg, radius_arcsec=rad, radius_kpc=rad * sky.COSMO.kpc_per_arcsec(z), coverage=s["site"].attrs.get("coverage"), flags=F)
-    comp = s["site"]["completeness"].to_numpy(float)
-    if s["site"].attrs.get("coverage", 0) < 0.99:
-        F.append(flag("site", "partial_coverage", f"only {s['site'].attrs.get('coverage', 0):.0%} of the aperture is inside the cube", "bad"))
-    if np.nanmedian(comp) < 0.95:
-        F.append(flag("site", "incomplete", f"median spaxel completeness {np.nanmedian(comp):.2f}", "check"))
+    out = dict(registration=reg, radius_arcsec=rad, radius_kpc=rad * scale, coverage=s["site"].attrs.get("coverage"), flags=F.copy())
     for k in ("site", "centre"):
         t = s.get(k)
         if t is None:
             out[k] = None
             continue
-        t.attrs.update(survey=cube.get("survey", inst), id=f"{cube.get('id', inst)}:{k}", kind="aperture", aperture_arcsec=rad, flux_calibrated=True,
+        coverage, comp = t.attrs.get("coverage", 0), t["completeness"].to_numpy(float)
+        issues = []
+        if not coverage >= 0.99:
+            issues.append(flag(k, "partial_coverage", f"only {coverage:.0%} of the aperture is inside the cube", "bad"))
+        masked = ~(comp >= H.MIN_COMPLETENESS)
+        if masked.any():
+            issues.append(flag(k, "incomplete", f"{masked.sum()} of {len(comp)} wavelengths masked for spaxel completeness below "
+                               f"{H.MIN_COMPLETENESS:.0%}", "check" if np.median(comp) < H.MIN_COMPLETENESS else "note"))
+        out["flags"].extend(issues)
+        t.attrs.update(survey=cube.get("survey", inst), id=f"{cube.get('id', inst)}:{k}", id_known=pd.notna(cube.get("id")),
+                       kind="aperture", aperture_arcsec=rad, flux_calibrated=True,
                        represents="supernova site" if k == "site" else "centre", ra=s["ra_used"] if k == "site" else (host[0] if host else None),
                        dec=s["dec_used"] if k == "site" else (host[1] if host else None))
         m = measure([t], z=z, host=host, sn=(sn_ra, sn_dec), **measure_kw)
-        m.at[0, "flags"] = list(m.at[0, "flags"]) + F
+        m.at[0, "flags"] = list(m.at[0, "flags"]) + F + issues
+        levels = {x["level"] for x in F + issues}
+        if levels & {"bad", "check"}:
+            for q in (c for c in m if c.endswith("_flag")):
+                m.at[0, q] = "bad" if "bad" in levels or m.at[0, q] == "bad" else "check"
         out[k] = m.iloc[0]
     return out
 

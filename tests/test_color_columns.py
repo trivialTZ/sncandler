@@ -8,6 +8,25 @@ from sncandler.dustlaw import core_tail_logpdf
 
 
 class TestColumns(unittest.TestCase):
+    def test_one_sided_selection(self):
+        for shape in (0,1,2):
+            with np.errstate(all="raise"):
+                lp,g,cdf,dcdf=column_terms([-np.inf,.1,np.inf],-.06,.04,.12,shape)
+            np.testing.assert_array_equal(cdf[[0,2]],[0.,1.])
+            np.testing.assert_array_equal(dcdf[[0,2]],0.)
+            self.assertTrue(np.isneginf(lp[[0,2]]).all())
+            self.assertTrue(np.isnan(g[[0,2]]).all())
+
+    def test_narrow_response_at_red_end(self):
+        # In this limit the Gaussian becomes a point, leaving just the positive column.
+        for shape in (1,2):
+            x=.235
+            lp,g,cdf,_=column_terms(x,0.,1.e-8,.1,shape)
+            ref=stats.gamma(shape,scale=.1/shape)
+            self.assertAlmostEqual(lp,ref.logpdf(x),places=10)
+            self.assertAlmostEqual(cdf,ref.cdf(x),places=10)
+            self.assertAlmostEqual(g[0],shape/.1-(shape-1)/x,places=9)
+
     def test_exponential(self):
         c=np.linspace(-.28,.28,21)
         s=np.linspace(.01,.11,21)

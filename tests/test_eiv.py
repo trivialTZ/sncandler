@@ -17,6 +17,21 @@ def data(n=400, seed=0, L=None, dmag=0.0, survey=None, trunc=None, keep=None, **
 
 
 class Likelihood(unittest.TestCase):
+    def test_one_sided_colour_cut(self):
+        for lo, hi in ((-np.inf, .13), (-.05, np.inf)):
+            D = data(120, 17, trunc=(lo, hi), keep=lambda s: (s["c"] >= lo) & (s["c"] <= hi))
+            th = eiv.starts_for(D)[0]
+            with np.errstate(invalid="raise"):
+                np.testing.assert_allclose(eiv.nll_grad(th, D)[1], eiv.numgrad(th, D), rtol=1e-5, atol=1e-4)
+            self.assertTrue(eiv.fit(D)["converged"])
+
+    def test_duplicating_a_measurement_state_preserves_the_density(self):
+        D = data(30, 17)
+        th = eiv.starts_for(D)[0]
+        for lw in (None, np.log([[.3, .7]] * D.n), np.tile([0., -np.inf], (D.n, 1))):
+            two = eiv.EIVData(D.y, np.repeat(D.Sig, 2, axis=1), lw, D.mu, D.vpec, D.L)
+            self.assertAlmostEqual(eiv.nll_grad(th, two)[0], eiv.nll_grad(th, D)[0], places=10)
+
     def test_gradient(self):
         r = np.random.default_rng(1)
         sv = np.array(["A", "B", "C"])[r.integers(0, 3, 60)]
@@ -39,6 +54,12 @@ class Likelihood(unittest.TestCase):
 
 
 class Fixed(unittest.TestCase):
+    def test_lr_degrees_of_freedom_require_distinct_free_parameters(self):
+        d = data(150, 17, step=.05)
+        for names, fixed in ((["gamma", "gamma"], None), ("gamma", {"gamma": .1}), ([], None)):
+            with self.assertRaisesRegex(ValueError, "distinct free parameters"):
+                eiv.lr_test(d, names, fixed=fixed)
+
     def test_held_parameter_against_brute_force(self):
         D = data(300, 5, step=.08)
         q = eiv.fit(D, fixed={"gamma": 0.0})
@@ -165,6 +186,33 @@ class SmallSurveys(unittest.TestCase):
 
 
 class Refused(unittest.TestCase):
+    def test_symmetric_finite_covariance_required(self):
+        D = data(20, 17)
+        eiv.check_covariance(D.Sig[0, 0])
+        C = D.Sig.copy()
+        C[3, 0, 0, 2] = 0.0                      # one missing mirror term changes beta by about 0.16
+        with self.assertRaisesRegex(ValueError, "symmetric.*rows 3"):
+            eiv.check_covariance(C)
+        for cov in (np.ma.masked_where(C != D.Sig, D.Sig), np.where(C != D.Sig, np.nan, D.Sig)):
+            with self.assertRaisesRegex(ValueError, "rows 3"):
+                eiv.check_covariance(cov)
+
+    def test_bad_rows_cannot_enter_by_the_low_level_interface(self):
+        D = data(20, 17)
+        y = np.ma.masked_array(D.y, mask=False)
+        y[7, 0] = np.ma.masked
+        lw = np.zeros((D.n, 1))
+        lw[7] = -np.inf
+        for field, value in (("y", y), ("vpec", -1. * (np.arange(20) == 7)), ("logw", lw)):
+            with self.assertRaisesRegex(ValueError, "rows 7"):
+                eiv.EIVData(**{**dict(y=D.y, Sig=D.Sig, logw=None, mu=D.mu, vpec=D.vpec, L=D.L), field: value})
+        with self.assertRaisesRegex(ValueError, "shape"):
+            eiv.EIVData(D.y, D.Sig, None, D.mu[:, None], D.vpec, D.L)
+        with self.assertRaisesRegex(ValueError, "window"):
+            data(20, 17, trunc=(np.nan, np.inf))
+        with self.assertRaisesRegex(ValueError, "rows 7"):
+            D.with_host(np.ma.masked_where(np.arange(20) == 7, D.L))
+
     def test_rows_are_named(self):
         d = data(50, 0)
         a = lambda **k: eiv.EIVData(**dict(dict(y=d.y, Sig=d.Sig, logw=None, mu=d.mu, vpec=d.vpec, L=d.L), **k))  # noqa: E731

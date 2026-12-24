@@ -71,7 +71,7 @@ def handler(F, foreign=False):
             with F.lock:
                 F.requests.append((foreign, self.command, u.path, self.headers.get("Authorization"), self.headers.get("User-Agent")))
             if foreign:
-                return self.send(200, raw=FP_TEXT.encode(), ctype="text/plain")
+                return self.atlas_text(int(Path(u.path).stem))
             if u.path.startswith("/forcedphot"):
                 return self.atlas(u, q)
             if u.path.startswith(("/cgi-bin", "/ztf/ops")):
@@ -83,6 +83,13 @@ def handler(F, foreign=False):
             self.send(404, {"detail": "no route"})
 
         # ---------------------------------------------------------- ATLAS
+        def atlas_text(self, tid):
+            form = F.tasks[tid]["form"]
+            text = FP_TEXT.replace("10.0 10.0", "{ra} {dec}".format(**form))
+            start = float(form["mjd_min"])
+            text = text.replace("58400.10", f"{start+100.1:.2f}").replace("58402.10", f"{start+102.1:.2f}")
+            return self.send(200, raw=text.encode(), ctype="text/plain")
+
         def atlas(self, u, q):
             if u.path.startswith("/forcedphot/static/results/"):
                 tid = int(re.search(r"(\d+)\.txt", u.path).group(1)); mode = F.tasks[tid]["mode"]
@@ -92,7 +99,9 @@ def handler(F, foreign=False):
                     return self.send(200, raw=b"<html>busy</html>", ctype="text/html")
                 if mode == "redirect_foreign":
                     return self.send(302, headers={"Location": f"http://127.0.0.1:{F.foreign_port}/r/{tid}.txt"})
-                return self.send(200, raw=FP_TEXT.replace("10.0 10.0", "{ra} {dec}".format(**F.tasks[tid]["form"])).encode(), ctype="text/plain")
+                if mode == "wrong_result":
+                    return self.send(200, raw=FP_TEXT.encode(), ctype="text/plain")
+                return self.atlas_text(tid)
             if self.headers.get("Authorization") != "Token " + TOKEN:
                 return self.send(401, {"detail": "Invalid token."})
             with F.lock:
@@ -394,6 +403,26 @@ class Atlas(Base):
         self.assertEqual((c["adopted"], c["submitted"]), (4, 2))
         self.assertEqual(len(self.F.tasks), self.N)
 
+    def test_uncertain_post_needs_its_original_prefix(self):
+        t = self.targets(1)
+        self.F.modes["t0000"] = "post500_created"
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+            self.assertEqual(self.client().submit(t)["submit_uncertain"], 1)
+            self.assertRaisesRegex(ValueError, "prefix", self.client(prefix="another").submit, t)
+            self.assertEqual(self.client().submit(t)["adopted"], 1)
+            self.assertEqual(len(self.F.tasks), 1)
+
+    def test_incomplete_task_listing_does_not_clear_an_uncertain_post(self):
+        t = self.targets(1)
+        self.F.modes["t0000"] = "post500_created"
+        a = self.client()
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+            self.assertEqual(a.submit(t)["submit_uncertain"], 1)
+            with mock.patch.object(a, "_get", return_value=(200, {"results": [dict(comment="sncandler t0000")]})):
+                self.assertIn("listing_failed", a.submit(t))
+            self.assertEqual(a.submit(t)["adopted"], 1)
+            self.assertEqual(len(self.F.tasks), 1)
+
     def test_token_rules(self):
         with mock.patch.dict(os.environ, {"ATLAS_FP_TOKEN": ""}), contextlib.redirect_stdout(self.out):
             self.assertRaises(S.NoSecret, self.client().submit, self.targets())
@@ -502,6 +531,38 @@ class Atlas(Base):
             a.led.put("t0000", {k: v for k, v in dict(r, state="queued").items() if k != "deleted"})        # the ledger an earlier version left behind
         self.assertEqual(self.run_quiet(a, t), "finished"); self.assertEqual((a.status()["collected"], a.status()["lost"], list(a.results())), (1, 0, ["t0000"]))
 
+    def test_wrong_result_neither_collected_nor_deleted(self):
+        self.F.modes["t0000"] = "wrong_result"
+        a = self.client()
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+            a.submit(self.targets(1))
+            self.assertRaisesRegex(query.SourceDown, "position or window", a.collect)
+            self.assertEqual(self.server_tags(), ["t0000"])
+            self.assertEqual(a.results(), {})
+            self.F.tasks[a.led.load()["t0000"]["id"]]["mode"] = "ok"
+            self.assertEqual(a.collect()["collected"], 1)
+
+    def test_recovery_cannot_reattach_a_stale_file_of_another_position(self):
+        a = self.client()
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+            a.submit(self.targets(1))
+            self.F.tasks[a.led.load()["t0000"]["id"]]["deleted"] = True
+            (a.raw / "t0000.txt").write_text(FP_TEXT)
+            a.collect()
+            self.assertEqual(a.status()["lost"], 1)
+            self.assertEqual(a.results(), {})
+
+    def test_unverified_old_adoption_cannot_delete_a_foreign_task(self):
+        one, two = self.other("one"), self.other("two")
+        with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
+            one.submit(self.targets(1))
+            r = one.led.load()["t0000"]
+            r.update(payload=dict(r["payload"], ra="200.0000000"), adopted_utc=S._utc(), state="failed")
+            two.led.put("t0000", r)
+            two.collect()
+            self.assertEqual(self.server_tags(), ["t0000"])
+            self.assertNotIn("id", two.led.load()["t0000"])
+
     def test_no_submission_before_the_task_list_has_answered(self):
         self.F.modes.update({f"t{i:04d}": "slow" for i in range(3)}); t = self.targets(3); a = self.client()
         with mock.patch.dict(os.environ, ATLAS_FP_TOKEN=TOKEN), contextlib.redirect_stdout(self.out):
@@ -531,7 +592,14 @@ class Atlas(Base):
 
     def test_a_file_that_is_gone_can_be_asked_for_again(self):
         a, t = self.client(), self.targets(1); self.run_quiet(a, t); (a.raw / "t0000.txt").unlink()
+        with self.assertWarnsRegex(UserWarning, "t0000"):
+            self.assertEqual(a.results(), {})
         a.retry("t0000"); self.assertEqual(self.run_quiet(a, t), "finished"); self.assertTrue(a.results()["t0000"].exists())
+
+    def test_invalid_target_never_sent(self):
+        for row in (dict(tag=None), dict(tag=np.nan), dict(mjd_max=np.inf)):
+            with self.subTest(row=row):
+                self.assertRaises(ValueError, self.client(dry_run=True).submit, self.targets(1).assign(**row))
 
     def test_a_stop_at_every_request_and_write(self):
         t, k, dead = self.targets(1), 0, True
@@ -580,6 +648,66 @@ class Ztf(Base):
         self.assertEqual(set(z.plan(again)["refused"].reason.str[:15]), {"already planned"})     # same positions, new tags
         led = z.led.load()
         self.assertTrue(all(len({(b["jdstart"], b["jdend"])}) == 1 and b["n"] <= 2 for b in led.values()))
+
+    def test_rejected_window_does_not_block_a_valid_target_at_the_same_place(self):
+        t = self.targets(1)
+        with contextlib.redirect_stdout(self.out):
+            p = self.client().plan(pd.concat([t.assign(tag="early", jdstart=2458000.5), t]))
+        self.assertEqual(list(p["refused"].tag), ["early"])
+        self.assertEqual(p["positions"], 1)
+
+    def test_new_foreign_job_blocks_the_position_even_for_another_window(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client()
+            z.plan(self.targets(1))
+            self.F.jobs.append(dict(reqid=123456, ra=20.0, dec=0.0, js=2459002.5, je=2459101.0, age=2, nofile=False))
+            z.poll()
+            self.assertEqual(z.submit(), {"already_on_page": 1})
+            self.assertEqual(len(self.F.jobs), 1)
+            self.assertTrue(z.status()["hold"])
+
+    def test_only_a_real_and_present_status_page_can_clear_submission(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client()
+            z.plan(self.targets(1))
+            html = b"<table><tr><th>ra</th><th>dec</th></tr></table>"
+            with mock.patch.object(S.Client, "request", return_value=S.Reply(200, html, {}, "ok")):
+                self.assertIn("poll_failed", z.poll())
+            z.poll()
+            z.page.write_bytes(html)
+            self.assertIn("waiting", z.submit())
+            z.page.unlink()
+            self.assertIn("waiting", z.submit())
+            self.assertFalse(self.F.jobs)
+
+    def test_missing_raw_file_is_downloaded_again_without_a_second_post(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client()
+            z.plan(self.targets(1))
+            z.run(cycle_s=0, max_hours=0.01)
+            path = next(z.raw.glob("*.txt"))
+            path.unlink()
+            self.assertFalse(z.status()["finished"])
+            self.assertEqual(z.status()["on_disk"], 0)
+            self.assertEqual(z.run(cycle_s=0, max_hours=0.01), "finished")
+            self.assertTrue(path.is_file())
+            self.assertEqual(len(self.F.jobs), 1)
+
+    def test_matched_request_cannot_change_to_a_newer_job(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            z = self.client()
+            z.plan(self.targets(1))
+            z.poll(); z.submit()
+            for _ in range(3):
+                z.poll(download=False)
+            b = z.led.load()["b0001"]
+            self.assertEqual(b["state"], "accepted")
+            self.F.jobs.append(dict(self.F.jobs[0], reqid=self.F.reqid + 1))
+            z.poll()
+            p = z.led.load()["b0001"]["pos"]["z000"]
+            self.assertEqual(p["reqid"], str(self.F.reqid))
+            self.assertIn(str(self.F.reqid), p["file"])
+            self.assertTrue(z.status()["finished"])
 
     def test_run_downloads_everything(self):
         with self.env(), contextlib.redirect_stdout(self.out):
@@ -857,6 +985,43 @@ class Tns(Base):
         finally:
             os.environ.pop("TZ") if was is None else os.environ.update(TZ=was); time.tzset()
 
+    def test_spectrum_flags_missing_files_and_dates(self):
+        rec = {"spectra": [
+            dict(public="0", jd="None", asciifile=" None ", fitsfile="a.fits"),
+            dict(public=True, jd="2461000.5", end_prop_period="None", asciifile="", fitsfile="b.fits"),
+            dict(public="1", end_prop_period="bad date"),
+        ]}
+        with mock.patch.object(S, "tns_object", return_value=rec):
+            t = S.tns_spectra("SYNTHETIC")
+        self.assertEqual(t.public.tolist(), [False, True, False])
+        self.assertTrue(t.asciifile.isna().all())
+        self.assertEqual(t.fitsfile.iloc[1], "b.fits")
+        self.assertTrue(np.isnan(t.mjd.iloc[0]))
+        self.assertEqual(t.mjd.iloc[1], 61000)
+
+    def test_full_utc_day_uses_mixed_iso_precision(self):
+        t = pd.DataFrame(dict(discoverydate=["2026-01-01 12:00:00", "2026-01-01T23:59:59.900Z",
+                                             "2026-01-02", "2026-01-02T00:10:00+01:00", ""],
+                              type=["SN Ia-91bg-like"] * 5))
+        args = dict(date_from="2026-01-01", date_to="2026-01-01")
+        self.assertEqual(list(S.tns_select(t, **args).index), [0, 1, 3])
+        self.assertEqual(list(S.tns_select(t, types="SN Ia-91bg-like", families="91bg", **args).index), [0, 1, 3])
+        self.assertEqual(list(S.tns_select(t, date_to="2026-01-01T12:00:00Z").index), [0])
+
+    def test_bad_table_reply_never_replaces_a_good_table(self):
+        with self.env(), mock.patch.object(S, "TNS_URL", self.url), mock.patch.object(S, "_tns_next", [0.0]):
+            saved = Path(S.tns_table().attrs["file"])
+            good = saved.read_bytes()
+            with mock.patch("time.sleep"), mock.patch.object(query, "read_body", return_value=b"PK\x03\x04cut off"):
+                self.assertRaises(query.SourceDown, S.tns_table, refresh=True)
+            self.assertEqual(saved.read_bytes(), good)
+            self.assertEqual(len(S.tns_table()), 3)
+
+    def test_table_dry_run_writes_nothing(self):
+        with self.env(), contextlib.redirect_stdout(self.out):
+            S.tns_table("20261201", dry_run=True)
+        self.assertFalse((self.work / "cache").exists())
+
 
 class Wiserep(Base):
     def one(self, refresh=False):
@@ -875,6 +1040,62 @@ class Wiserep(Base):
     def test_refresh_replaces_the_unpacked_file(self):
         first = self.one()[1]; self.F.wis = dict(text="\n".join(f"{x} 2.0" for x in range(4000, 4300)))
         self.assertEqual(len(self.one()[1]), len(first)); self.assertEqual(float(self.one(True)[1].flux.iloc[0]), 2.0)
+
+    def test_reused_filename_cannot_mix_two_spectra(self):
+        first, _, path1 = self.one()
+        self.F.wis = dict(id="6101", text="\n".join(f"{x} 2.0" for x in range(4000, 4300)))
+        second = dict(first, spec_id=6101)
+        with mock.patch.dict(os.environ, SNCANDLER_CACHE=str(self.work / "cache")), mock.patch.object(S, "WISEREP_URL", self.url):
+            _, t, path2 = S.wiserep_download([second])[0]
+            self.assertEqual(float(t.flux.iloc[0]), 2.0)
+            self.assertNotEqual(path1, path2)
+            self.assertFalse(any(p.name == "evil.sh" for p in (self.work / "cache").rglob("*")))
+            # Same file name even within one input list: do not assign one member of a zip to two IDs.
+            both = S.wiserep_download([second, first])
+            self.assertEqual(float(both[0][1].flux.iloc[0]), 2.0)
+            self.assertLess(float(both[1][1].flux.iloc[0]), 1e-12)
+
+    def test_only_explicitly_public_spectra_are_requested(self):
+        private = [dict(public=v, spec_id=123, asciifile="x.dat") for v in ("0", "False", 0, False, np.nan, None, pd.NA)]
+        with mock.patch.dict(os.environ, SNCANDLER_CACHE=str(self.work / "cache")), mock.patch.object(query, "fetch") as fetch:
+            got = S.wiserep_download(private)
+        fetch.assert_not_called()
+        self.assertTrue(all(t is None and "not public" in note for _, t, note in got))
+
+    def test_fits_unit_is_not_applied_twice_when_range_missing(self):
+        from astropy.io import fits
+        from sncandler import snspec
+        path = self.work / "SYNTHETIC.fits"
+        h = fits.PrimaryHDU(np.ones(200))
+        h.header.update(CRVAL1=500.0, CDELT1=1.0, CUNIT1="nm")
+        h.writeto(path)
+        tab = S._wis_label(snspec.read_spectrum(path), dict(wave_unit="Nanometre", wave_max=np.nan))
+        np.testing.assert_allclose(tab.wave_obs.iloc[[0, -1]], [5000.0, 6990.0])
+        self.assertEqual(tab.attrs["wave_unit"], "Angstrom")
+
+    def test_archive_error_is_not_an_empty_search(self):
+        missing = io.BytesIO()
+        with zipfile.ZipFile(missing, "w") as z:
+            z.writestr("error.txt", "SYNTHETIC maintenance")
+        with mock.patch.dict(os.environ, SNCANDLER_CACHE=str(self.work / "cache")), mock.patch.object(S, "WISEREP_URL", self.url), \
+                mock.patch.object(query.time, "sleep"):
+            for response in (missing.getvalue(), b"PK\x03\x04cut", b"[bad json", b'[{"error":"maintenance"}]'):
+                with self.subTest(response=response[:8]), mock.patch.object(query, "_read", return_value=response):
+                    query._down.pop(urllib.parse.urlsplit(self.url).netloc, None)
+                    self.assertRaises(query.SourceDown, S.wiserep_spectra, name="SN 2011fe", refresh=True)
+            self.assertFalse(list((self.work / "cache").rglob("*.zip")))
+
+    def test_exact_name_and_missing_prefix(self):
+        with mock.patch.object(S, "_wis_records", return_value=[dict(id=51, iauname="2011fe", ra_deg=1.5, dec_deg=0.3)]):
+            self.assertEqual(list(S.wiserep_objects("SN 2011fe").name), ["2011fe"])
+        rows = [dict(id=str(i), iauname_w_prefix=n, public="1", jd="2456100.5") for i, n in enumerate(("SN 2011fe", "SN 2011fea"), 1)]
+        with mock.patch.object(S, "_wis_records", return_value=rows):
+            self.assertEqual(list(S.wiserep_spectra("SN 2011fe").spec_id), [1])
+
+    def test_repeated_archive_page_does_not_multiply_observations(self):
+        rows = [dict(id=str(i), iauname_w_prefix="SN 2011fe", public="1", jd="2456100.5") for i in (1, 2)]
+        with mock.patch.object(S, "_wis_records", return_value=rows), self.assertWarnsRegex(UserWarning, "WISeREP"):
+            self.assertEqual(list(S.wiserep_spectra("SN 2011fe", limit=2).spec_id), [1, 2])
 
     def test_search_list_download(self):
         with mock.patch.dict(os.environ, SNCANDLER_CACHE=str(self.work / "cache")), mock.patch.object(S, "WISEREP_URL", self.url), contextlib.redirect_stdout(self.out):

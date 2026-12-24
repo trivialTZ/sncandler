@@ -1,3 +1,4 @@
+"""SYNTHETIC Wald tests for fixed, weak and unidentified directions."""
 import unittest
 import numpy as np
 from sncandler.response_rank import profile_null_direction as rank, _waldfun
@@ -40,6 +41,22 @@ class TestRank(unittest.TestCase):
         with self.assertRaises(np.linalg.LinAlgError): rank(np.eye(2),np.zeros((4,4)))
 
 class TestProportionality(unittest.TestCase):
+    def test_flat_or_exactly_critical_at_infinity(self):
+        from scipy.stats import chi2
+        from sncandler.response_rank import proportionality
+        limit=chi2.ppf(.95,2)
+        d=np.sqrt(limit)
+        flat=proportionality(np.eye(2)*d,np.eye(4))
+        self.assertIsNone(flat['best'])
+        self.assertEqual(flat['ranges'],[(None,None)])
+        # With the quadratic term exactly cancelled the test is linear in f.
+        half=proportionality([[3.,d],[0.,0.]],np.eye(4))['ranges']
+        self.assertEqual(len(half),1)
+        self.assertIsNone(half[0][1])
+        self.assertAlmostEqual(half[0][0],(9.-limit)/(6.*d))
+        # No finite value attains the limiting statistic.
+        self.assertEqual(proportionality([[0.,d],[3.,0.]],np.eye(4))['ranges'],[])
+
     def test_known(self):
         from sncandler.response_rank import proportionality
         v=np.array([[1.,1.],[1.,1.]])
@@ -48,6 +65,7 @@ class TestProportionality(unittest.TestCase):
         wanted=np.sort(np.roots([50.-p['critical'],-100.,50.-p['critical']]))
         np.testing.assert_allclose(p['ranges'][0],wanted,atol=1.e-7)
         r=proportionality(np.array([[1.,0.],[1.,0.]]),.04*np.eye(4))
+        self.assertIsNone(r['best'])  # The optimum is at infinity.
         self.assertEqual(len(r['ranges']),2)
         self.assertEqual(r['ranges'][0][0],None)
         self.assertEqual(r['ranges'][1][-1],None)
@@ -55,6 +73,7 @@ class TestProportionality(unittest.TestCase):
         from sncandler.response_rank import proportionality as pr
         self.assertFalse(pr(np.eye(2),.01*np.eye(4))['ranges'])
         self.assertEqual(pr(np.zeros((2,2)),np.eye(4))['ranges'],[(None,None)])
+        self.assertIsNone(pr(np.zeros((2,2)),np.eye(4))['best'])  # All ratios fit equally well.
         z=np.random.default_rng(897).normal(size=(8,8))
         c=z@z.T+np.eye(len(z))
         d=np.array([[2.,1.],[-4.,-2.],[8.,4.],[0.,0.]])

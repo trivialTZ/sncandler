@@ -66,6 +66,21 @@ STEP = dict(Om=1e-4, w0=1e-4, wa=4e-4, h=1e-4, ob=1e-6, rdh=1e-3)
 H_SN_ONLY = 0.70
 
 
+def _vector(x, name, n=None):
+    a = np.asarray(x, float)
+    if a.ndim != 1 or not a.size or (n is not None and len(a) != n) or not np.isfinite(a).all():
+        raise ValueError(f"{name} must be a finite vector" + (f" of length {n}" if n is not None else ""))
+    return a
+
+
+def _covariance(x, n, name):
+    """Check both triangles before a Cholesky factorisation, which would use only one."""
+    a = np.asarray(x, float)
+    if a.shape != (n, n) or not np.isfinite(a).all() or not np.allclose(a, a.T, rtol=1e-8, atol=1e-10 * np.max(np.abs(a))):
+        raise ValueError(f"{name} must be a finite symmetric ({n}, {n}) matrix")
+    return a
+
+
 # ------------------------------------------------------------------ background
 def omega_r(Om, h):
     """Physical radiation density Omega_r h^2 (photons + massless-neutrino equivalent, Chen+19 convention)."""
@@ -87,6 +102,8 @@ class Distances:
     closed forms)."""
 
     def __init__(self, zmax, n=8000):
+        if not np.isfinite(zmax) or zmax <= 0 or n < 2:
+            raise ValueError("distance grid needs zmax > 0 and at least two intervals")
         self.u = np.linspace(0.0, np.log1p(zmax), n + 1)
         self.z, self.du = np.expm1(self.u), self.u[1] - self.u[0]
 
@@ -97,8 +114,11 @@ class Distances:
         return g - self.du ** 2 / 12.0 * (fp - fp[0]), f
 
     def dc(self, z, p, grid=None):
+        z = np.asarray(z, float)
+        if not np.isfinite(z).all() or np.any(z < 0):
+            raise ValueError("redshift must be finite and nonnegative")
         g, f = self.grid(p) if grid is None else grid
-        u = np.log1p(np.asarray(z, float))
+        u = np.log1p(z)
         if np.any(u > self.u[-1] + 1e-12):
             raise ValueError("redshift beyond the distance grid")
         j = np.clip((u / self.du).astype(int), 0, len(self.u) - 2)
@@ -108,6 +128,8 @@ class Distances:
 
 
 def _simpson(y, dx):
+    if len(y) < 3 or len(y) % 2 == 0:
+        raise ValueError("Simpson integration needs an even number of intervals")
     return dx / 3.0 * (y[0] + y[-1] + 4.0 * y[1:-1:2].sum() + 2.0 * y[2:-1:2].sum())
 
 
@@ -146,12 +168,16 @@ class CMBPrior:
     """Gaussian prior on (R, l_A, omega_b).  zstar: 'calibrated' (HS96 scaled to z*_ref at the reference point) or 'hs96'."""
 
     def __init__(self, mean, cov, source, reference=None, zstar_ref=None, zstar="calibrated", name="CMB"):
-        self.mean, self.cov = np.asarray(mean, float), np.asarray(cov, float)
+        self.mean, self.cov = _vector(mean, "CMB mean", 3), _covariance(cov, 3, "CMB covariance")
         self.source, self.reference, self.zstar_ref, self.name = source, reference, zstar_ref, name
         self.scale = 1.0
         if zstar == "calibrated":
+            if reference is None or zstar_ref is None:
+                raise ValueError("calibrated zstar needs a reference cosmology and zstar_ref")
             r = reference
             self.scale = zstar_ref / zstar_hs96(r["ob"], r["Om"] * r["h"] ** 2)
+        elif zstar != "hs96":
+            raise ValueError("zstar must be 'calibrated' or 'hs96'")
         self.W = solve_triangular(cholesky(self.cov, lower=True), np.eye(3), lower=True)
 
     def vector(self, p):
@@ -176,8 +202,11 @@ def planck18_distance_prior(zstar="calibrated"):
 
 class BAO:
     def __init__(self, z, val, qty, cov, source, name="BAO"):
-        self.z, self.val, self.qty = np.asarray(z, float), np.asarray(val, float), list(qty)
-        self.cov, self.source, self.name = np.asarray(cov, float), source, name
+        self.z = _vector(z, "BAO redshifts")
+        self.val, self.qty = _vector(val, "BAO distances", len(self.z)), list(qty)
+        if np.any(self.z <= 0) or len(self.qty) != len(self.z) or not set(self.qty) <= {"DM", "DH", "DV"}:
+            raise ValueError("give one DM, DH or DV per positive BAO redshift")
+        self.cov, self.source, self.name = _covariance(cov, len(self.z), "BAO covariance"), source, name
         self.W = solve_triangular(cholesky(self.cov, lower=True), np.eye(len(self.val)), lower=True)
 
 
@@ -220,21 +249,30 @@ def desi_bao(release="dr2"):
 # ------------------------------------------------------------------ supernovae
 class SNSample:
     """Hubble diagram: z_HD, z_hel, mu (mag, any constant offset; None = no measured distances) and one of cov (n, n),
-    inv_cov (n, n) or err (n,).  The whitening W includes the analytic marginalisation of the offset."""
+    inv_cov (n, n) or err (n,).  The whitening W includes the analytic marginalisation of the offset.
+    Omitting zhel assumes z_hel = z_HD (zhel_assumed=True), as in a synthetic forecast without peculiar motions.
+    The release readers retain the selected rows with their original indices and IDs in hd."""
 
     def __init__(self, zhd, zhel=None, mu=None, cov=None, err=None, inv_cov=None, name="SN"):
-        self.zhd = np.asarray(zhd, float)
-        self.zhel = self.zhd.copy() if zhel is None else np.asarray(zhel, float)
+        self.hd = None
+        self.zhd = _vector(zhd, "zhd")
         self.n, self.name = len(self.zhd), name
-        self.mu = None if mu is None else np.asarray(mu, float)
+        self.zhel_assumed = zhel is None
+        self.zhel = self.zhd.copy() if zhel is None else _vector(zhel, "zhel", self.n)
+        if np.any(self.zhd <= 0) or np.any(self.zhel <= -1):
+            raise ValueError("distances require zhd > 0 and 1 + zhel > 0")
+        self.mu = None if mu is None else _vector(mu, "mu", self.n)
+        if sum(x is not None for x in (inv_cov, cov, err)) != 1:
+            raise ValueError("give exactly one of cov, inv_cov or err")
         if inv_cov is not None:
-            W0 = cholesky(np.asarray(inv_cov, float), lower=False)                # P = U^T U, U C U^T = 1
+            W0 = cholesky(_covariance(inv_cov, self.n, "inv_cov"), lower=False)  # P = U^T U, U C U^T = 1
         elif cov is not None:
-            W0 = solve_triangular(cholesky(np.asarray(cov, float), lower=True), np.eye(self.n), lower=True)
-        elif err is not None:
-            W0 = np.diag(1.0 / np.asarray(err, float))
+            W0 = solve_triangular(cholesky(_covariance(cov, self.n, "cov"), lower=True), np.eye(self.n), lower=True)
         else:
-            raise ValueError("give cov, inv_cov or err")
+            err = _vector(err, "err", self.n)
+            if np.any(err <= 0):
+                raise ValueError("err must be strictly positive")
+            W0 = np.diag(1.0 / err)
         u = W0 @ np.ones(self.n)
         uh = u / np.linalg.norm(u)
         self.W = W0 - np.outer(uh, uh @ W0)
@@ -243,28 +281,53 @@ class SNSample:
 def read_des_sn5yr(hd_csv, cov_file, keep=None):
     """DES-SN5YR public release.  Legacy (tag 1.3): DES-SN5YR_HD.csv + STAT+SYS.txt.gz (systematics only; total = it +
     diag(MUERR_FINAL^2), as the release's likelihood does).  DES-Dovekie: DES-Dovekie_HD.csv + STAT+SYS.npz (upper
-    triangle of the INVERSE total covariance; rows in HD-file order, not the metadata order)."""
-    with open(hd_csv) as fh:
-        snana = any(line.startswith("VARNAMES:") for line in fh)
+    triangle of the INVERSE total covariance; rows in HD-file order, not the metadata order).
+    keep: a boolean mask in HD order or distinct zero-based row positions. Omitted SNe are marginalised.
+    sn.hd holds the selected rows in the order used by sn.W and shift()."""
+    from .lightcurves import _open, read_fitres
+    with _open(hd_csv) as fh:
+        snana = any(line.lstrip().startswith("VARNAMES:") for line in fh)
     if snana:                                     # DES-Dovekie_HD.csv is a SNANA VARNAMES / SN: table despite its name
-        from .lightcurves import read_fitres
         t = read_fitres(hd_csv)
+        if t.attrs.get("rows_too_short"):
+            raise ValueError("short rows in the HD file prevent reliable alignment with the covariance")
     else:
-        t = pd.read_csv(hd_csv, comment="#")
+        t = pd.read_csv(hd_csv, comment="#", dtype={"CID": str}, keep_default_na=False)
     n = len(t)
+    idx = np.arange(n) if keep is None else np.asarray(keep)
+    if idx.dtype.kind == "b" and idx.shape == (n,):
+        idx = np.flatnonzero(idx)
+    if (idx.ndim != 1 or not idx.size or idx.dtype.kind not in "iu" or (idx < 0).any() or (idx >= n).any()
+            or np.unique(idx).size != idx.size):
+        raise ValueError("keep must select at least one row by a boolean mask or distinct zero-based row indices")
+    hd = t.iloc[idx]
     if str(cov_file).endswith(".npz"):
-        d = np.load(cov_file, allow_pickle=False)
-        if int(np.ravel(d["nsn"])[0]) != n:
-            raise ValueError("covariance size does not match the HD file")
+        with np.load(cov_file, allow_pickle=False) as d:
+            packed = np.ravel(d["cov"])
+            if int(np.ravel(d["nsn"])[0]) != n or packed.size != n * (n + 1) // 2:
+                raise ValueError("covariance size does not match the HD file")
         P = np.zeros((n, n))
-        P[np.triu_indices(n)] = d["cov"]
+        P[np.triu_indices(n)] = packed
         P = P + np.triu(P, 1).T
-        return SNSample(t.zHD, t.zHEL, t.MU, inv_cov=P, name="DES-Dovekie")
-    C = _read_square(cov_file)
-    if len(C) != n:
-        raise ValueError("covariance size does not match the HD file")
-    err = t["MUERR_FINAL"] if "MUERR_FINAL" in t else t["MUERR"]
-    return SNSample(t.zHD, t.zHEL, t.MU, cov=C + np.diag(np.asarray(err, float) ** 2), name="DES-SN5YR")
+        if keep is not None:
+            # (C_kept)^(-1) = P_kk - P_ku P_uu^(-1) P_uk, where u indexes the omitted rows.
+            u = np.setdiff1d(np.arange(n), idx)
+            Pkk = P[np.ix_(idx, idx)]
+            if u.size:
+                B = solve_triangular(cholesky(P[np.ix_(u, u)], lower=True), P[np.ix_(u, idx)], lower=True)
+                Pkk -= B.T @ B
+            P = Pkk
+        sn = SNSample(hd.zHD, hd.zHEL, hd.MU, inv_cov=P, name="DES-Dovekie")
+    else:
+        C = _read_square(cov_file)
+        if len(C) != n:
+            raise ValueError("covariance size does not match the HD file")
+        err = _vector(hd["MUERR_FINAL"] if "MUERR_FINAL" in hd else hd["MUERR"], "MUERR", len(hd))
+        if (err <= 0).any():
+            raise ValueError("MUERR must be strictly positive")
+        sn = SNSample(hd.zHD, hd.zHEL, hd.MU, cov=C[np.ix_(idx, idx)] + np.diag(err ** 2), name="DES-SN5YR")
+    sn.hd = hd
+    return sn
 
 
 def _read_square(path):
@@ -281,33 +344,43 @@ def _read_square(path):
 def read_pantheon(dat, cov_file, zmin=0.01):
     """Pantheon+ public release (Pantheon+SH0ES.dat, Pantheon+SH0ES_STAT+SYS.cov, which includes statistics), without
     SH0ES: rows with z_HD > zmin (Brout+22 cosmology sample), mu = MU_SH0ES (its offset is marginalised)."""
-    t = pd.read_csv(dat, sep=r"\s+")
+    t = pd.read_csv(dat, sep=r"\s+", dtype={"CID": str}, keep_default_na=False)
     C = _read_square(cov_file)
+    if len(C) != len(t):
+        raise ValueError("covariance size does not match the HD file")
     k = (t.zHD > zmin).to_numpy()
-    return SNSample(t.zHD[k], t.zHEL[k], t.MU_SH0ES[k], cov=C[np.ix_(k, k)], name="Pantheon+")
+    sn = SNSample(t.zHD[k], t.zHEL[k], t.MU_SH0ES[k], cov=C[np.ix_(k, k)], name="Pantheon+")
+    sn.hd = t[k]
+    return sn
 
 
 # ------------------------------------------------------------------ likelihood and fits
 class Likelihood:
     """chi-square of SN (offset marginalised), CMB prior and BAO, for model 'lcdm', 'wcdm' or 'w0wa'.
 
-    asimov=True replaces every data vector by the fiducial model (noise-free sensitivity study)."""
+    asimov=True replaces every data vector by the fiducial model (noise-free sensitivity study).
+    The model fixes wa=0 for wCDM and (w0, wa)=(-1, 0) for LCDM regardless of fiducial."""
 
     def __init__(self, model, sn=None, cmb=None, bao=None, fiducial=None, asimov=False):
+        if model not in MODELS or (sn is None and cmb is None and bao is None):
+            raise ValueError("give a model in lcdm, wcdm, w0wa and at least one data block")
+        if sn is not None and sn.mu is None and not asimov and (cmb is not None or bao is not None):
+            raise ValueError("missing SN distances: pass asimov=True to replace all blocks by the fiducial model")
         self.model, self.sn, self.cmb, self.bao = model, sn, cmb, bao
         self.fid = dict(PLANCK18, **(fiducial or {}))
         self.free = list(MODELS[model]) + (["h", "ob"] if cmb is not None else []) + (["rdh"] if bao is not None and cmb is None else [])
         self.fixed = dict(self.fid)
+        if "w0" not in self.free:
+            self.fixed["w0"] = -1.0
+        if "wa" not in self.free:
+            self.fixed["wa"] = 0.0
         if cmb is None and bao is None:
             self.fixed["h"] = H_SN_ONLY
         zmax = max([0.1] + ([float(sn.zhd.max())] if sn else []) + ([float(bao.z.max())] if bao else []))
         self.dist = Distances(zmax * 1.02 + 0.01)
         self.dmu = np.zeros(sn.n) if sn is not None else None
-        self.data = None
-        if asimov or (sn is not None and sn.mu is None):
-            self.data = self.model_vec(np.array([self.fixed[k] for k in self.free]))
-        else:
-            self.data = self._observed()
+        self.asimov = bool(asimov or (sn is not None and sn.mu is None))
+        self.data = self.model_vec(self.x0()) if self.asimov else self._observed()
 
     def _observed(self):
         parts = ([self.sn.mu] if self.sn is not None else []) + ([self.cmb.mean] if self.cmb is not None else []) + \
@@ -366,18 +439,29 @@ class Likelihood:
 
         Returns dict(x, params, chi2, cov (inverse observed Hessian), cov_fisher, ok, at_bound).  Where the observed Hessian is not
         positive definite the point is no minimum: ok is False and cov is nan."""
-        x0 = self.x0() if x0 is None else np.asarray(x0, float)
+        if dmu is not None:
+            if self.sn is None:
+                raise ValueError("dmu requires an SN data block")
+            dmu = _vector(dmu, "dmu", self.sn.n)
+        x0 = self.x0() if x0 is None else _vector(x0, "x0", len(self.free))
         lo, hi = np.array([BOUNDS[k][0] for k in self.free]), np.array([BOUNDS[k][1] for k in self.free])
         r = least_squares(self.resid, np.clip(x0, lo + 1e-9, hi - 1e-9), jac=lambda x, *a: -self.whiten(self.jac_model(x)),
                           bounds=(lo, hi), method="trf", x_scale="jac", xtol=1e-14, ftol=1e-14, gtol=1e-14, max_nfev=500, args=(dmu,))
         J = self.whiten(self.jac_model(r.x))
         F = J.T @ J
-        H = self.hessian_obs(r.x, dmu, F)
         at = [k for k, v, a, b in zip(self.free, r.x, lo, hi) if min(v - a, b - v) < 1e-6]
+        # Repeated redshifts add precision but no new shape information. One SN mode is lost to the
+        # offset, even if roundoff in the whitening leaves an apparently invertible Fisher matrix.
+        modes = np.unique(self.sn.zhd).size - 1 if self.sn is not None else 0
+        modes += sum(len(block.W) for block in (self.bao, self.cmb) if block is not None)
         s = np.sqrt(np.diag(F))
-        proper = bool(np.linalg.eigvalsh(H / np.outer(s, s))[0] > 0)
+        scale = np.outer(s, s)
+        rank_ok = modes >= len(s) and (s > 0).all() and np.linalg.matrix_rank(F / scale) == len(s)
+        H = self.hessian_obs(r.x, dmu, F) if rank_ok else np.full_like(F, np.nan)
+        proper = bool(rank_ok and np.isfinite(H).all() and np.linalg.eigvalsh(H / scale)[0] > 0)
         return dict(x=r.x, params=dict(zip(self.free, map(float, r.x))), chi2=float(2 * r.cost),
-                    cov=np.linalg.inv(H) if proper else np.full(H.shape, np.nan), cov_fisher=np.linalg.inv(F), H=H, F=F, J=J,
+                    cov=np.linalg.inv(H) if proper else np.full_like(H, np.nan),
+                    cov_fisher=np.linalg.inv(F) if rank_ok else np.full_like(F, np.nan), H=H, F=F, J=J,
                     ok=bool(r.success and proper), at_bound=at)
 
     def hessian_obs(self, x, dmu=None, F=None, rel=1e-5):
@@ -397,20 +481,37 @@ class Likelihood:
 
     def response(self, fit):
         """(params, n_SN) first-order response d theta / d mu_i at a fit: observed Hessian and Fisher forms."""
+        if not fit["ok"]:
+            raise ValueError("a response needs a proper minimum with a full-rank Fisher matrix")
         Jsn = fit["J"][:self.sn.n]
         G = Jsn.T @ self.sn.W
         return np.linalg.solve(fit["H"], G), np.linalg.solve(fit["F"], G)
 
 
 # ------------------------------------------------------------------ the user-facing step
+def _shift_covariance(cov, n):
+    C = _covariance(cov, n, "cov_dmu")
+    # Common calibration modes can be rank deficient. Allow roundoff, but never force a negative
+    # variance from an indefinite matrix to zero when reporting the propagated shift error.
+    if np.any(C.diagonal() < 0) or np.linalg.eigvalsh(C)[0] < -1e-12 * np.max(np.abs(C)):
+        raise ValueError("cov_dmu must be positive semidefinite")
+    return C
+
+
 def expand_bins(dmu_bins, edges, z, cov_bins=None):
     """Per-SN delta mu from per-bin values (bins left-closed on z, ends clipped), and the membership matrix Z (n, k)
-    so that the per-SN covariance is Z cov_bins Z^T."""
-    k = np.clip(np.searchsorted(np.asarray(edges, float), np.asarray(z, float), side="right") - 1, 0, len(edges) - 2)
+    so that the per-SN covariance is Z cov_bins Z^T. If supplied, cov_bins is checked here."""
+    edges, z = _vector(edges, "edges"), _vector(z, "z")
+    dmu_bins = _vector(dmu_bins, "dmu_bins", len(edges) - 1)
+    if np.any(np.diff(edges) <= 0):
+        raise ValueError("redshift bin edges must be strictly increasing")
+    if cov_bins is not None:
+        _shift_covariance(cov_bins, len(dmu_bins))
+    k = np.clip(np.searchsorted(edges, z, side="right") - 1, 0, len(edges) - 2)
     Z = np.eye(len(edges) - 1)[k]
     if (Z.sum(0) == 0).any():
         raise ValueError(f"empty redshift bins: {list(np.flatnonzero(Z.sum(0) == 0))}")
-    return Z @ np.asarray(dmu_bins, float), Z
+    return Z @ dmu_bins, Z
 
 
 def shift(dmu, sn, cmb=None, bao=None, models=("lcdm", "wcdm", "w0wa"), combos=None, edges=None, cov_dmu=None,
@@ -420,8 +521,8 @@ def shift(dmu, sn, cmb=None, bao=None, models=("lcdm", "wcdm", "w0wa"), combos=N
     dmu       (n,) per SN in the order of sn, or (k,) per bin with edges (k+1) on sn.zhd.
     cov_dmu   covariance of dmu ((n, n) or (k, k)): propagated linearly to 'err_shift'.
     combos    subset of 'SN', 'SN+CMB', 'SN+BAO', 'SN+BAO+CMB' (default: all that the blocks given allow).
-    asimov    True: fit the fiducial model's own distances (needs no measured mu; a design study).  If sn.mu is None
-              the SN block is always Asimov, and so should the others be: pass asimov=True.
+    asimov    True: fit the fiducial model's own distances (needs no measured mu; a design study). If sn.mu is None
+              SN-only forecasts are automatically Asimov. Adding other blocks then requires asimov=True.
     Returns a DataFrame, one row per (data, model, parameter): base, sigma, shift (refit), shift_linear (observed
     Hessian), shift_fisher, shift_over_sigma, linear_minus_refit_over_sigma, err_shift, flag; plus rows param='ellipse'
     with the joint size sqrt(d^T C^-1 d) of the refit shift in the (Om, w0) plane (wcdm) or (w0, wa) plane (w0wa).
@@ -429,34 +530,46 @@ def shift(dmu, sn, cmb=None, bao=None, models=("lcdm", "wcdm", "w0wa"), combos=N
     where one sits at a bound; one UserWarning names them.  df.attrs['warnings'] lists them, and says when SN-only CPL (prior-dominated)
     is among the fits.
     """
-    dmu = np.asarray(dmu, float)
+    dmu = _vector(dmu, "dmu")
+    Cd = _shift_covariance(cov_dmu, len(dmu)) if cov_dmu is not None else None
     Z = None
     if edges is not None:
         dmu, Z = expand_bins(dmu, edges, sn.zhd)
     if len(dmu) != sn.n:
         raise ValueError("dmu must have one value per supernova (or per bin with edges)")
-    Cd = None
-    if cov_dmu is not None:
-        Cd = np.asarray(cov_dmu, float)
-        Cd = Z @ Cd @ Z.T if Z is not None else Cd
     if combos is None:
         combos = ["SN"] + (["SN+CMB"] if cmb else []) + (["SN+BAO"] if bao else []) + (["SN+BAO+CMB"] if cmb and bao else [])
+    combos = [combos] if isinstance(combos, str) else list(combos)
+    models = [models] if isinstance(models, str) else list(models)
+    if not combos or not models or not set(models) <= MODELS.keys():
+        raise ValueError("specify at least one data combination and a model in lcdm, wcdm, w0wa")
+    for combo in combos:
+        if combo not in ("SN", "SN+CMB", "SN+BAO", "SN+BAO+CMB", "SN+CMB+BAO"):
+            raise ValueError(f"unknown data combination: {combo}")
+        if ("CMB" in combo and cmb is None) or ("BAO" in combo and bao is None):
+            raise ValueError(f"{combo}: supply all the named data blocks")
     rows, warn, cpl = [], [], []              # warn: raised as one UserWarning at the end; cpl: known beforehand, only listed
     for combo in combos:
         for model in models:
             L = Likelihood(model, sn, cmb if "CMB" in combo else None, bao if "BAO" in combo else None, fiducial, asimov)
             f0 = L.fit()
             f1 = L.fit(dmu=dmu, x0=f0["x"])
-            K, KF = L.response(f0)
-            d_ref, d_lin, d_fis = f1["x"] - f0["x"], K @ dmu, KF @ dmu
-            sig = np.sqrt(np.diag(f0["cov"]))
-            es = np.sqrt(np.maximum(np.diag(K @ Cd @ K.T), 0)) if Cd is not None else np.full(len(sig), np.nan)
+            valid = f0["ok"] and f1["ok"]
+            es = np.full(len(L.free), np.nan)
+            if valid:
+                K, KF = L.response(f0)
+                d_ref, d_lin, d_fis = f1["x"] - f0["x"], K @ dmu, KF @ dmu
+                sig = np.sqrt(np.diag(f0["cov"]))
+                if Cd is not None:
+                    A = K @ Z if Z is not None else K
+                    es = np.sqrt(np.maximum(np.diag(A @ Cd @ A.T), 0))
+            else:
+                sig = d_ref = d_lin = d_fis = np.full(len(L.free), np.nan)
             tag = f"{combo} {model}"
-            bad = bool(f0["at_bound"] or f1["at_bound"] or not (f0["ok"] and f1["ok"]))
+            bad = bool(f0["at_bound"] or f1["at_bound"] or not valid)
             for name, f in (("before", f0), ("after", f1)):
                 if not f["ok"]:
                     warn.append(f"{tag}: the fit {name} the change is no proper minimum of chi-square: no error and no shift can be quoted")
-                    d_ref, d_lin, d_fis = (np.full(len(sig), np.nan) for _ in range(3))
             if f0["at_bound"] or f1["at_bound"]:
                 warn.append(f"{tag}: fit at a parameter bound ({f0['at_bound'] or f1['at_bound']})")
             if combo == "SN" and model == "w0wa":
@@ -475,13 +588,19 @@ def shift(dmu, sn, cmb=None, bao=None, models=("lcdm", "wcdm", "w0wa"), combos=N
             if pl:
                 j = [L.free.index(a) for a in pl]
                 C2 = f0["cov"][np.ix_(j, j)]
+                size = gap = np.nan
+                if valid:
+                    size = float(np.sqrt(d_ref[j] @ np.linalg.solve(C2, d_ref[j])))
+                    gap = float(np.sqrt(d_lin[j] @ np.linalg.solve(C2, d_lin[j]))) - size
+                    if abs(gap) > tol:
+                        warn.append(f"{tag} ellipse: linear and refit differ by {gap:+.2f} sigma: quote the refit")
                 rows.append(dict(data=combo, model=model, param="ellipse:" + ",".join(pl), base=np.nan, sigma=np.nan,
                                  shift=np.nan, shift_linear=np.nan, shift_fisher=np.nan,
-                                 shift_over_sigma=float(np.sqrt(d_ref[j] @ np.linalg.solve(C2, d_ref[j]))),
-                                 linear_minus_refit_over_sigma=float(np.sqrt(d_lin[j] @ np.linalg.solve(C2, d_lin[j]))) -
-                                 float(np.sqrt(d_ref[j] @ np.linalg.solve(C2, d_ref[j]))), err_shift=np.nan, flag=bad,
+                                 shift_over_sigma=size, linear_minus_refit_over_sigma=gap, err_shift=np.nan,
+                                 flag=bad or not abs(gap) <= tol,
                                  chi2_base=f0["chi2"]))
     df = pd.DataFrame(rows)
+    df.attrs["asimov"] = bool(asimov or sn.mu is None)
     df.attrs["warnings"] = cpl + warn
     if warn:
         warnings.warn("cosmoshift: " + "; ".join(warn), stacklevel=2)

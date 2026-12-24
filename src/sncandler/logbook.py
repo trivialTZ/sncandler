@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime
+import os
 import re
 from pathlib import Path
 
@@ -14,12 +15,16 @@ MARK = re.compile(r"^\s*<!--\s*(BEGIN|END)_[A-Za-z0-9_.\-]+\s*-->", re.M)
 WITHDRAWN = re.compile(r"\b(SUPERSEDED|RETRACTED|WITHDRAWN|OBSOLETE|REPLACED BY)\b|撤回|作废|取代")
 
 
+def _lines(path):
+    return Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+
+
 def index(*paths):
     """One row per block: tag, date, withdrawn, title, file, first and last line, closed.  A block ends at the END line of
     its own tag (LANE_1 not at END_LANE_10, nor at a mention in the text), or unclosed where the next one begins."""
     rows = []
     for p in map(Path, paths):
-        lines = p.read_text(errors="replace").splitlines()
+        lines = _lines(p)
         i = 0
         while i < len(lines):
             m = BEGIN.match(lines[i])
@@ -43,15 +48,18 @@ def index(*paths):
 def show(tag, *paths):
     t = index(*paths)
     t = t[t.tag == tag]
-    return "\n\n".join("\n".join(Path(r.file).read_text(errors="replace").splitlines()[r["first"] - 1:r["last"]]) for _, r in t.iterrows())
+    return "\n\n".join("\n".join(_lines(r.file)[r["first"] - 1:r["last"]]) for _, r in t.iterrows())
 
 
 def search(text, *paths):
     """Blocks whose full text holds every word of text, newest first.  Search before proposing an experiment."""
     words, t = text.lower().split(), index(*paths)
-    cache = {p: Path(p).read_text(errors="replace").splitlines() for p in set(t.file)}
-    k = [all(w in "\n".join(cache[r.file][r["first"] - 1:r["last"]]).lower() for w in words) for _, r in t.iterrows()]
-    return t[k].sort_values("date", ascending=False).reset_index(drop=True) if len(t) else t
+    cache = {p: _lines(p) for p in set(t.file)}
+    k = []
+    for _, r in t.iterrows():
+        block = "\n".join(cache[r.file][r["first"] - 1:r["last"]]).lower()
+        k.append(all(w in block for w in words))
+    return t[k].sort_values(["date", "first"], ascending=False).reset_index(drop=True) if len(t) else t
 
 
 def append(path, tag, text):
@@ -60,10 +68,13 @@ def append(path, tag, text):
     p = Path(path)
     if not re.fullmatch(r"[A-Za-z0-9_.\-]+", tag):
         raise ValueError("tag: letters, digits, _ . - only")
-    if p.exists() and (index(p).tag == tag).any():
-        raise ValueError(f"tag {tag} is already used")
-    if MARK.search(text):
+    if any(MARK.match(line) for line in text.splitlines()):
         raise ValueError("the text holds a line that begins or ends a block: write it inside a sentence")
-    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-    with open(p, "a") as f:
+    with open(p, "a", encoding="utf-8") as f:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)          # check and append under the same lock until close
+        if (index(p).tag == tag).any():
+            raise ValueError(f"tag {tag} is already used")
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
         f.write(f"\n<!-- BEGIN_{tag} -->\n### {tag} ({now})\n\n{text.strip()}\n<!-- END_{tag} -->\n")

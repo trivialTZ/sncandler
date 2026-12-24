@@ -53,8 +53,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.ndimage import median_filter
 
+from ._arrays import floats, median_nearest
 from .dustlaw import LAWS
 from .frames import air_to_vac, vac_to_air  # noqa: F401  (both are part of this module)
 from .sky import C_KMS
@@ -89,7 +89,7 @@ _VAC = re.compile(r"(airorvac\s*[=:]\s*'?\s*vac|wavemed\s*[=:]\s*'?\s*vac|\bvacu
 _AIR = re.compile(r"(airorvac\s*[=:]\s*'?\s*air|wavemed\s*[=:]\s*'?\s*air|ctype1\s*[=:]\s*'?\s*awav|em\.wl;obs\.atmos|\bin\s+air\b|air\s+wavelength)", re.I)
 _ERRN = ("ERR", "ERROR", "SIGMA", "FLUX_ERR", "IVAR", "VAR", "VARIANCE")
 _ERRCOL = re.compile(r"((f\w*?_?)?(ivar|var(iance)?|std(ev|dev)?|sig(ma)?|unc(ert(ainty)?)?|er(r(or)?)?s?)(\W.*|_.*)?|e_?flux)$", re.I)     # a text column's name
-_UNIT = {"nm": 10.0, "um": 1e4, "micron": 1e4, "m": 1e10}
+_UNIT = {"a": 1., "aa": 1., "angstrom": 1., "angstroms": 1., "nm": 10., "um": 1e4, "micron": 1e4, "microns": 1e4, "m": 1e10}
 
 
 # ------------------------------------------------------------------ reading
@@ -122,6 +122,23 @@ def _ascii(path):
     return np.array([r + [np.nan] * (n - len(r)) for r in rows], float).reshape(-1, n), hdr, "\n".join(text), names
 
 
+def _fits_axis(hd, size, wave_unit=None):
+    """Image-axis wavelengths in A and whether the file set the scale. wave_unit overrides CUNIT1."""
+    w0, ctype = float(hd["CRVAL1"]), str(hd.get("CTYPE1", "")).strip().upper()
+    unit = str(hd.get("CUNIT1", "")).strip().lower()
+    w = w0 + float(hd.get("CDELT1", hd.get("CD1_1"))) * (np.arange(size) + 1.0 - float(hd.get("CRPIX1", 1.0)))
+    # A WAVE-LOG reference value in metres or microns can be < 5 without being a log10 wavelength.
+    log10 = int(hd.get("DC-FLAG", 0) or 0) == 1 or ("LOG" in ctype and w0 < 5 and ctype not in ("WAVE-LOG", "AWAV-LOG"))
+    with np.errstate(over="ignore"):
+        if log10:                                             # IRAF and SDSS
+            w = 10 ** w
+        elif "LOG" in ctype:                                  # FITS WAVE-LOG / AWAV-LOG (Greisen+06)
+            if w0 <= 0:
+                raise ValueError("a logarithmic wavelength axis needs a positive reference wavelength")
+            w = w0 * np.exp((w - w0) / w0)
+    return w * (_UNIT.get(unit, 1.0) if wave_unit is None else wave_unit), unit in _UNIT or log10
+
+
 def _fits(path):
     from astropy.io import fits
     with fits.open(path, memmap=False) as hl:
@@ -138,30 +155,26 @@ def _fits(path):
                 if not (wc and fc):
                     continue
                 w = np.asarray(d[wc], float).ravel()
-                w = 10 ** w if wc.upper() == "LOGLAM" else w * _UNIT.get(str(hd.get(f"TUNIT{names.index(wc) + 1}", "")).lower(), 1.0)
+                unit = str(hd.get(f"TUNIT{names.index(wc) + 1}", "")).strip().lower()
+                w = 10 ** w if wc.upper() == "LOGLAM" else w * _UNIT.get(unit, 1.0)
                 ec = next((cols[k] for k in _ERRN if k in cols), None)
                 e = _as_sigma(ec, np.asarray(d[ec], float).ravel()) if ec else np.full(w.size, np.nan)
-                return w, np.asarray(d[fc], float).ravel(), e, dict(hd), text, str(hd.get(f"TUNIT{names.index(fc) + 1}", hl[0].header.get("BUNIT", "")))
+                funit = str(hd.get(f"TUNIT{names.index(fc) + 1}", hl[0].header.get("BUNIT", "")))
+                return w, np.asarray(d[fc], float).ravel(), e, dict(hd), text, funit, unit in _UNIT or wc.upper() == "LOGLAM"
             if hd.get("CRVAL1") is None or hd.get("CDELT1", hd.get("CD1_1")) is None:
                 continue
             f = np.asarray(d, float).reshape(-1, np.shape(d)[-1])[0]          # multispec: first row is the spectrum
-            w0, log = float(hd["CRVAL1"]), "LOG" in str(hd.get("CTYPE1", "")).upper()
-            w = w0 + float(hd.get("CDELT1", hd.get("CD1_1"))) * (np.arange(f.size) + 1.0 - float(hd.get("CRPIX1", 1.0)))
-            if int(hd.get("DC-FLAG", 0) or 0) == 1 or (log and w0 < 5):     # IRAF and SDSS: the axis is log10 lambda
-                with np.errstate(over="ignore"):                           # a linear axis mislabelled as log: refused in read_spectrum
-                    w = 10 ** w
-            elif log:                                                      # the FITS standard's WAVE-LOG / AWAV-LOG (Greisen+06)
-                w = w0 * np.exp((w - w0) / w0)
-            w = w * _UNIT.get(str(hd.get("CUNIT1", "")).strip().lower(), 1.0)
+            w, unit_known = _fits_axis(hd, f.size)
             ex = [x for x in hl if x.name.upper() in _ERRN and x.data is not None and np.size(x.data) == f.size]
             e = _as_sigma(ex[0].name, np.asarray(ex[0].data, float).ravel()) if ex else np.full(f.size, np.nan)
-            return w, f, e, dict(hd), text, str(hd.get("BUNIT", ""))
+            return w, f, e, dict(hd), text, str(hd.get("BUNIT", "")), unit_known
     raise ValueError(f"{path}: no 1-D spectrum (a table with WAVE and FLUX columns, or an image with CRVAL1 and CDELT1)")
 
 
 def read_spectrum(path, medium=None, err_column=None):
     """One spectrum -> DataFrame(wave_obs, flux, err) sorted by wavelength, rows without a finite flux dropped; .attrs
     holds format, medium ('air' | 'vacuum' | 'unknown') and its evidence, flux_unit, frame, z_file, mjd, err_source, notes, header.
+    wave_unit_evidence = 'FITS' when a recognised unit or log10-A convention already set the scale, else None.
 
     FITS: tables (ESO Phase 3 in nm, SDSS loglam + ivar) and 1-D images with a linear, log10 or WAVE-LOG axis (an ERR / SIGMA /
     VARIANCE / IVAR extension is used).  Text with 2-3 columns: ZTF DR2 lite, WISeREP, CfA / BSNIP .flm; CSP DR1 (rest-frame wavelengths,
@@ -177,8 +190,9 @@ def read_spectrum(path, medium=None, err_column=None):
         raise ValueError("err_column must be 'sigma' or 'variance'")
     p, notes, frame, z_file, src = str(path), [], "observed", np.nan, ""
     medium = None if medium is None or str(medium).lower() in ("", "unknown") else str(medium).lower()
+    unit_known = False
     if p.lower().endswith((".fits", ".fit", ".fts", ".fits.gz")):
-        w, f, e, hdr, text, funit = _fits(p)
+        w, f, e, hdr, text, funit, unit_known = _fits(p)
         fmt, src = "fits", "file" if np.isfinite(e).any() else ""
     else:
         a, hdr, text, names = _ascii(p)
@@ -190,7 +204,9 @@ def read_spectrum(path, medium=None, err_column=None):
             fmt, frame, funit = "sugar", "rest (z = 0)", "erg/s/cm2/A at 10 pc"
             f = 10 ** (-0.4 * (a[:, 1] + 48.6)) * 2.99792458e18 / w ** 2
             e, src = 0.4 * np.log(10) * f * a[:, 2], "release"
-        elif re.search(r"wavelength\s+flux\s+uncertainty", text, re.I):
+        # The three column names are generic. The Twins Embedding release also has a fixed 288-bin log grid.
+        elif (re.search(r"wavelength\s+flux\s+uncertainty", text, re.I) and w.size == 288 and
+              np.allclose(w, np.geomspace(3305.496759, 8585.722676, 288), atol=1e-3, rtol=0)):
             fmt, frame, e, src = "snfactory_twins", "rest (z = 0)", a[:, 2], "release"
             notes.append("dereddened by RBTL and moved to maximum light: colour and dust are removed")
         elif np.isfinite(a[:, 2]).any():
@@ -204,6 +220,8 @@ def read_spectrum(path, medium=None, err_column=None):
         raise ValueError(f"{p}: no numeric spectrum rows")
     v, a_ = _VAC.search(text), _AIR.search(text)
     med, ev = ("vacuum", "header: " + v.group(0)) if v else (("air", "header: " + a_.group(0)) if a_ else ("unknown", "unstated"))
+    if med == "unknown" and fmt == "fits" and str(hdr.get("CTYPE1", "")).strip().upper() in ("WAVE", "WAVE-LOG"):
+        med, ev = "vacuum", f"header: CTYPE1={hdr['CTYPE1']}"
     if medium:
         notes += [f"given as {medium}, but the {ev}"] if med not in ("unknown", medium) else []
         med, ev = medium, "given"
@@ -217,7 +235,8 @@ def read_spectrum(path, medium=None, err_column=None):
     mjd = next((x for k in ("MJD", "MJD-OBS", "MJD_OBS", "MJD_MEAN") if k in hdr and (x := _num(hdr[k])) is not None), np.nan)
     if fmt == "csp_dr1" and (jd := _num(hdr.get("JDATE_OF_OBSERVATION", ""))) is not None:
         mjd = jd - 2400000.5
-    t.attrs = dict(path=p, format=fmt, medium=med, medium_evidence=ev[:80], wave_unit="Angstrom", flux_unit=funit or "unknown", frame=frame,
+    t.attrs = dict(path=p, format=fmt, medium=med, medium_evidence=ev[:80], wave_unit="Angstrom", wave_unit_evidence="FITS" if unit_known else None,
+                   flux_unit=funit or "unknown", frame=frame,
                    z_file=z_file, mjd=mjd, err_source=src, rows_dropped=n0 - len(t), notes=notes, header={k: str(x)[:200] for k, x in list(hdr.items())[:300]})
     return t
 
@@ -695,16 +714,27 @@ def coadd(R, IV, sn_id):
     return np.where(W > 0, S / np.where(W > 0, W, 1), np.nan), W, ids
 
 
-def stack(R, IV, weights=None, cap=0.15, clip=4.0, floor=0.03):
+def stack(R, IV, weights=None, cap=0.15, clip=4.0, floor=0.03, *, analytic_only=False):
     """Weighted mean over supernovae (rows from coadd) -> (mean, var, w).  Each SN weighs its median ivar, capped at 5 % of
     the total for N >= 25 (cap for 8 <= N < 25); pixels beyond clip x max(MAD, floor) from the mean are dropped; var =
-    max(analytic, empirical).  weights multiply the SN weights (bootstrap counts); w are the final per-SN weights.
-    floor is in the units of R (residual r, or flux normalised to ~1)."""
-    IV = np.where(np.isfinite(R) & (IV > 0), IV, 0.0)
+    max(analytic, empirical).  The cap applies to the original sample's median weights; where there are too few valid
+    spectra to meet the cap, those get equal weights.  Bootstrap counts multiply these weights; w gives their final shares.
+    floor is in the units of R (residual r, or flux normalised to ~1).  analytic_only: propagate pixel errors alone
+    when a paired bootstrap handles the object scatter."""
+    IV = np.where(np.isfinite(R) & np.isfinite(IV) & (IV > 0), IV, 0.0)
     med = np.array([np.median(v[v > 0]) if (v > 0).any() else 0.0 for v in IV])
-    w = med * (1.0 if weights is None else np.asarray(weights, float))
-    for _ in range(4 if R.shape[0] >= 8 else 0):
-        w = np.minimum(w, (0.05 if R.shape[0] >= 25 and cap >= 0.05 else cap) * w.sum())
+    w = med
+    if med.size >= 8 and np.any(med > 0):
+        c = min(cap, 0.05) if med.size >= 25 else cap
+        u = np.sort(med[med > 0])
+        # With k weights capped at t, t = c * (sum of uncapped weights + k*t).
+        # Take the tightest bound over all feasible k. Summing from the faint end avoids cancellation.
+        k = np.arange(u.size - 1, -1, -1)
+        free = k * c < 1
+        t = np.min(c * np.cumsum(u)[free] / (1 - k[free] * c)) if c * u.size > 1 else u[0]
+        w = np.minimum(med, t)
+    if weights is not None:
+        w = w * np.asarray(weights, float)
     We, Rn = IV * np.where(med > 0, w / np.where(med > 0, med, 1), 0)[:, None], np.nan_to_num(R)
     with np.errstate(all="ignore"):
         m = (We * Rn).sum(0) / We.sum(0)
@@ -714,7 +744,9 @@ def stack(R, IV, weights=None, cap=0.15, clip=4.0, floor=0.03):
         m = (We * Rn).sum(0) / s1
         neff = s1 ** 2 / s2
         emp = np.where(neff > 2, (We * (Rn - m) ** 2).sum(0) / (s1 * np.maximum(neff - 1, 1)), np.nan)
-        return m, np.fmax(1 / s1, emp), w / w.sum()
+        # After capping, the weights are no longer inverse variances.
+        var = np.sum(We ** 2 / np.where(IV > 0, IV, 1.), 0) / s1 ** 2
+        return m, var if analytic_only else np.fmax(var, emp), w / w.sum()
 
 
 def _host_counts(host_id, n_boot, rng):
@@ -738,14 +770,27 @@ def bootstrap_stack(R, IV, host_id, stat, n_boot=2000, seed=0, **kw):
 
 def group_difference(R, IV, in_a, host_id, n_boot=1000, seed=0, magnitudes=True, **kw):
     """Stack of group A minus stack of group B (SN rows on one grid, normalised alike, e.g. by the mean flux in 4450-7300 A).
-    magnitudes: -2.5 log10(A / B), else A - B.  Hosts are resampled within each group.  -> dict(diff, se, draws, n_a, n_b),
+    magnitudes: -2.5 log10(A / B) for two positive means, else nan; with magnitudes=False, A - B.
+    Hosts are resampled within each group for disjoint samples, jointly if any host is shared.
+    -> dict(diff, se, draws, n_a, n_b),
     se = 1.10 x max(bootstrap SD, analytic) per pixel; a group of fewer than 5 hosts gives a warning.  Normalising by a band makes the difference zero there by design."""
     a, host_id = np.asarray(in_a, bool), np.asarray(host_id)
-    f = (lambda x, y: -2.5 * np.log10(x / y)) if magnitudes else (lambda x, y: x - y)
-    (ma, va, _), (mb, vb, _) = stack(R[a], IV[a], **kw), stack(R[~a], IV[~a], **kw)
+    if not a.any() or a.all():
+        raise ValueError("both groups need at least one supernova")
+
+    def f(x, y):
+        return -2.5 * np.log10(np.where(x > 0, x, np.nan) / np.where(y > 0, y, np.nan)) if magnitudes else x - y
+
     rng = np.random.default_rng(seed)
+    if np.intersect1d(host_id[a], host_id[~a]).size:
+        counts = _host_counts(host_id, n_boot, rng)
+        ca, cb = counts[:, a], counts[:, ~a]
+        kw["analytic_only"] = True          # applying independent scatter floors here loses cancellation of shared hosts
+    else:
+        ca, cb = _host_counts(host_id[a], n_boot, rng), _host_counts(host_id[~a], n_boot, rng)
+    (ma, va, _), (mb, vb, _) = stack(R[a], IV[a], **kw), stack(R[~a], IV[~a], **kw)
     d = np.array([f(stack(R[a], IV[a], weights=wa, **kw)[0], stack(R[~a], IV[~a], weights=wb, **kw)[0])
-                  for wa, wb in zip(_host_counts(host_id[a], n_boot, rng), _host_counts(host_id[~a], n_boot, rng))])
+                  for wa, wb in zip(ca, cb)])
     ana = np.sqrt(va / ma ** 2 + vb / mb ** 2) * 2.5 / np.log(10) if magnitudes else np.sqrt(va + vb)
     return dict(diff=f(ma, mb), se=1.10 * np.fmax(np.nanstd(d, 0, ddof=1), ana), draws=d, n_a=int(a.sum()), n_b=int((~a).sum()))
 
@@ -759,18 +804,23 @@ def blue_only_shape(wave, rv=2.8):
 
 def fit_difference(wave, diff, se, draws=None, law="F99", rv=2.8, terms=("dust", "blue", "grey")):
     """Weighted least squares of a magnitude difference on a dust law (A_lambda / E(B-V) of law, rv), the blue-only shape and
-    a grey offset (absorbs the normalisation) -> dict of amplitudes, their SEs, cov, chi2, dof.  Amplitudes are per unit
-    monochromatic E(4405 - 5495 A); normalising through Bessell B and V on the mean SN spectrum differs by ~10 %.
+    a grey offset (absorbs the normalisation) -> dict of amplitudes, their SEs, cov, chi2, dof.  The dust coefficient is
+    E(B-V) on the law's scale. The blue-only amplitude uses monochromatic E(4405 - 5495 A).
     SEs: SD of refits of `draws` (bootstrap rows; they carry the pixel covariance), else analytic.  Dust and blue-only
-    are nearly degenerate below 5500 A: the redward pixels tell them apart."""
+    cannot be separated with a grey term and only blue pixels for F99. A rank-deficient fit raises ValueError."""
     w, diff, se = np.asarray(wave, float), np.asarray(diff, float), np.asarray(se, float)
     X = np.column_stack([{"dust": lambda: rv * dust_curve(w, law, rv), "blue": lambda: blue_only_shape(w, rv), "grey": lambda: np.ones(w.size)}[t]() for t in terms])
-    ok = np.isfinite(diff) & np.isfinite(se) & (se > 0)
+    ok = np.isfinite(diff) & np.isfinite(se) & (se > 0) & np.isfinite(X).all(axis=1)
     h = 1 / se[ok]
-    fit = lambda y: np.linalg.lstsq(X[ok] * h[:, None], y[ok] * h, rcond=None)[0]
+    A = X[ok] * h[:, None]
+    if len(A) < len(terms) or np.linalg.matrix_rank(A) != len(terms):
+        raise ValueError(f"design lacks full rank for {terms}: check wavelength coverage and independent terms")
+    fit = lambda y: np.linalg.lstsq(A, y[ok] * h, rcond=None)[0]
     p = fit(diff)
     D = None if draws is None else np.array([fit(d) for d in draws if np.isfinite(d[ok]).all()])
-    cov = np.atleast_2d(np.cov(D.T)) if D is not None else np.linalg.inv((X[ok] * h[:, None]).T @ (X[ok] * h[:, None]))
+    if D is not None and len(D) < 2:
+        raise ValueError("need at least two draws with finite differences over the fitted wavelengths")
+    cov = np.atleast_2d(np.cov(D.T)) if D is not None else np.linalg.inv(A.T @ A)
     return dict(zip(terms, p.tolist()), **{t + "_se": float(np.sqrt(cov[i, i])) for i, t in enumerate(terms)}, cov=cov,
                 chi2=float(np.sum(((diff[ok] - X[ok] @ p) * h) ** 2)), dof=int(ok.sum() - len(terms)))
 
@@ -778,14 +828,14 @@ def fit_difference(wave, diff, se, draws=None, law="F99", rv=2.8, terms=("dust",
 # ------------------------------------------------------------------ synthetic photometry
 def _band(band):
     if not isinstance(band, str):
-        return np.asarray(band[0], float), np.asarray(band[1], float)
+        return floats(band[0]), floats(band[1])
     p = Path(__file__).parent / "data" / "sed" / "filters_speclite_0.20" / f"{band}.ecsv"
     if p.exists():
         from .measure import load_filter
         return load_filter(p)
     import sncosmo
     b = sncosmo.get_bandpass(band)
-    return np.asarray(b.wave, float), np.asarray(b.trans, float)
+    return floats(b.wave), floats(b.trans)
 
 
 def synth_mag(wave, flux, band, err=None, max_gap=0.01):
@@ -798,16 +848,35 @@ def synth_mag(wave, flux, band, err=None, max_gap=0.01):
     missing data too (chip gaps, padded ends), also in a model spectrum.
     err: pixels taken as independent.  Pixels without a positive error take that of their neighbours while they hold no more
     than max_gap of the weight; with more of them the error is nan, never 0."""
+    mag, noise, reason = _band_measurement(wave, flux, band, err, max_gap)
+    return mag, float(np.linalg.norm(noise)), reason
+
+
+def _band_measurement(wave, flux, band, err, max_gap):
+    """AB magnitude, pixel-wise (dm / dF_i) sigma_i and reason. Keep the pixels for covariance between bands."""
     bw, bt = _band(band)
-    w, f = np.asarray(wave, float), np.asarray(flux, float)
-    k = np.isfinite(f) & ~_filled(f)
-    edge = bw[bt > 1e-3 * bt.max()]
-    if not k.any() or w[k].min() > edge[0] or w[k].max() < edge[-1]:
+    w, f = floats(wave), floats(flux)
+    if w.ndim != 1 or w.shape != f.shape or (err is not None and np.shape(err) != w.shape):
+        raise ValueError("give one flux and, if supplied, one error per spectrum wavelength")
+    if not 0. <= max_gap <= 1.:
+        raise ValueError("max_gap must be a fraction between 0 and 1")
+    k = np.isfinite(w) & np.isfinite(f) & ~_filled(f)
+    if bw.ndim != 1 or bw.size < 2 or bt.shape != bw.shape or not np.all(np.isfinite(bw) & np.isfinite(bt) & (bw > 0)) or not (
+            np.all(np.diff(bw) > 0) and np.all(bt >= 0.) and bt.max() > 0):
+        raise ValueError("need increasing positive filter wavelengths and finite non-negative throughput with a positive peak")
+    if np.any(np.diff(w[k]) <= 0):
+        raise ValueError("spectrum wavelengths must be strictly increasing")
+    # The threshold can fall between filter nodes, especially on a triangular passband.
+    threshold = 1.e-3 * bt.max()
+    left, right = np.flatnonzero(bt > threshold)[[0, -1]]
+    low = np.interp(threshold, bt[left - 1:left + 1], bw[left - 1:left + 1]) if left else bw[0]
+    high = np.interp(threshold, bt[right:right + 2][::-1], bw[right:right + 2][::-1]) if right + 1 < len(bt) else bw[-1]
+    if k.sum() < 2 or w[k].min() > low or w[k].max() < high:
         return np.nan, np.nan, "band_not_covered"
     g = np.unique(np.r_[bw, w[k][(w[k] >= bw[0]) & (w[k] <= bw[-1])]])
     T = np.interp(g, bw, bt) * g
     d = np.diff(w[k])
-    wide = np.flatnonzero(d > 5 * median_filter(d, 21, mode="nearest"))
+    wide = np.flatnonzero(d > 5 * median_nearest(d, 21))
     cum = np.r_[0.0, np.cumsum(0.5 * (T[1:] + T[:-1]) * np.diff(g))]
     if np.sum(np.interp(w[k][wide + 1], g, cum) - np.interp(w[k][wide], g, cum)) > max_gap * cum[-1]:
         return np.nan, np.nan, "gap_in_band"
@@ -817,16 +886,21 @@ def synth_mag(wave, flux, band, err=None, max_gap=0.01):
     m = float(-2.5 * np.log10(num / np.trapezoid(2.99792458e18 / g ** 2 * T, g)) - 48.60)
     if err is None:
         return m, np.nan, ""
-    lo, hi = _edges(w[k])
-    wt, e = np.interp(w[k], bw, bt, left=0, right=0) * w[k] * (hi - lo), np.asarray(err, float)[k]
+    # Back-propagate the same trapezoid and linear interpolation as in num to the independent spectrum pixels.
+    q = 0.5 * (np.diff(g, prepend=g[0]) + np.diff(g, append=g[-1])) * T
+    x = w[k]
+    j = np.clip(np.searchsorted(x, g), 1, len(x) - 1)
+    t = np.clip((g - x[j - 1]) / (x[j] - x[j - 1]), 0., 1.)
+    wt = np.bincount(j, q * t, minlength=len(x)) + np.bincount(j - 1, q * (1 - t), minlength=len(x))
+    e = floats(err)[k]
     known = np.isfinite(e) & (e > 0)
-    if np.sum(wt[~known]) > max_gap * np.sum(wt):
+    if not known.any() or np.sum(wt[~known]) > max_gap * np.sum(wt):
         return m, np.nan, ""
-    e = np.interp(w[k], w[k][known], e[known])                 # a stray pixel without an error gets that of its neighbours
-    return m, float(1.0857362 * np.sqrt(np.sum((wt * e) ** 2)) / np.sum(wt * f[k])), ""
+    e = np.interp(x, x[known], e[known])                 # a stray pixel without an error gets that of its neighbours
+    return m, -2.5 / np.log(10) * wt * e / num, ""
 
 
 def synth_color(wave, flux, band1, band2, err=None, max_gap=0.01):
-    """band1 - band2 from one spectrum -> (colour, err, reason); errors added as independent (exact for disjoint bands)."""
-    a, b = synth_mag(wave, flux, band1, err, max_gap), synth_mag(wave, flux, band2, err, max_gap)
-    return a[0] - b[0], float(np.hypot(a[1], b[1])), a[2] or b[2]
+    """band1 - band2 from one spectrum -> (colour, err, reason). Independent pixels, shared between passbands."""
+    a, b = (_band_measurement(wave, flux, band, err, max_gap) for band in (band1, band2))
+    return a[0] - b[0], float(np.linalg.norm(a[1] - b[1])), a[2] or b[2]

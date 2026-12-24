@@ -65,9 +65,10 @@ def paired_flux(flux,variance,scale=1.5,cov=None):
         raise ValueError('paired finite fluxes and positive variances required')
     if cov is None:cov=0.
     fac=np.broadcast_to(np.asarray(scale,float),f.shape[:-1])
-    corr=np.broadcast_to(np.asarray(cov,float),f.shape[:-1])/np.sqrt(v[...,0]*v[...,1])
+    corr=np.broadcast_to(np.asarray(cov,float),f.shape[:-1])/(np.sqrt(v[...,0])*np.sqrt(v[...,1]))
     if not np.isfinite(fac).all() or (fac<=0).any() or not np.isfinite(corr).all() or np.any(abs(corr)>1.+1.e-9):
         raise ValueError('invalid scale or covariance')
+    corr=np.clip(corr,-1.,1.)   # keep round-off at perfect correlation from giving a negative variance
     b=fac*np.sqrt(v.mean(-1))
     h=MAG*(np.arcsinh(f/(2*b[...,None]))+np.log(b[...,None]))
     e=MAG*fac[...,None]*np.sqrt(v)/np.hypot(f,2*b[...,None])

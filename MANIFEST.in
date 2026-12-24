@@ -1,0 +1,11 @@
+# Ship what the offline tests and README in a source distribution refer to.
+# Wheel contents remain limited to the runtime package and its data.
+include CHANGELOG.md CITATION.cff CONTRIBUTING.md
+include tests/conftest.py tests/hostsed_broken_photometry.json
+include tests/check_recovery.py tests/live_dossier.py tests/live_nearby_hosts.py
+include tests/validate_bigphot.py tests/validate_cosmoshift.py tests/validate_hostcard.py
+include tests/validate_hosts_planted.py tests/validate_hostspectra.py
+include skill/SKILL.md
+recursive-include docs *.md
+recursive-include examples *.md *.py
+recursive-include assets *.svg *.png *.webp *.gif
