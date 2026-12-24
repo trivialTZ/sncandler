@@ -321,6 +321,57 @@ class GridFit(unittest.TestCase):
         c = H.check_bands(T, 0.05, 0.05, n_sfh=600)
         self.assertEqual(list(c[c.suspect].band), ["wise_w1"])
 
+    def test_gas_light_switch(self):
+        """'cloudy' is Bagpipes' gas light unchanged, 'off' stars only, and the default scales each group of lines by its factor."""
+        with np.load(H.sedgrids.path("ssp")) as a:
+            stars, neb = a["stellar"].astype(float), a["nebular"].astype(float)
+        full = stars.copy()
+        full[:, :neb.shape[1]] += neb
+        np.testing.assert_allclose(H.grid(gas="cloudy").ssp, full, rtol=1e-12)
+        np.testing.assert_allclose(H.grid(gas="off").ssp, stars, rtol=1e-12)
+        self.assertEqual(dict(H.grid().gas), H.GAS_SDSS)
+        self.assertEqual(dict(H.gas_scale({"oiii": 1.0})), {**H.GAS_SDSS, "oiii": 1.0})
+        M = H.continuity_draws(12.8, 50, seed=5)[0]
+        c, s = (H.grid(gas=x).line_ew(M, -0.2) for x in ("cloudy", "sdss"))
+        for q in H.GAS_LINES:                                              # the continuum loses its gas part too: a little above the factor
+            k = c[q] > 5
+            self.assertTrue(np.all((s[q][k] / c[q][k] > 0.999 * H.GAS_SDSS[q]) & (s[q][k] / c[q][k] < 1.35 * H.GAS_SDSS[q])), q)
+        for bad in ("SDSS", {"halpha": 1.0}, {"oii": -1.0}, None):
+            with self.assertRaisesRegex(ValueError, "gas"):
+                H.gas_scale(bad)
+
+    def test_gas_lines_as_strong_as_in_real_galaxies(self):
+        """A main-sequence galaxy (log sSFR -9.8) has EW(Ha + [N II]) of 30-90 A, and [O III] weaker than Ha (REAL MaNGA galaxies with Dn4000
+        below 1.25: medians 42 and 9 A); Bagpipes' own gas light gave 130 A and 42 A."""
+        g, (M, frac, _, _) = H.grid(), H.continuity_draws(12.8, 2000)
+        ms = np.abs(np.log10(frac / 1e8 / (M @ g.at_logz(0.0)[1])) + 9.8) < 0.1
+        e = {k: float(np.median(v[ms])) for k, v in g.line_ew(M, 0.0).items()}
+        self.assertTrue(30 < e["ha_nii"] < 90, e)
+        self.assertTrue(e["oiii"] < 0.3 * e["ha_nii"], e)
+
+    def test_lyman_alpha_does_not_fill_the_far_ultraviolet(self):
+        """Above z 0.105 Lyman alpha lies in the GALEX FUV band: at full strength it adds more than 15 % to a star-forming galaxy, really a few."""
+        M = H.delayed_bins([5.0], [10.0], H.grid().edges)
+        f = {(z, x): H.model_photometry(["galex_fuv"], z, z, M, 0.0, 0.3, H.grid(gas=x))[0][0, 0] for z in (0.05, 0.16) for x in ("cloudy", "sdss", "off")}
+        self.assertGreater(f[0.16, "cloudy"] / f[0.16, "off"], 1.15)
+        self.assertLess(f[0.16, "sdss"] / f[0.16, "off"], 1.05)
+        self.assertLess(f[0.05, "cloudy"] / f[0.05, "off"], 1.07)                      # only the continuum of the gas
+
+    def test_fit_reports_the_gas_it_used(self):
+        """SYNTHETIC: the strength given is the strength used, also by the second fit and by check_bands; without gas there are no lines."""
+        M = H.continuity_draws(12.8, 50, seed=5)[0]
+        T = synthetic_table(BANDS9, 0.05, M[7], -0.2, 0.4, 10.3)
+        kw = dict(n_sfh=300, ir="off")
+        r = {x: H.fit(T, 0.05, 0.05, gas=x, **kw) for x in ("sdss", "cloudy", "off")}
+        self.assertEqual(r["sdss"]["gas"], H.GAS_SDSS)
+        self.assertEqual(r["off"]["ew_ha_nii_p50"], 0.0)
+        self.assertGreater(r["cloudy"]["ew_ha_nii_p50"], 1.3 * r["sdss"]["ew_ha_nii_p50"])
+        self.assertLess(abs(r["cloudy"]["logm_p50"] - r["sdss"]["logm_p50"]), 0.1)
+        self.assertEqual(r["sdss"]["logm_p50"], H.fit(T, 0.05, 0.05, **kw)["logm_p50"])
+        with self.assertRaisesRegex(ValueError, "gas"):
+            H.fit(T, 0.05, 0.05, gas="none", **kw)
+        self.assertTrue(np.isfinite(H.check_bands(T, 0.05, 0.05, n_sfh=100, gas="off", ir="off").pull).all())
+
     def test_bagpipes_instructions(self):
         c = H.bagpipes_instructions(0.05)
         e = c["continuity"]["bin_edges"]

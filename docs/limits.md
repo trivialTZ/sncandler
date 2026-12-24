@@ -32,6 +32,7 @@ What the tests showed the tool does badly, or does not do. The tests themselves 
 - **Dusty starbursts** get a star-formation rate that is too low (M82: 0.8 dex). Where 22 μm is detected the tool also gives `host_log_sfr_uvir`, and grades the first rate `weak` when the two differ by more than 0.5 dex.
 - **Ultraviolet light is left out when it is unclear whose it is,** in the near UV for 13 % of the galaxies tested, in the far UV for 10 %. The band is then `rejected`, and the star-formation rate has a larger error.
 - **Galaxies ruled by young stars** get a mass 0.25–0.45 dex too low. This is flagged and included in the error.
+- **Gas light is an average.** The lines of the gas are set to those of typical SDSS galaxies. A dwarf with very strong [O III] has up to 5 % more g-band light than the model allows. If you have a spectrum, compare `ew_ha_nii_p50` with it and pass your own factors: `hostsed.fit(..., gas={"oiii": 0.6})`. `fit_bagpipes` keeps the full strength of Bagpipes.
 - **Ages from photometry only rank galaxies.** Another family of star-formation histories moves them by 0.4–1.0 dex, and by about 0.25 dex with spectral indices. Do not combine GALEX fluxes with a fixed Calzetti law.
 - **Nearby galaxies in `hostsed.fit`.** Give it both redshifts: with the heliocentric one alone, log M is off by up to 0.11 dex at z = 0.01. Its error leaves out the galaxy's own motion; the host card and `bigphot.fit` hold it.
 - `p_passive_colour` is unreliable below z = 0.1, and `sfr_w3` is only an upper limit.

@@ -373,7 +373,7 @@ In the earlier test of 120 unseen SNe (60 Neill+09, 60 Jones+18), 118 / 120 matc
 
 | Benchmark | Result |
 |---|---|
-| Mass vs. GSWLC-X2 (446 galaxies, $0.01 < z < 0.30$) | $-0.06$ dex (NMAD 0.09); 1σ/2σ coverage **71% / 91%** (improved from 61% / 85%) |
+| Mass vs. GSWLC-X2 (446 galaxies, $0.01 < z < 0.30$) | $-0.07$ dex (NMAD 0.09); 1σ/2σ coverage **78% / 94%** (65% / 89% without the systematic terms) |
 | Star-forming SFR scatter | vs. GSWLC: $0.25 \to 0.22 \to 0.19$ dex; vs. MaNGA Hα: $0.42 \to 0.22$; without UV: $0.27 \to 0.22$ |
 | The last step above: a GALEX source that the quality cuts leave out is no longer a non-detection (41 of 445 galaxies) | rms of all 311 star-forming galaxies vs. GSWLC: $0.77 \to 0.60$ dex; more than 1 dex low: 27 → 21 |
 | The same on 699 other GSWLC galaxies | 69 star-forming ones changed: rms $1.16 \to 0.63$ dex. About 2 of the 699 lose a limit that was probably true |
@@ -382,6 +382,21 @@ In the earlier test of 120 unseen SNe (60 Neill+09, 60 Jones+18), 118 / 120 matc
 | Fibre photometry + spectral-index age vs. Gallazzi+05 | $+0.02$ dex (NMAD 0.12); 0.25 dex SFH-family spread (half included in error) |
 | Corrupted catalogue photometry (e.g., shredded M101, NGC 1316) | 100% graded `bad`; ~1% false-rejection rate on normal galaxies |
 | Unseen published host tables (130 hosts: Childress+13, Jones+18, Neill+09) | $+0.04$ to $+0.08$ dex, NMAD 0.13 / 0.19 / 0.23 (inter-paper scatter is 0.14–0.16 dex) |
+
+### Strength of the Gas Light (`hostsed.fit(gas=...)`)
+
+Young stars make the gas around them shine. `hostsed` takes this light from Bagpipes (Cloudy, log U = −3). Up to version 0.9.1 it was added at full strength. The factors now used come from 242 star-forming SDSS galaxies with GALEX to WISE photometry and MaNGA maps of the whole galaxy; 177 others test them in the first row. The other rows use the 446 galaxies of the table above, which did not set them either.
+
+
+| Benchmark | Full strength (`gas="cloudy"`) | Now (`gas="sdss"`) |
+|---|---|---|
+| Model line over measured line, whole galaxies, $D_n4000 < 1.5$ (the 177 test galaxies) | Hα + [N II] 1.5, Hβ 1.8, [O II] 2.9, [O III] 5.0, [S II] 1.4 | 0.96, 0.99, 0.94, 1.04, 0.97 |
+| The same against 3″ fibres of 270 other galaxies, no aperture correction | 2.2, 2.3, 3.7, 5.6, 2.3 | 1.5, 1.3, 1.2, 1.1, 1.8 |
+| SFR vs. GSWLC-X2 (305 star-forming galaxies) | −0.040 dex (NMAD 0.20) | −0.007 dex (NMAD 0.20) |
+| Mass vs. GSWLC-X2 (424 galaxies) | −0.056 dex (NMAD 0.085) | −0.066 dex (NMAD 0.087) |
+| FUV of star-forming galaxies above $z = 0.105$, in units of its error (64) | −0.09 (NMAD 0.55) | −0.01 (NMAD 0.40) |
+
+Change of single results, for galaxies with $D_n4000 < 1.25$: log M −0.02 dex, log SFR +0.03, light-weighted age −0.04. Old galaxies do not change. The broad bands alone do not tell the two strengths apart (mean change of the log evidence −0.1). One factor per line serves all galaxies: single ones scatter by 0.2 dex, [O III] by 0.3, and below 10^9.3 solar masses [O III] is twice as strong as the factor says.
 
 ### Large Nearby Galaxies (`bigphot`)
 

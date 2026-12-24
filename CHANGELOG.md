@@ -4,6 +4,14 @@ All notable changes to **`sncandler`** (formerly `sniakit`) are documented in th
 
 ## Unreleased
 
+## [0.9.2] - 2026-12-24
+
+### Results that can change
+- **`hostsed.fit`: the light of the ionised gas was too strong.** It was taken from Bagpipes at full strength, which makes the lines of star-forming galaxies 1.5 times (Hα) to 5 times ([O III]) stronger than in real spectra. Above redshift 0.12, Lyman alpha made 20–30 % of the model's GALEX FUV light. Each group of lines now has the strength seen in SDSS and MaNGA galaxies. For star-forming galaxies log M falls by 0.02 dex, log SFR rises by 0.03 and light-weighted ages fall by 0.02–0.04; nine of ten move by less than 0.1 dex. Old galaxies do not change. `gas="cloudy"` gives the earlier numbers back exactly. See the [validation record](docs/VALIDATION.md).
+
+### Added
+- `hostsed.fit(gas=...)`: `"sdss"` (default), `"cloudy"`, `"off"`, or your own factors per line. The result holds `ew_ha_nii_p50`, the equivalent width of Hα + [N II] of the model, to compare with a spectrum.
+
 ## [0.9.1] - 2026-12-23
 
 ### Added

@@ -9,13 +9,16 @@ quadrature.  Negative fluxes are kept.  A band that could not be asked, is not c
 status, never a silent gap.  checks() says whether every band means the same galaxy and the same light.
 Part 2, fit(phot, z_hel, z_cmb): a grid of composite stellar populations (3,000 histories drawn from Bagpipes' continuity
 prior, or a delayed-tau grid) x 6 metallicities x A_V (x the UV slope of the attenuation curve when GALEX detects the
-galaxy) on Bagpipes' own BC03-MILES Kroupa SSPs with its Cloudy nebular emission (logU -3), amplitude marginalised
+galaxy) on Bagpipes' own BC03-MILES Kroupa SSPs with its Cloudy nebular emission (logU -3) scaled to the lines of
+real galaxies (gas='sdss', GAS_SDSS), amplitude marginalised
 analytically; ~1 s per galaxy with GALEX (kc13 dust), ~0.3 s without, numpy only.  Three optional extra data:
   ir='auto' (default): the dust luminosity of every model (light absorbed = light emitted) against L_TIR from W4 or W3
   (Cluver+17, K-corrected, stellar part removed; ir_luminosity) - a measurement, an upper limit, or off for AGN colours;
   indices={...}: Dn4000, HdA, HgA, Hb, [MgFe]' with errors (spectral_indices() or MPA-JHU), modelled from band integrals of
   the same SSPs (index_grid; composites add linearly in the band integrals) at the galaxy's velocity dispersion;
   prior='population': GSWLC-X2's p(log sSFR | log M) replaces the history family's own sSFR prior.
+The gas light counts: with Bagpipes' own strength star-forming galaxies had lines 1.5 to 5 times too strong, and Lyman alpha made
+20-30 % of the FUV above z 0.12.  gas='cloudy' gives that light back (Bagpipes has no switch for it: fit_bagpipes keeps it).
 Every result carries flags, a grade per quantity ('ok', 'weak' = mostly prior, 'bad' = do not use) and, by default,
 statistical and systematic errors separately (<key>_sys, <key>_p16_tot ...).  fit_bagpipes() runs Bagpipes itself with the
 continuity settings checked here (optional dependency, ~7 min per galaxy on one core).
@@ -33,8 +36,8 @@ adds it).  GSWLC-X2 is Chabrier: add ~+0.03 dex to compare with Kroupa
 Defaults: ir='auto' and systematics=True.  ir='off', systematics=False give a plain photometric fit.
 
 Lessons (checks on REAL galaxies; docs/VALIDATION.md; development half for every choice, the other half for the numbers below):
-- Masses from 446 REAL SDSS galaxies (z 0.01-0.30) found by position: -0.06 dex against GSWLC-X2 (+0.034 to Kroupa; -0.03
-  without GALEX, -0.08 without the infrared term), NMAD 0.09; +0.06 against MPA-JHU.  Where young stars dominate the light (sSFR > 1e-9 / yr)
+- Masses from 446 REAL SDSS galaxies (z 0.01-0.30) found by position: -0.07 dex against GSWLC-X2 (+0.034 to Kroupa; -0.04
+  without GALEX, -0.09 without the infrared term), NMAD 0.09; +0.05 against MPA-JHU.  Where young stars dominate the light (sSFR > 1e-9 / yr)
   masses are 0.25-0.45 dex low (flag young_light; extra 0.4 dex error).  Delayed-tau masses are 0.14 dex lower and scatter
   twice as much: a delayed-tau history cannot hold an old population and a young one at once.
 - GALEX UV is fainter than a Calzetti curve extrapolates from the optical: dust='auto' frees the UV slope when GALEX
@@ -754,19 +757,59 @@ def calzetti_bagpipes(lam):
     return a / 4.05
 
 
+# Bagpipes adds gas light as if every ionising photon made line light and the gas sat behind the same dust as the stars (Cloudy,
+# logU -3).  Real star-forming galaxies show weaker lines: some photons are lost to dust first, young regions are dustier, and
+# [O III] and [O II] depend on the gas.  GAS_SDSS is what remains, per group of lines (GAS_LINES: rest wavelength windows, A):
+# measured over predicted equivalent width in REAL galaxies with D4000 < 1.5, GALEX to W2 photometry and MaNGA maps that hold the
+# whole galaxy (docs/VALIDATION.md).  The factors hardly change with mass or D4000; galaxies scatter by 0.2 dex, [O III] by 0.3 and
+# it is twice as strong below 10^9.3 Msun.  siii: its MaNGA ratio to H-alpha.  other: nebular continuum and weak lines, as H-alpha
+# and H-beta.  lya: only a few per cent of it leave a normal galaxy; at full strength it would sit in the GALEX FUV above z 0.105.
+GAS_LINES = {"lya": ((1205, 1222),), "oii": ((3708, 3746),), "hb": ((4845, 4885),), "oiii": ((4950, 5030),), "ha_nii": ((6530, 6600),),
+             "sii": ((6690, 6755),), "siii": ((9040, 9080), (9500, 9540))}
+GAS_SDSS = dict(lya=0.05, oii=0.33, hb=0.53, oiii=0.20, ha_nii=0.63, sii=0.70, siii=0.22, other=0.60)
+
+
+def gas_scale(gas):
+    """What fit(gas=...) means, as a tuple of (group, factor on Bagpipes' gas light): 'sdss' (GAS_SDSS), 'cloudy' (all 1, the light
+    as Bagpipes adds it), 'off' (all 0), or a dict of factors for some groups of GAS_LINES or 'other' (the rest: GAS_SDSS)."""
+    if isinstance(gas, tuple):
+        gas = dict(gas)
+    if isinstance(gas, str) and gas in ("sdss", "cloudy", "off"):
+        d = GAS_SDSS if gas == "sdss" else dict.fromkeys(GAS_SDSS, 1.0 if gas == "cloudy" else 0.0)
+    elif isinstance(gas, dict) and set(gas) <= set(GAS_SDSS) and all(np.isfinite(v) and v >= 0 for v in gas.values()):
+        d = {**GAS_SDSS, **gas}
+    else:
+        raise ValueError(f"gas: 'sdss', 'cloudy', 'off' or a dict of factors >= 0 for {tuple(GAS_SDSS)}")
+    return tuple((k, float(d[k])) for k in GAS_SDSS)
+
+
 class SSPGrid:
     """BC03 (2016, MILES) Kroupa SSPs as Bagpipes bins them in age (42 bins, 1 Myr - 13.5 Gyr), 7 metallicities, with
-    Bagpipes' Cloudy nebular continuum + lines (logU -3) added below 10 Myr; rest 912 A - 6 micron at R 200.
-    Units: Lsun/A per Msun formed.  live: living-star mass per formed mass.  Not shipped: sedgrids fetches and builds it once."""
+    Bagpipes' Cloudy nebular continuum + lines (logU -3) below 10 Myr, scaled per group of lines (gas_scale); rest 912 A - 6
+    micron at R 200.  Units: Lsun/A per Msun formed.  live: living-star mass per formed mass.  Not shipped: sedgrids fetches and
+    builds it once."""
 
-    def __init__(self, path=None):
+    def __init__(self, path=None, gas="sdss"):
         a = np.load(path or sedgrids.path("ssp"))
         self.meta = json.loads(str(a["meta"]))
         self.lam, self.age, self.edges, self.Z = a["lam"].astype(float), a["age"], a["age_edges"], a["Z"]
         self.logZ = np.log10(self.Z)
         s = a["stellar"].astype(float)
         stars_only = s.copy()
-        s[:, :a["nebular"].shape[1]] += a["nebular"]
+        neb, ny = a["nebular"].astype(float), a["nebular"].shape[1]
+        self.gas = gas_scale(gas)
+        f = dict(self.gas)
+        scale = np.full(self.lam.size, f["other"])
+        dlam = np.gradient(self.lam)
+        self._lines = {}                                                  # group: (line pixels, pixels beside them, Lsun per Msun formed [Z, age])
+        for k, windows in GAS_LINES.items():
+            px = np.flatnonzero(np.any([(self.lam > lo) & (self.lam < hi) for lo, hi in windows], 0))
+            scale[px] = f[k]
+            side = np.setdiff1d(np.unique(np.concatenate([px - 2, px - 1, px + 1, px + 2])), px)
+            L = np.zeros(s.shape[:2])
+            L[:, :ny] = ((neb[:, :, px] - neb[:, :, side].min(2, keepdims=True)).clip(0) * dlam[px]).sum(2) * f[k]
+            self._lines[k] = (px, side, L)
+        s[:, :ny] += neb * scale
         self.ssp, self.live = s, a["live_frac"].astype(float)
         self.dlnlam = float(np.mean(np.diff(np.log(self.lam))))
         with np.load(FILTER_FILE) as f:
@@ -800,9 +843,23 @@ class SSPGrid:
         return (1 - f) * self.ssp[i] + f * self.ssp[i + 1], (1 - f) * self.live[i] + f * self.live[i + 1], (1 - f) * self.L_r[i] + f * self.L_r[i + 1]
 
 
-@lru_cache(maxsize=2)
-def grid(path=None):
-    return SSPGrid(path)
+    def line_ew(self, M, logz):
+        """Rest-frame equivalent widths (A, emission positive) of the gas lines of populations with formed mass per age bin M
+        [n, 42]: dict of the GAS_LINES groups, each [n].  One dust screen for stars and gas, so they do not depend on A_V."""
+        x = float(np.clip(logz, self.logZ[0], self.logZ[-1]))
+        i = int(np.clip(np.searchsorted(self.logZ, x) - 1, 0, len(self.logZ) - 2))
+        f = (x - self.logZ[i]) / (self.logZ[i + 1] - self.logZ[i])
+        mix = lambda v: (1 - f) * v[i] + f * v[i + 1]
+        return {k: (M @ mix(L)) / (M @ mix(np.median(self.ssp[:, :, side], axis=2))) for k, (px, side, L) in self._lines.items()}
+
+
+@lru_cache(maxsize=4)
+def _grid(path, gas):
+    return SSPGrid(path, gas)
+
+
+def grid(path=None, gas="sdss"):
+    return _grid(path, gas_scale(gas))
 
 
 def delayed_bins(age_gyr, tau_gyr, edges_yr):
@@ -1161,8 +1218,8 @@ AGE_FAMILY_TYPICAL = 0.30      # dex: that difference when only the table is use
 SYS_NOTE = """Systematic terms make the intervals cover an independent reference after its own errors and one overall scale
 offset (GSWLC-X2 for mass and SFR; Gallazzi+05 for fibre ages): the scale offsets are in SCALE_OFFSETS and are not part of
 the error.  A passive galaxy's SFR is close to an upper limit in every code; its term (0.45 dex) covers GSWLC's value."""
-SCALE_OFFSETS = {"logm_minus_gswlc_x2_kroupa": -0.04, "logm_minus_gswlc_x2_kroupa_ir_off": -0.08, "logm_minus_mpa_jhu_dr8": +0.06,
-                 "log_sfr_minus_gswlc_x2_star_forming": -0.06, "log_age_lw_fibre_minus_gallazzi05": +0.02}
+SCALE_OFFSETS = {"logm_minus_gswlc_x2_kroupa": -0.07, "logm_minus_gswlc_x2_kroupa_ir_off": -0.09, "logm_minus_mpa_jhu_dr8": +0.05,
+                 "log_sfr_minus_gswlc_x2_star_forming": -0.01, "log_age_lw_fibre_minus_gallazzi05": +0.02}
 GRADE_KEYS = ("logm", "log_sfr", "log_age_lw")
 WEAK_MASS_DEX = 0.5            # 68 % interval of log M above this: 'weak'
 WEAK_RATIO = 0.6               # posterior 68 % width / prior 68 % width above this: the prior, not the data, sets the value
@@ -1310,7 +1367,7 @@ def _flatten(x, n):
 
 def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None, spec=None, n_sigma_limit=3.0, n_draws=2000, seed=0,
         return_draws=False, g=None, n_sfh=3000, ir="auto", indices=None, sigma_kms=None, balmer="corrected", systematics=True, checks=None,
-        ml_check=True, z_prior_logm=None, prior="flat"):
+        ml_check=True, z_prior_logm=None, prior="flat", gas="sdss"):
     """Fast Bayesian grid fit (no heavy dependency).  phot: Photometry, or a table with band, flux, err_total, status
     ('ok' / 'limit'), limit, fit.  Returns a dict: <key>_p16/p50/p84 (and _p2.5/_p97.5) for OUT_KEYS (statistical only),
     chi2_min, chi2_p, n_bands, ess (effective number of grid models; below ESS_MIN the posterior would be narrower than the grid
@@ -1344,13 +1401,17 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
     median z).  It narrows sSFR where the data are weak (no UV) and pulls unusual galaxies (starbursts, post-starbursts,
     the green valley) toward the common ones: see the lessons before using it for them.
     checks: assemble()'s checks (taken from a Photometry automatically) for the aperture and AGN flags.
+    gas: how strong the light of the ionised gas is (lines and continuum below 10 Myr).  'sdss' (default) = Bagpipes' Cloudy light
+    times GAS_SDSS, the strength real spectra show; 'cloudy' = as Bagpipes adds it, 1.5 to 5 times too strong in star-forming
+    galaxies (Lyman alpha more); 'off' = stars only; or a dict of factors (gas_scale), for a galaxy whose lines you have measured.  ew_ha_nii_p50 is
+    the equivalent width of H-alpha + [N II] (rest, A) of the model: compare it with a spectrum of the same light.  Ignored with g.
     z_cmb: None takes z_hel moved to the CMB frame at the Photometry's position; a bare table has none, so the distance is then
     the one at z_hel (flag 'z_cmb_not_given').  Rows without a finite flux and a positive error or limit are left out (flag
     'dropped_nonfinite').  W3 and W4 cannot be fitted as starlight (ValueError): they enter through ir.
     Ages: without indices a ranking (AGE_NOTE); log_age_lw_p16w / _p84w are the 68 % interval widened by AGE_WIDEN.
     """
     t0 = time.time()
-    g, spec = g or grid(), spec or GridSpec()
+    g, spec = g or grid(gas=gas), spec or GridSpec()
     T = phot.table if isinstance(phot, Photometry) else pd.DataFrame(phot)
     if checks is None and isinstance(phot, Photometry):
         checks = phot.checks
@@ -1433,7 +1494,7 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
     elif prior != "flat":
         raise ValueError("prior: 'flat' or 'population'")
     nd = len(det)
-    LW, AMP, SA, CHI, LIVE, ALW, B_all, LDS, IDXM = [], [], [], [], [], [], [], [], []
+    LW, AMP, SA, CHI, LIVE, ALW, B_all, LDS, IDXM, EWS = [], [], [], [], [], [], [], [], [], []
     for lz in spec.logz:                                                    # one metallicity at a time keeps memory small
         ssp, live, Lr = g.at_logz(lz)
         if spec.eta != 1.0:                                                 # birth clouds: stars younger than 10 Myr see eta x A_V
@@ -1479,6 +1540,7 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
                 lw = lw - 0.5 * ci
                 IDXM.append(cm)
         LW.append(np.where(np.isfinite(lw), lw, -np.inf)); AMP.append(amp); SA.append(sa); CHI.append(np.where(amp > 0, chi2, np.nan))
+        EWS.append(g.line_ew(M, lz))
         LIVE.append(M @ live); ALW.append((M * Lr) @ g.age / (M @ Lr) / 1e9); B_all.append(B)
     lw, amp, sa = np.stack(LW, 1), np.stack(AMP, 1), np.stack(SA, 1)          # [n_sfh, n_z, n_dust]
     live, age_lw = np.stack(LIVE, 1), np.stack(ALW, 1)
@@ -1510,12 +1572,14 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
     D["log_sfr"] = np.log10(np.clip(sfr, 1e-30, None))
     if use_ir:
         D["log_ldust"] = np.log10(np.clip(ds * np.stack(LDS, 1)[i_s, i_z, i_a], 1e-30, None))
+    for q in (GAS_LINES if return_draws else ("ha_nii",)):
+        D["ew_" + q] = np.stack([e[q] for e in EWS], 1)[i_s, i_z]
     if return_draws:
         Fk = np.einsum("nj,njb->nb", M[i_s], np.stack(B_all)[i_z, i_a])
         for j, b in enumerate(names):
             D["flux_" + b] = ds * Fk[:, j]
     D["log_ssfr"] = D.log_sfr - D.logm
-    out.update(_summ(D, OUT_KEYS + (("dust_delta",) if spec.dust == "kc13" else ()) + (("log_ldust",) if use_ir else ())))
+    out.update(_summ(D, OUT_KEYS + (("dust_delta",) if spec.dust == "kc13" else ()) + (("log_ldust",) if use_ir else ()) + ("ew_ha_nii",)))
     out["p_passive"] = float(np.mean(D.log_ssfr < float(passive_threshold(z_hel))))
     best = np.unravel_index(np.argmax(lw), shape)
     out["model_flux_best"] = dict(zip(names, (amp[best] * (M[best[0]] @ B_all[best[1]][best[2]])).tolist()))
@@ -1524,7 +1588,7 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
         out["index_pull_best"] = {k: float((v - out["index_model_best"][k]) / e) for k, v, e in idx}
     lo, md, hi = out["log_age_lw_p16"], out["log_age_lw_p50"], out["log_age_lw_p84"]
     out["log_age_lw_p16w"], out["log_age_lw_p84w"] = md - AGE_WIDEN * (md - lo), md + AGE_WIDEN * (hi - md)
-    out["family"], out["dust"], out["prior"] = family, spec.dust, prior
+    out["family"], out["dust"], out["prior"], out["gas"] = family, spec.dust, prior, dict(g.gas)
     # the grid's own prior widths of sSFR and light-weighted age (metallicity prior at the fitted mass)
     pw = np.exp(np.stack([logz_prior(lz, out["logm_p50"]) for lz in spec.logz])) [None, :] * np.ones((len(M), 1))
     with np.errstate(divide="ignore"):
