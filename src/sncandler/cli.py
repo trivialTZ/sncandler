@@ -106,7 +106,9 @@ SALT_NAMES = ("salt2-extended-h17", "salt2-extended", "salt3-nir")          # sn
 
 
 def _salt(text):
-    """'salt3' -> ('salt3', None), 'salt2-2.4' -> ('salt2', '2.4'), 'salt3-nir-1.0' -> ('salt3-nir', '1.0')."""
+    """'salt3' -> ('salt3', None), 'salt2-2.4' -> ('salt2', '2.4'), 'salt3-nir-1.0' -> ('salt3-nir', '1.0'); a path stays whole."""
+    if "/" in text:
+        return text, None
     m = next((n for n in SALT_NAMES if text == n or text.startswith(n + "-")), text.partition("-")[0])
     return m, (text[len(m) + 1:] or None)
 
@@ -355,7 +357,7 @@ def main(argv=None):
     n.add_argument("--band-map", help="rename bands to sncosmo names, e.g. g=ztfg,r=ztfr")
     n.add_argument("--spectra", action="store_true", help="download public TNS and WISeREP spectra and measure Si II 6355")
     n.add_argument("--templates", help="pPXF stellar templates (npz) for the host spectrum; default $SNCANDLER_TEMPLATES")
-    n.add_argument("--salt", default="salt3", help="SALT model[-version] for sncosmo, e.g. salt3 (default), salt3-nir, salt2-2.4 or salt2-T21")
+    n.add_argument("--salt", default="salt3", help="SALT model[-version] for sncosmo, e.g. salt3 (default), salt3-nir, salt2-2.4 or salt2-T21, or a folder with a SALT3 surface: ./SALT3.DOVEKIE")
     n.add_argument("--lang", default="en", choices=["en", "zh"])
     n.add_argument("--json", action="store_true", help="print the JSON instead of the card")
     n.add_argument("--no-host", action="store_true", help="skip the host step")

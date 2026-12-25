@@ -39,7 +39,7 @@ The first run of a supernova takes two to six minutes, almost all of it waiting 
 | `--out DIR` | Writes the card as `<name>.json` and a one-row `<name>.csv`, and the summary picture `<name>.png`. `--theme dark` draws a dark one |
 | `--spectra` | Downloads public spectra near maximum and measures Si II λ6355 |
 | `--lc FILE` | Uses your light curve (SNANA, ZTF DR2, IPAC or ATLAS forced photometry, a CSV of Rubin forced sources, or plain CSV) in place of the alerts |
-| `--salt salt2-T21` | Chooses the model and version. The default is `salt3`. Verify the release's phase limits, calibration and dust law separately |
+| `--salt salt2-T21` | Chooses the model and version. The default is `salt3`. A path such as `./SALT3.DOVEKIE` takes the SALT3 surface in that folder. Verify the release's phase limits, calibration and dust law separately |
 | `--band-map g=ztfg,r=ztfr` | Renames only the listed bands. Use the actual filter response of your survey |
 | `--ra RA --dec DEC --z Z` | Your own position and heliocentric redshift |
 | `--list names.csv --out DIR` | Many supernovae; continues where it stopped, and writes `DIR/summary.csv`. Add `--png` for a picture of each. After an update of the package every row is computed again, from the saved replies |

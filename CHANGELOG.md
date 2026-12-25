@@ -2,6 +2,15 @@
 
 All notable changes to **`sncandler`** (formerly `sniakit`) are documented in this file.
 
+## [0.11.1] - 2026-12-25
+
+SALT3 surfaces from a folder, and a repair that keeps working when sncosmo changes. Results of 0.11.0 with sncosmo up to 2.13.3 do not change.
+
+- `fit_salt` checked against SNANA on 1,635 REAL public DES supernovae with SALT3-NIR and SALT3: the same mB, x1 and c to a tenth of their errors, also where plain sncosmo loses the whole light curve. The fault is reported to sncosmo (issue 434).
+- The repair of the SALT3 model error no longer builds on the wrong value that sncosmo writes. With a sncosmo that has repaired the fault itself, version 0.11.0 would give these points an error of 1 % instead of 7 to 14 % (`salt3-nir`). With sncosmo up to 2.13.3 nothing changes.
+- `fit_salt(model=...)`, `fit_salt_photoz`, `salt_z_response`, `salt_redshift_scan` and `--salt` take the path of a folder with a SALT3 surface, plain or `.gz`, such as `./SALT3.DOVEKIE`. Checked against SNANA on 1,466 REAL DES supernovae: the same mB, x1 and c to a tenth of their errors.
+- New pitfall: two different surfaces are public under the name SALT3.DOVEKIE.
+
 ## [0.11.0] - 2026-12-24
 
 For the Rubin and Roman era: photometric redshifts and types, uncertain hosts, near-infrared bands, and what all of it does to w0 and wa. Start with [Rubin and Roman](docs/rubin-roman.md). Every module was also checked again. The first list says which results can change and how to see whether yours are affected.

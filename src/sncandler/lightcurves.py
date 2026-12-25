@@ -10,6 +10,7 @@ import gzip
 import io
 import json
 import re
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -915,7 +916,10 @@ def _repaired_salt3(base):
     The variance tables are positive, but their bicubic interpolation undershoots zero beside a jump. sncosmo (2.12 and 2.13) then
     writes 1e-4, a relative variance, into a number in squared flux units (1e-29): the point gets an error 1e12 times its flux, and
     the inverse covariance loses every other point (chi2 = 0, any parameters). Here such a point takes the variance linearly
-    interpolated between the two neighbouring days of the table, and at least 1 per cent of the flux. All others are unchanged."""
+    interpolated between the two neighbouring days of the table, and at least 1 per cent of the flux. All others are unchanged.
+    The flux is integrated here, so the result does not depend on what sncosmo itself writes at such a point, today or once repaired."""
+    from sncosmo.models import MODEL_BANDFLUX_SPACING, integration_grid
+
     class SALT3Source(base):
         def _bandflux_rvar_single(self, band, phase):
             relative = np.array(super()._bandflux_rvar_single(band, phase), float)
@@ -924,19 +928,42 @@ def _repaired_salt3(base):
             def variance(p):
                 v00, v11, v01 = (self._model[k](p, band.wave_eff)[:, 0] for k in ("LCRV00", "LCRV11", "LCRV01"))
                 return v00 + 2 * x1 * v01 + x1 * x1 * v11
-            bad = (variance(phase) < 0) & (relative != 10000.0)            # 10000: sncosmo's mark of a flux that is not positive
+            bad = variance(phase) < 0
             if bad.any():
+                wave = integration_grid(band.minwave(), band.maxwave(), MODEL_BANDFLUX_SPACING)[0]
+                weight = band(wave) * wave
+                flux = (self._model["M0"](phase, wave) + x1 * self._model["M1"](phase, wave)) @ weight / weight.sum()
+                bad &= flux > 0                                            # sncosmo marks the others with 10000
                 day = np.floor(phase[bad])
                 w = phase[bad] - day
                 v = (1 - w) * np.clip(variance(day), 0, None) + w * np.clip(variance(np.minimum(day + 1, self.maxphase())), 0, None)
-                relative[bad] = np.maximum(v * relative[bad] * 1e4, 1e-4)  # sncosmo's value here is 1e-4 / flux^2
+                relative[bad] = np.maximum(v / flux[bad] ** 2, 1e-4)
             return relative
     return SALT3Source
 
 
-def _salt_source(model, version=None):
-    """sncosmo source of a SALT model, SALT3 surfaces with the repaired model error."""
+@lru_cache(maxsize=None)
+def _salt3_folder(folder, stamp):
+    """The SALT3 surface in a folder as SALTShaker and SNANA write it, plain or .gz.  stamp: names and dates of its files, so that a changed surface is read again."""
     import sncosmo
+    folder = Path(folder)
+    names = [f"salt3_{k}.dat" for k in ("template_0", "template_1", "color_correction", "color_dispersion", "lc_variance_0", "lc_variance_1", "lc_covariance_01")]
+    lost = [n for n in names if not ((folder / n).is_file() or (folder / f"{n}.gz").is_file())]
+    if lost:
+        raise ValueError(f"no complete SALT3 surface in {folder}: {', '.join(lost)} not found")
+    with tempfile.TemporaryDirectory() as plain:
+        for n in names:
+            data = (folder / n).read_bytes() if (folder / n).is_file() else gzip.decompress((folder / f"{n}.gz").read_bytes())
+            (Path(plain) / n).write_bytes(data)
+        return sncosmo.SALT3Source(modeldir=plain, name=str(folder), version="folder")
+
+
+def _salt_source(model, version=None):
+    """sncosmo source of a SALT model or of a folder with a SALT3 surface; SALT3 surfaces get the repaired model error."""
+    import sncosmo
+    if isinstance(model, Path) or isinstance(model, str) and "/" in model:          # a folder called salt3 never hides the model of that name
+        folder = Path(model).expanduser().resolve()
+        model = _salt3_folder(str(folder), tuple(sorted((f.name, f.stat().st_mtime_ns) for f in folder.glob("salt3_*"))))
     s = sncosmo.get_source(model, version=version)
     if type(s) is getattr(sncosmo.models, "SALT3Source", None):
         s = copy.copy(s)
@@ -1200,6 +1227,10 @@ def fit_salt(t, z_hel, ebv_sf11, model="salt3", version=None, phase=(-15.0, 45.0
     rest_wave=(lo, hi) in A keeps only bands whose effective wavelength over 1 + z_hel lies inside, as RESTLAMBDA_FITRANGE does in
     SNANA, e.g. (2800, 8700). None, the default, uses every band inside the model: for salt3 that is 2000 to 11000 A, so LSST u is
     fitted up to z = 0.55, at 2400 A at rest, where few supernovae trained the model. bands_dropped names what was left out.
+
+    model is a name of sncosmo ('salt3', 'salt3-nir', 'salt2') or the path of a folder with a SALT3 surface as SALTShaker and SNANA
+    write it, such as './SALT3.DOVEKIE' (a text needs a '/').  A surface belongs to a calibration: use the passbands and zero points it was trained with, and compare only
+    parameters of one surface.
 
     Give the HOST redshift where one exists: a redshift from the supernova's spectrum follows its line velocity and moves
     x1 and c with it.  Returns t0, x0, x1, c, mB and cov, the (mB, x1, c) covariance that fit_tripp needs; also t0_err and

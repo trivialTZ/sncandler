@@ -1,6 +1,6 @@
 """Offline tests of lightcurves: SALT fits, forced-photometry cleaning, readers.  Every light curve and file here is SYNTHETIC.
 Run: python -m pytest -q tests/test_lightcurves.py"""
-import importlib.util, json, sys, tempfile, unittest
+import gzip, importlib.util, json, sys, tempfile, unittest, unittest.mock
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np, pandas as pd
@@ -32,20 +32,67 @@ class FitSalt(unittest.TestCase):
         return L.fit_salt(t, Z, EBV, model="salt2", **kw)
 
     @staticmethod
-    def salt3_surface(folder, jump=20):
-        """SYNTHETIC SALT3 surface: a smooth pulse, and a table of variances (all positive) that falls from (6 %)^2 to almost nothing at day `jump`."""
+    def salt3_surface(folder, jump=20, low=1e-16):
+        """SYNTHETIC SALT3 surface: a smooth pulse, and a table of variances (all positive) that falls from (6 %)^2 to `low`, almost nothing, at day `jump`."""
         import sncosmo
         p, w = np.arange(-20.0, 51.0), np.arange(2000.0, 9250.0, 50.0)
         P, W = np.meshgrid(p, w, indexing="ij")
         m0 = 1e-3 * np.exp(-0.5 * (P / (8 + 0.004 * (W - 3000) * (P > 0) + 4 * (P > 0))) ** 2) * np.exp(-0.5 * ((W - 4300) / 1500) ** 2) + 1e-7
         m1 = 0.004 * np.abs(P) * m0
-        v = np.where(P < jump, (0.06 * 1e-3) ** 2, 1e-16)
+        v = np.where(P < jump, (0.06 * 1e-3) ** 2, low)
         for name, a in (("template_0", m0), ("template_1", m1), ("lc_variance_0", v), ("lc_variance_1", v * 1e-4), ("lc_covariance_01", v * 0)):
             np.savetxt(Path(folder) / f"salt3_{name}.dat", np.column_stack([P.ravel(), W.ravel(), a.ravel()]), fmt="%.8g")
         np.savetxt(Path(folder) / "salt3_color_dispersion.dat", np.column_stack([w, np.full(w.size, 0.02)]))
         (Path(folder) / "salt3_color_correction.dat").write_text("4\n-0.5\n0.8\n-0.3\n0.05\nSalt2ExtinctionLaw.version 1\n"
                                                                  "Salt2ExtinctionLaw.min_lambda 2800\nSalt2ExtinctionLaw.max_lambda 7000\n")
         return sncosmo.SALT3Source(modeldir=str(folder), name="synthetic-salt3", version="1")
+
+    def test_salt3_repair_does_not_depend_on_what_sncosmo_writes(self):
+        """Once sncosmo puts its floor on the relative variance (its issue 434), the repair must return the same numbers. Up to 0.11.0 it scaled
+        sncosmo's own value: such a point would then get an error of 1 per cent, with the public salt3-nir surface instead of 7 to 14."""
+        import sncosmo
+        with tempfile.TemporaryDirectory() as folder:
+            source = self.salt3_surface(folder, low=1e-10)
+        band, day = sncosmo.get_bandpass("ztfg"), np.arange(-15.0, 45.0, 0.1)
+        bad = source._model["LCRV00"](day, band.wave_eff)[:, 0] < 0
+        today = L._salt_source(source)._bandflux_rvar_single(band, day)
+        self.assertGreater((bad & (today > 3e-4)).sum(), 3)                    # above the floor of (1 %)^2
+
+        def upstream(self, band, phase, theirs=sncosmo.SALT3Source._bandflux_rvar_single):
+            return np.where(bad, 1e-4, theirs(self, band, phase))
+        with unittest.mock.patch.object(sncosmo.SALT3Source, "_bandflux_rvar_single", upstream):
+            np.testing.assert_array_equal(L._salt_source(source)._bandflux_rvar_single(band, day), today)
+
+    def test_a_folder_with_a_salt3_surface(self):
+        """A surface outside sncosmo, plain or .gz as SNANA ships it: the fit, and the functions that build the model again from the result."""
+        import sncosmo
+        with tempfile.TemporaryDirectory() as folder:
+            source = self.salt3_surface(folder)
+            m = sncosmo.Model(source, effects=[sncosmo.F99Dust(r_v=3.1)], effect_names=["mw"], effect_frames=["obs"])
+            m.set(z=Z, mwebv=EBV, t0=T0, x0=1e-3, x1=0.5, c=0.05)
+            rng, out = np.random.default_rng(2), []
+            for b in ("ztfg", "ztfr"):
+                t = T0 + np.arange(-14, 42, 2.0)
+                f = m.bandflux(b, t, 25.0, "ab")
+                out.append(pd.DataFrame(dict(mjd=t, band=b, flux=f + rng.normal(0, 0.01 * f.max(), t.size), flux_err=0.01 * f.max(), zp=25.0)))
+            d = pd.concat(out, ignore_index=True)
+            r = L.fit_salt(d, Z, EBV, model=folder)
+            given = L.fit_salt(d, Z, EBV, model=source)
+            self.assertTrue(r["converged"], r["reason"])
+            np.testing.assert_allclose([r[k] for k in ("mB", "x1", "c")], [given[k] for k in ("mB", "x1", "c")], atol=1e-6)
+            self.assertEqual(r["model"], str(Path(folder).resolve()))
+            z = L.salt_z_response(d, Z, EBV, model=folder)
+            self.assertTrue(z["ok"], z["reason"])
+            self.assertTrue(np.isfinite(z["dy_dz"]).all())
+            for f in list(Path(folder).glob("*.dat")):
+                Path(f"{f}.gz").write_bytes(gzip.compress(f.read_bytes()))
+                f.unlink()
+            self.assertEqual(L.fit_salt(d, Z, EBV, model=Path(folder))["x1"], r["x1"])
+            Path(folder, "salt3_template_1.dat.gz").unlink()
+            with self.assertRaisesRegex(ValueError, "salt3_template_1.dat not found"):
+                L.fit_salt(d, Z, EBV, model=folder)
+        with self.assertRaisesRegex(ValueError, "no complete SALT3 surface"):
+            L.fit_salt(d, Z, EBV, model="./no_such_folder")
 
     def test_salt3_variance_that_interpolates_below_zero(self):
         """Beside a jump the interpolated variance is negative. sncosmo gave such a point an error of 1e12 times its flux; the fit then had chi2 = 0,
@@ -57,7 +104,7 @@ class FitSalt(unittest.TestCase):
         self.assertIs(type(source), sncosmo.SALT3Source)                       # the caller's source is not touched
         day = np.arange(-15.0, 45.0, 0.1)
         before, after = (x._bandflux_rvar_single(band, day) for x in (source, fixed))
-        bad = before > 1e6
+        bad = source._model["LCRV00"](day, band.wave_eff)[:, 0] < 0            # x1 = 0
         self.assertGreater(bad.sum(), 3)
         np.testing.assert_array_equal(after[~bad], before[~bad])
         near = np.interp(day[bad], day[~bad], before[~bad])

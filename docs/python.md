@@ -97,6 +97,8 @@ else:
     print(fit["reason"])
 ```
 
+`model` also takes the path of a folder with a SALT3 surface, plain or `.gz`: `model="./SALT3.DOVEKIE"` for the one of DES-Dovekie, in the folder `2_LCFIT_MODEL` of the [release](https://github.com/des-science/DES-SN5YR). Use the passbands and zero points the surface was trained with. Do not mix parameters of two surfaces: on REAL DES supernovae x1 is 0.08 lower and c 0.010 bluer with it than with `salt3`.
+
 The optional `error_floor="rigault25"` applies the [DR2 difference-photometry prescription](https://arxiv.org/html/2406.02073v2#S3) to the original files. It keeps `flux_err_released` and adds a fraction of the observed flux in quadrature to form `flux_err`. The fractions are 0.025, 0.035 and 0.060 in g, r and i. Apply it once. Omit the option to keep the released errors unchanged. Other surveys and scene-modelled photometry need their own error budgets.
 
 Use the release's `mwebv` and `mwr_v` when comparing the DR2 fits. The [ZTF public client](https://github.com/ZwickyTransientFacility/ztfcosmo/blob/main/ztfcosmo/lightcurve.py) uses CCM89. The general `fit_salt` default is F99. Both use the supplied colour excess directly. The covariance conditions on the given redshift and extinction. `t0` is the MJD of maximum light. Check `frac_fitted` in the reference table because the published fit may have used fewer epochs.

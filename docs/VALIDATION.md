@@ -103,6 +103,9 @@ One host rule differs from the original on purpose. A redshift from a galaxy cat
 | Benchmark | $N$ | Result (`sncandler` − published) |
 |---|---|---|
 | SALT2 refit vs. ZTF DR2 (independent model errors, `night=0`, as in the release) | 60 | $\Delta x_1 = +0.004$ (NMAD 0.053), $\Delta c = 0.000$ (0.010), $\Delta t_0 = +0.006$ d (0.044) |
+| **SALT3-NIR against SNANA** (`SALT3.P22-NIR`, same photometry, filters, dust and windows; REAL public DES-SN5YR, griz) | 1,551 | $\Delta m_B = 0.000$ (NMAD 0.003), $\Delta x_1 = 0.000$ (0.028), $\Delta c = 0.000$ (0.002). The 300 that plain sncosmo loses agree as well: 0.003, 0.032, 0.002. Errors 2 to 5 % smaller than SNANA's |
+| The same with SALT3 (`SALT3.K21-Frag`) | 1,581 | −0.001 (0.004), −0.001 (0.038), 0.000 (0.004); errors 4 to 6 % smaller |
+| **A SALT3 surface from a folder against SNANA** (`SALT3.DOVEKIE` of the DES-Dovekie release, same setup and data) | 1,466 | $\Delta m_B = 0.000$ (NMAD 0.003), $\Delta x_1 = 0.002$ (0.030), $\Delta c = 0.000$ (0.002), no trend of distance with redshift. Errors 3 to 6 % smaller than SNANA's. |
 | SALT3 on nearby, well measured supernovae (CSP, CfA and others, most of them used to train the model) | 142 | Median $\chi^2$ per degree of freedom 0.56, largest 2.6; none called `poor_fit` |
 | $\Delta m_{15}(B)$ vs. Krisciunas+17 (CSP) | 58 | $-0.005$ mag (NMAD 0.034) |
 | Peak epoch vs. Krisciunas+17 (CSP) | 58 | $-0.06$ d (NMAD 0.23) |
