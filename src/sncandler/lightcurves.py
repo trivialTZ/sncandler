@@ -11,6 +11,7 @@ import io
 import json
 import re
 import tempfile
+from collections.abc import MutableMapping
 from functools import lru_cache
 from pathlib import Path
 
@@ -236,6 +237,66 @@ def header_float(hdr, key):
         return np.nan
 
 
+def _native(v):
+    """A FITS column as text without padding or as numbers in the byte order of this machine."""
+    return np.char.strip(np.asarray(v).astype(str)) if v.dtype.kind in "SU" else np.asarray(v).astype(v.dtype.newbyteorder("="))
+
+
+def _raw_columns(data):
+    """{name: column} of a FITS table, as it lies in the file where nothing has to be scaled."""
+    rows = data.view(np.ndarray)
+    plain = lambda c: c.bscale in ("", None, 1) and c.bzero in ("", None, 0) and "L" not in str(c.format) and rows.dtype[c.name].subdtype is None         # noqa: E731
+    return {c.name: rows[c.name] if plain(c) else data[c.name] for c in data.columns}
+
+
+class _Columns(MutableMapping, dict):
+    """Columns of a FITS table, converted when asked for: a photometry file of a Rubin survey has 10 million rows, and text takes four bytes per letter.
+    A dict by name, because pandas makes a table of its keys from any other mapping; its own storage stays empty."""
+
+    def __init__(self, raw, made=()):
+        self._raw, self._made = dict(raw), dict(made)
+
+    def __reduce__(self):
+        return _Columns, (self._raw, self._made)
+
+    def copy(self):
+        return dict(self)
+
+    def __or__(self, other):
+        return dict(self) | dict(other)
+
+    def __ror__(self, other):
+        return dict(other) | dict(self)
+
+    def __repr__(self):
+        return f"{len(self)} columns: {', '.join(self)}"
+
+    def __getitem__(self, k):
+        if k not in self._made:
+            self._made[k] = _native(self._raw[k])
+        return self._made[k]
+
+    def part(self, k, a, b):
+        """Rows a to b of column k, without converting the others."""
+        return self._made[k][a:b] if k in self._made else _native(self._raw[k][a:b])
+
+    def __setitem__(self, k, v):
+        self._raw[k] = self._made[k] = v
+
+    def __delitem__(self, k):
+        del self._raw[k]
+        self._made.pop(k, None)
+
+    def __contains__(self, k):                              # the inherited one would convert the column
+        return k in self._raw
+
+    def __iter__(self):
+        return iter(self._raw)
+
+    def __len__(self):
+        return len(self._raw)
+
+
 class SnanaFits:
     """SNANA FITS pair (X_HEAD.FITS, X_PHOT.FITS): len(), header(i), lightcurve(i), index(snid).
 
@@ -253,10 +314,8 @@ class SnanaFits:
             with fits.open(p, memmap=False) as h:
                 self.zp |= {"file": float(x.header["ZP_FLUXCAL"]) for x in h if "ZP_FLUXCAL" in x.header}
                 self._systems.extend({k: x.header[k] for k in ("ZPSYS", "MAGSYS") if k in x.header} for x in h)
-                d = h[1].data
-                return {k: (np.char.strip(np.asarray(d[k]).astype(str)) if d[k].dtype.kind in "SU" else np.asarray(d[k]).astype(d[k].dtype.newbyteorder("=")))
-                        for k in d.names}
-        self.head, self.phot = cols(head), cols(phot)
+                return _Columns(_raw_columns(h[1].data))
+        self.head, self.phot = dict(cols(head)), cols(phot)
 
     def __len__(self):
         return len(self.head["SNID"])
@@ -281,14 +340,17 @@ class SnanaFits:
         p = self.phot
         if not {"FLUXCAL", "FLUXCALERR"} <= set(p):
             raise ValueError("no measured fluxes (FLUXCAL, FLUXCALERR) in this file" + (": it holds true magnitudes (SIM_MAGOBS) only" if "SIM_MAGOBS" in p else ""))
-        if not 0 <= a <= b <= len(p["MJD"]):
-            raise ValueError(f"row {i}: invalid PTROBS_MIN/MAX {a + 1}/{b} for {len(p['MJD'])} photometry rows")
+        rows = len(p._raw["MJD"])
+        if a < 0 and b <= 0:                                 # a supernova without photometry: pointers of -9 or 0
+            a = b = 0
+        if not 0 <= a <= b <= rows:
+            raise ValueError(f"row {i}: invalid PTROBS_MIN/MAX {a + 1}/{b} for {rows} photometry rows")
         band = next(c for c in ("BAND", "FLT", "FILTER") if c in p)
-        t = pd.DataFrame({"mjd": p["MJD"][a:b].astype(float), "band": p[band][a:b], "flux": p["FLUXCAL"][a:b].astype(float), "flux_err": p["FLUXCALERR"][a:b].astype(float), "zp": zp})
+        t = pd.DataFrame({"mjd": p.part("MJD", a, b).astype(float), "band": p.part(band, a, b), "flux": p.part("FLUXCAL", a, b).astype(float), "flux_err": p.part("FLUXCALERR", a, b).astype(float), "zp": zp})
         if "PHOTFLAG" in p:
-            t["flag"] = p["PHOTFLAG"][a:b]
+            t["flag"] = p.part("PHOTFLAG", a, b)
         t = t[(t.band != "-") & (t.mjd > 0)]
-        systems = {key: p[key][a:b][t.index] for key in ("ZPSYS", "MAGSYS") if key in p}
+        systems = {key: p.part(key, a, b)[t.index] for key in ("ZPSYS", "MAGSYS") if key in p}
         head = {key: self.head[key][i] for key in ("ZPSYS", "MAGSYS") if key in self.head}
         return _snana_systems(t.reset_index(drop=True), *self._systems, head, systems)
 
@@ -940,6 +1002,7 @@ def roman_bands(detectors=range(1, 19)):
 
 # ------------------------------------------------------------------ SALT
 SALT_BOUNDS = {"x1": (-5.0, 5.0), "c": (-1.0, 2.0)}
+SALT_STEPS = (2.0, np.inf, 1.0, 0.2)     # longest step in t0, x0, x1, c within a fit: with (5, 3, 0.5) curves of the rise alone jumped past the nearest solution
 T0_REACH = 5.0            # days the maximum may move in one pass of the fit: with 15 some fits ran off to phases where the model is vague
 USUAL = {"x1": 3.0, "c": 0.3}         # nearly every SN Ia is inside; the first points of a late curve, taken for the maximum, give a red or odd one
 POOR_FIT = (-7.0, 3.0)    # log10 of the chi2 probability (ZTF DR2's cut) and chi2 per degree of freedom: with 150 points, errors 30 % too small alone fail the first
@@ -1007,20 +1070,38 @@ def _salt_source(model, version=None):
     return s
 
 
+@lru_cache(maxsize=4096)
 def _filter_of(band):
     """'roman::f158::sca01' and 'roman::f158::sca09' are one filter seen by two detectors."""
     return re.sub(r"::sca\d+$", "", str(getattr(band, "name", band)))
 
 
+_SURFACES = {}
+
+
+def _surface(source):
+    """The tables of a sncosmo SALT source for _saltcore, made once per surface."""
+    from . import _saltcore
+    model = source._model
+    if id(model) not in _SURFACES:
+        if len(_SURFACES) > 7:
+            _SURFACES.clear()
+        table = {k: v.__getnewargs__() for k, v in model.items()}
+        _SURFACES[id(model)] = model, _saltcore.Surface(*(table[k] for k in ("M0", "M1", "LCRV00", "LCRV11", "LCRV01")), table.get("errscale"), source._colorlaw, source._colordisp)
+    return _SURFACES[id(model)][1]
+
+
 @lru_cache(maxsize=None)
 def _salt_model_class():
-    """sncosmo.Model whose SALT model error belongs to a filter and a night, not to a visit.
+    """sncosmo.Model of a SALT surface whose band fluxes come from _saltcore, with the same numbers in less time, and whose model error belongs to a
+    filter and a night, not to a visit.
 
     The error says how far a real supernova strays from the model at one phase and wavelength.  sncosmo draws it anew for every row, so
     twenty visits within half an hour beat it down by the square root of twenty although all see the same supernova.  Here the
     phase-dependent part is fully shared by the visits of a filter within one night (night_labels), and the part constant in phase by all
     detectors of a filter.  A row that is alone in its filter and night has the same error as in sncosmo."""
     import sncosmo
+    from . import _saltcore
 
     class SaltModel(sncosmo.Model):
         night = 0.5
@@ -1030,27 +1111,49 @@ def _salt_model_class():
             new.__class__, new.night = type(self), self.night
             return new
 
+        def light(self, band, time, zp=None, zpsys=None):
+            """_saltcore.Light of these points at the redshift and Milky Way dust of the model."""
+            time = np.asarray(time, float)
+            band = np.broadcast_to(np.asarray(band), time.shape).tolist()
+            number, dust = {}, self._effects[0]
+            i = np.array([number.setdefault(b, len(number)) for b in band], int)
+            curves = tuple(sncosmo.get_bandpass(b) for b in number)
+            rv = float(getattr(dust, "_r_v", self._parameters[-1]))
+
+            def extinction(wave):
+                one = copy.copy(dust)
+                one._parameters = np.array([1.0, rv])[:len(dust._parameters)]
+                return -2.5 * np.log10(one.propagate(wave, np.ones((1, len(wave))))[0])
+            scale = np.ones(len(time))
+            if zp is not None:
+                system, pair = np.broadcast_to(np.asarray(zpsys), time.shape).tolist(), {}
+                k = np.array([pair.setdefault(q, len(pair)) for q in zip(i.tolist(), system)], int)
+                scale = 10 ** (0.4 * np.broadcast_to(np.asarray(zp, float), time.shape)) / np.array([sncosmo.get_magsystem(q).zpbandflux(curves[j]) for j, q in pair])[k]
+            name, nights = {}, np.arange(len(time))
+            filters = np.array([name.setdefault(_filter_of(b), len(name)) for b in number], int)[i]
+            if self.night > 0:
+                for f in range(len(name)):
+                    k = np.flatnonzero(filters == f)
+                    nights[k] = night_labels(time[k], self.night)
+            setting = _surface(self._source).at(curves, self._parameters[0], self._parameters[self.param_names.index("mwebv")], ((type(dust).__name__, rv), extinction))
+            return _saltcore.Light(setting, i, time, scale, filters, nights)
+
+        def bandflux(self, band, time, zp=None, zpsys=None):
+            if zp is not None and zpsys is None:
+                raise ValueError("zpsys must be given if zp is not None")
+            band, zpsys = (np.asarray(v, object) if v is not None and not isinstance(v, str) else v for v in (band, zpsys))
+            shape = np.broadcast_shapes(*(np.shape(v) for v in (band, time, zp, zpsys) if v is not None))
+            if 0 in shape:
+                return np.zeros(shape)
+            f = self.light(*(None if v is None else np.broadcast_to(v, shape).ravel() for v in (band, time, zp, zpsys))).flux(self._parameters[1:5])
+            return f.reshape(shape) if shape else float(f[0])
+
         def _bandflux_rcov(self, band, time):
-            R = super()._bandflux_rcov(band, time)
-            if not np.ndim(R):
-                return R
-            time, band = np.broadcast_arrays(time, band)
-            name = np.array([_filter_of(b) for b in band])
-            for f in np.unique(name):
-                i = np.flatnonzero(name == f)
-                one, night = set(band[i]), night_labels(time[i], self.night) if self.night > 0 else np.arange(len(i))
-                if len(one) == 1 and len(np.unique(night)) == len(i):
-                    continue
-                k = np.empty(len(i))                         # the part constant in phase: what two epochs of one passband share
-                for b in one:
-                    j = band[i] == b
-                    a = np.flatnonzero(j)
-                    k[j] = np.sqrt(R[i[a[0]], i[a[1]]] if len(a) > 1 else super()._bandflux_rcov(np.array([b, b], object), time[i[a[[0, 0]]]])[0, 1])
-                v = np.sqrt(np.clip(np.diag(R)[i] - k ** 2, 0, None))
-                block = np.outer(k, k) + np.outer(v, v) * np.equal.outer(night, night)
-                np.fill_diagonal(block, np.diag(R)[i])
-                R[np.ix_(i, i)] = block
-            return R
+            shape = np.broadcast_shapes(np.shape(band), np.shape(time))
+            if 0 in shape:
+                return np.zeros(2 * shape)
+            R = self.light(*(np.broadcast_to(np.asarray(v, t), shape).ravel() for v, t in ((band, object), (time, float)))).relative(self._parameters[1:5])
+            return R if shape else float(R[0, 0])
     return SaltModel
 
 
@@ -1065,9 +1168,8 @@ def _salt_from(d, m, z, t0, phase, min_points, amplitude=None):
     rise fall outside).  So once t0 moves little (or after ten passes) points enter and stay, those less than 2 d from the end of the
     model's own range leave for good (its flux drops to zero there, and the step pins t0), and of two solutions for the same points
     the smaller chi2 stays."""
-    import sncosmo
-    from astropy.table import Table
     from scipy.stats import chi2
+    from . import _saltcore
     from ._covariance import check_covariance
     keep, gone, last, move = True, False, None, np.inf
     for i in range(20):
@@ -1084,38 +1186,41 @@ def _salt_from(d, m, z, t0, phase, min_points, amplitude=None):
         if k.band.map(_filter_of).nunique() < 2:
             return dict(reason=f"one band ({bands[0]}): colour, and with it mB, cannot be measured", n=len(k), n_nights=nights, bands=bands)
         x = _by_night(k, m.night) if nights < len(k) else k
-        tab = Table({"time": x.mjd.to_numpy(float), "band": x.band.to_numpy(str), "flux": x.flux.to_numpy(float), "fluxerr": x.flux_err.to_numpy(float),
-                     "zp": x.zp.to_numpy(float), "zpsys": x.zpsys.to_numpy(str)})
-        cov = flux_covariance(x)
-        if cov is not None:
-            tab["fluxcov"] = cov
-        m.set(t0=t0)
-        if amplitude:
-            m.set(x0=amplitude if last is None else last.parameters[last.param_names.index("x0")])
+        noise = flux_covariance(x)
+        noise = np.diag(x.flux_err.to_numpy(float) ** 2) if noise is None else noise
+        y, light = x.flux.to_numpy(float), m.light(*_columns(x))
+        if last is None:
+            if not amplitude and not (x.flux > 5 * x.flux_err).any():
+                return dict(reason="no point above 5 sigma in the phase window", n=len(k), n_nights=nights, bands=bands)
+            f, w = light.flux((t0, 1.0, 0.0, 0.0)), 1 / x.flux_err.to_numpy(float) ** 2
+            x0 = amplitude or float((w * y) @ f / ((w * f) @ f)) if f.any() else 0.0
+            start = np.array([t0, x0 if x0 > 0 else max(y.max(), 0.0) / f.max() if f.any() else 0.0, 0.0, 0.0])
         try:
-            r, f = sncosmo.fit_lc(tab, m, ["t0", "x0", "x1", "c"], bounds=SALT_BOUNDS | {"t0": (t0 - T0_REACH, t0 + T0_REACH)}, modelcov=True, guess_t0=False, guess_amplitude=not amplitude)
-        except (sncosmo.fitting.DataQualityError, np.linalg.LinAlgError, RuntimeError) as e:
+            r = _saltcore.fit(light.slopes, light.covariance, y, noise, start, *np.transpose([(t0 - T0_REACH, t0 + T0_REACH), (-np.inf, np.inf), SALT_BOUNDS["x1"], SALT_BOUNDS["c"]]),
+                              SALT_STEPS, bare=last is None)
+        except np.linalg.LinAlgError as e:
             return dict(reason=f"{type(e).__name__}: {e}", n=len(k), n_nights=nights, bands=bands)
-        move, t0 = float(f.get("t0")) - t0, float(f.get("t0"))
+        if not np.isfinite(r.p).all():
+            return dict(reason="invalid fit parameters", n=len(k), n_nights=nights, bands=bands)
+        move, t0, start = float(r.p[0]) - t0, float(r.p[0]), r.p
         if same and abs(move) < T0_REACH - 0.3:
-            if last.chisq < r.chisq:
-                r, t0 = last, float(last.parameters[last.param_names.index("t0")])
+            if last.chi2 < r.chi2:
+                r, t0 = last, float(last.p[0])
             move = 0.0
         last = r
         if abs(move) < 0.02:
             break
-    v, C = dict(zip(r.param_names, map(float, r.parameters))), r.covariance
-    if not r.success or C is None:
+    v, C, ndof = dict(zip(("t0", "x0", "x1", "c"), map(float, r.p))), r.cov, len(x) - 4
+    if not r.ok or C is None:
         return dict(reason=r.message, n=len(k), n_nights=nights, bands=bands)
-    if not np.isfinite(r.chisq) or r.ndof <= 0 or not all(np.isfinite(v[x]) for x in ("t0", "x0", "x1", "c")):
-        return dict(reason="invalid fit parameters, chi2 or degrees of freedom", n=len(k), n_nights=nights, bands=bands)
+    if not np.isfinite(r.chi2) or ndof <= 0:
+        return dict(reason="invalid chi2 or degrees of freedom", n=len(k), n_nights=nights, bands=bands)
     try:
         C = check_covariance(C, "SALT fit covariance")
     except ValueError as e:
         return dict(reason=str(e), n=len(k), n_nights=nights, bands=bands)
     if not v["x0"] > 0:
         return dict(reason="the best amplitude is not positive: no supernova at that date", n=len(k), n_nights=nights, bands=bands)
-    q = [r.vparam_names.index(x) for x in ("t0", "x0", "x1", "c")]
     s = d["_ab_scale"]
     p, every, bright, seen = (k.mjd - t0) / (1 + z), (d.mjd - t0) / (1 + z), d.flux * s, d.flux > 5 * d.flux_err
     # a SN Ia is dark 20 d before maximum, and not brighter after the window than in it (one such night is a spike; years away they mean nothing)
@@ -1129,15 +1234,20 @@ def _salt_from(d, m, z, t0, phase, min_points, amplitude=None):
     inside = every.between(*phase)
     missing = int((inside & ~keep).sum())
     settled = abs(move) < 0.5 and missing <= max(2, 0.1 * len(k))          # and the fit has the points of its own window
-    inner, more = _within_nights(k, f, m.night) if nights < len(k) else (0.0, 0)
-    chisq, ndof = float(r.chisq) + inner, int(r.ndof) + more
+    m.set(**v)
+    inner, more = _within_nights(k, m, m.night) if nights < len(k) else (0.0, 0)
+    chisq, ndof = r.chi2 + inner, ndof + more
     logp = float(chi2.logsf(chisq, ndof) / np.log(10))
-    bound = [x for x, (lo, hi) in SALT_BOUNDS.items() if min(v[x] - lo, hi - v[x]) < 0.01 * (hi - lo)] + (["t0"] if abs(move) > 0.99 * T0_REACH or not C[q[0], q[0]] > 1e-4 else [])
-    return dict(reason="", n=len(k), n_nights=nights, visit_scatter=float(np.sqrt(inner / more)) if more >= 5 else np.nan, bands=bands, v=v, cov=C[np.ix_(q, q)], chi2=chisq, ndof=ndof, bound=bound, settled=settled,
+    bound = [x for x, (lo, hi) in SALT_BOUNDS.items() if min(v[x] - lo, hi - v[x]) < 0.01 * (hi - lo)] + (["t0"] if abs(move) > 0.99 * T0_REACH or not C[0, 0] > 1e-4 else [])
+    return dict(reason="", n=len(k), n_seen=int((keep & seen).sum()), n_nights=nights, visit_scatter=float(np.sqrt(inner / more)) if more >= 5 else np.nan, bands=bands, v=v, cov=C, chi2=chisq, ndof=ndof, bound=bound, settled=settled,
                 rows_used=k["_sncandler_row"].astype(int).tolist(), last=float(p.max()),
                 n_outside_phase=int((keep & ~inside).sum()), n_missing_phase=missing,
                 logp=logp, poor=logp < POOR_FIT[0] and chisq > POOR_FIT[1] * ndof, first=float(p.min()), rise=rise, near=bool(p.between(-10, 5).any()),
                 possible=bool(settled and not (wrong.any() and np.ptp(d.mjd[wrong]) > 0.5)))
+
+
+def _columns(k):
+    return k.band.to_numpy(str), k.mjd.to_numpy(float), k.zp.to_numpy(float), k.zpsys.to_numpy(str)
 
 
 def _by_night(k, night):
@@ -1250,14 +1360,22 @@ def _template_shares(d, m):
 def _first_and_top(s, z):
     """Dates of the first and of the brightest detection, passing over spikes: one night, one band, and nothing else near it a third as bright."""
     x, f, band = s.mjd.to_numpy(float), (s.flux * s["_ab_scale"]).to_numpy(float), s.band.to_numpy(str)
-    seen = np.array([(((np.abs(x - a) > 0.5) | (band != c)) & (np.abs(x - a) < 15 * (1 + z)) & (f > b / 3)).any() for a, b, c in zip(x, f, band)])
+    kind, seen = np.unique(band, return_inverse=True)[1], np.empty(len(x), bool)
+    for k in range(0, len(x), 500):
+        part = slice(k, k + 500)
+        apart = np.abs(np.subtract.outer(x[part], x))
+        seen[part] = (((apart > 0.5) | np.not_equal.outer(kind[part], kind)) & (apart < 15 * (1 + z)) & (f > f[part, None] / 3)).any(1)
     x, f = (x[seen], f[seen]) if seen.any() else (x, f)
     return float(x.min()), float(x[np.argmax(f)])
 
 
 def fit_salt(t, z_hel, ebv_sf11, model="salt3", version=None, phase=(-15.0, 45.0), band_map=None, t0=None, min_points=5, magsys=None,
              *, mw_law="f99", mw_rv=3.1, rest_wave=None, night=0.5, faint=False):
-    """SALT fit with sncosmo at fixed heliocentric redshift.
+    """SALT fit at fixed heliocentric redshift.
+
+    The surface, the passbands and the zero points come from sncosmo.  Fluxes, model errors and the least squares are computed here (_saltcore), with
+    the same fluxes as sncosmo to round-off.  The model errors are those of the solution itself: sncosmo.fit_lc stops after 22 passes also when the two
+    still change in turns (8 of 1,598 REAL DES curves; one was off by 2.6 of its errors in c).
 
     The model applies ebv_sf11 once as supplied, in the observer frame. Use uncorrected fluxes.
     mw_law is 'f99' (Fitzpatrick 1999, default) or 'ccm89' (Cardelli, Clayton & Mathis 1989).
@@ -1414,8 +1532,9 @@ def fit_salt(t, z_hel, ebv_sf11, model="salt3", version=None, phase=(-15.0, 45.0
             break                             # other dates leave points out, and fewer points are always easier to fit: ask them only when this one looks wrong
     if not sol:
         return out | best
-    most = max((r["n"] for r in sol if r["possible"]), default=0)
-    sol = [r for r in sol if r["n"] >= 0.3 * most]            # a date that leaves out most of the points explains nothing, however well it fits the rest
+    size = "n_seen" if any(r["n_seen"] for r in sol) else "n"
+    most = max((r[size] for r in sol if r["possible"]), default=0)
+    sol = [r for r in sol if r[size] >= 0.3 * most]           # a date that leaves out most of the detections explains nothing, however well it fits the rest; empty nights years before do not count
     pool = [r for r in sol if r["rise"] and not r["poor"]] or sol              # a rise that was seen and fits goes before every date without one
     fits = [r for r in pool if r["possible"] and not r["bound"]] or [r for r in pool if r["possible"]] or pool
     good = [r for r in fits if not r["poor"]]                 # among fits that all fail the probability would prefer the one with few points
@@ -1445,40 +1564,46 @@ def fit_salt(t, z_hel, ebv_sf11, model="salt3", version=None, phase=(-15.0, 45.0
 
 
 def _salt_z_prior(d, m, start, z0, sz, zlim):
-    """Minimum of chi2(z, t0, x0, x1, c) + ((z - z0) / sz)^2 over one set of points.  The covariance (photometry and model) is held
-    fixed in each pass, as sncosmo does, and taken again at the new solution until that moves by less than a tenth of its errors.
-    Returns (values, covariance, chi2 of the photometry, converged)."""
-    from iminuit import Minuit
+    """Minimum of chi2(z, t0, x0, x1, c) + ((z - z0) / sz)^2 over one set of points, with the covariance (photometry and model) taken again until the
+    solution stays.  The prior is one more point.  Returns (values, covariance, chi2 of the photometry, -2 ln likelihood with the prior, converged).
+    The likelihood holds ln det of the covariance: the model's errors differ between two redshifts, and chi2 alone prefers the one where they are large."""
+    from . import _saltcore
     d = _by_night(d, m.night)
-    y, b, x, zp, ms = d.flux.to_numpy(float), d.band.to_numpy(str), d.mjd.to_numpy(float), d.zp.to_numpy(float), d.zpsys.to_numpy(str)
-    noise = flux_covariance(d)
+    cols, noise, n = _columns(d), flux_covariance(d), len(d)
     noise = np.diag(d.flux_err.to_numpy(float) ** 2) if noise is None else noise
-    k, p, C = [m.param_names.index(q) for q in ("z", "t0", "x0", "x1", "c")], np.array(start, float), None
-    unit = p[2]                                             # x0 is fitted in units of its first value
-    for i in range(15):
-        m.parameters[k] = p
-        icov = np.linalg.pinv(noise + m.bandfluxcov(b, x, zp, ms)[1], hermitian=True)
+    full, start = np.zeros((n + 1, n + 1)), np.array(start, float)
+    full[:n, :n], full[n, n] = noise, sz ** 2
+    h = 5e-4 * (1 + z0)
 
-        def chi2(q):
-            m.parameters[k] = q * np.array([1, 1, unit, 1, 1])
-            r = y - m.bandflux(b, x, zp, ms)
-            return float(r @ icov @ r)
-        f = Minuit(lambda q: chi2(q) + ((q[0] - z0) / sz) ** 2, p / np.array([1, 1, unit, 1, 1]))
-        f.errordef, f.print_level = 1, 0
-        f.limits = [zlim, (p[1] - 15, p[1] + 15), (1e-6, None), SALT_BOUNDS["x1"], SALT_BOUNDS["c"]]
-        f.errors = [min(sz, 0.02), 0.5, 0.05, 0.2, 0.03]
-        f.migrad()
-        if not f.valid:
-            f.simplex().migrad()
-        if not f.valid or f.covariance is None:
-            return p, None, np.nan, False
-        q, s = np.array(f.values), np.array([1, 1, unit, 1, 1])
-        C, step = np.array(f.covariance) * np.outer(s, s), np.abs(q * s - p) / np.maximum(np.array(f.errors) * s, 1e-300)
-        c2, q = chi2(q), q * s
-        if step.max() < 0.1 or (i == 14 and step.max() < 0.5):
-            return q, C, c2, True
-        p = q if i < 4 else 0.5 * (p + q)                  # two solutions can take turns: meet between them
-    return p, C, c2, False
+    def light(z):
+        m.set(z=z)
+        return m.light(*cols)
+
+    def slopes(q):
+        f, J = light(q[0]).slopes(q[1:])
+        ends = []
+        for z in (q[0] + h, q[0] - h, q[0]):                  # a band at the edge of the model allows a step to one side only
+            try:
+                ends.append((light(z).flux(q[1:]), z))
+            except ValueError:
+                pass
+            if len(ends) == 2:
+                break
+        dz = (ends[0][0] - ends[1][0]) / (ends[0][1] - ends[1][1])
+        return np.r_[f, q[0]], np.block([[dz[:, None], J], [np.eye(1, 5)]])
+
+    def covariance(q):
+        C = np.zeros((n + 1, n + 1))
+        C[:n, :n] = light(q[0]).covariance(q[1:])
+        return C
+    limits = [zlim, (start[1] - 15, start[1] + 15), (1e-6 * start[2], np.inf), SALT_BOUNDS["x1"], SALT_BOUNDS["c"]]
+    r = _saltcore.fit(slopes, covariance, np.r_[d.flux.to_numpy(float), z0], full, start, *np.transpose(limits), (0.05, *SALT_STEPS), bare=False)
+    if r.ok and not r.cov[0, 0] > 0:                            # on the limit of this set of points, not of the redshift: its error is that of a free one
+        k = np.flatnonzero((np.diag(r.cov) > 0) | (np.arange(5) == 0))
+        u = np.sqrt(np.diag(r.info)[k])
+        r.cov[np.ix_(k, k)] = np.linalg.pinv(r.info[np.ix_(k, k)] / np.outer(u, u), hermitian=True) / np.outer(u, u)
+    total = r.chi2 + np.linalg.slogdet(full + covariance(r.p))[1] if r.ok else np.nan
+    return r.p, r.cov, r.chi2 - ((r.p[0] - z0) / sz) ** 2, total, r.ok
 
 
 def fit_salt_photoz(t, z_phot, z_phot_err, ebv_sf11, model="salt3", version=None, phase=(-15.0, 45.0), band_map=None, t0=None, magsys=None,
@@ -1489,21 +1614,24 @@ def fit_salt_photoz(t, z_phot, z_phot_err, ebv_sf11, model="salt3", version=None
     SYNTHETIC curves (LSST at z .1-.4, 12 d per band, and z .2-.8, 5 d; Roman at z .6-1.7, 5 d).  Redshift error 0.02 (1 + z): fixed, the
     colour scatters by 1.9 to 2.3 times its quoted error, with quality 'ok' in 97 to 99 %; free, by 0.94 to 1.03, and z by 0.94 to 1.02.
     The redshift error itself falls to 0.2 to 0.55 of the prior's.  With 0.05 (1 + z) the free fit still holds (colour 0.99 to 1.14, with
-    tails in z), and 3 to 6 % are z_ambiguous.  105 REAL DES curves with a made-up error of 0.05 (1 + z): the colour differs from that at
-    the spectroscopic redshift by .025, against .077 with the redshift fixed; 30 are z_ambiguous.  It takes 4 to 5 times as long as fit_salt.
+    tails in z), and 3 to 6 % are z_ambiguous.  270 REAL DES curves with a made-up error of 0.05 (1 + z): the colour differs from that at
+    the spectroscopic redshift by .028 (median / .674; .058 rms), against .085 (.091) with the redshift fixed; 60 are
+    z_ambiguous.  It takes about ten times as long as fit_salt.
     Here cov_z is the covariance of (z, mB, x1, c) and cov its (mB, x1, c) part with the redshift marginalised.  In a Hubble
     residual the redshift enters twice: with mu(z) use the row vector v = (-dmu/dz, 1, alpha, -beta) and the variance v cov_z v.
 
     Arguments and other results as fit_salt, whose fit at the final redshift gives quality, reason, the epochs and the start.  Bands
     that leave the model within 4 posterior errors of the final redshift are not used (bands_dropped).  Added: z, z_err, z_phot,
-    z_phot_err, z_pull = (z - z_phot) / z_phot_err, z_other (other minima within chi2 + 6 and more than 3 errors away), and quality words
+    z_phot_err, z_pull = (z - z_phot) / z_phot_err, z_other (other minima within 6 in -2 ln likelihood and more than 3 errors away), and quality words
       z_prior_tension    |z_pull| above 3: a wrong host, a wrong photometric redshift, or no SN Ia
       z_ambiguous        z_other is not empty: the errors describe one minimum only
     ndof counts the prior as a measurement.  The prior is Gaussian: for a photometric redshift with several peaks fit each of them.
     Only supernovae of type Ia: another type is fitted too, at a wrong redshift.
-    LSST wide-survey curves above z = 0.4 with an error of 0.04 (1 + z): z scatters by 1.8 times its error, a tenth beyond 4 errors, because the curve
-    fits at two redshifts.  For a population fit salt_redshift_scan keeps both.
-    For large samples with z_phot_err up to about 0.02 (1 + z), salt_z_response(..., z_err=z_phot_err) gives the same numbers in half the time."""
+    LSST wide-survey curves above z = 0.4 with an error of 0.04 (1 + z): z scatters by 1.9 times its error, one in twenty beyond 4 errors, because the
+    curve fits at two redshifts.  They are compared by their likelihood, with ln det of the covariance: by chi2 alone, which prefers the redshift where
+    the model's errors are large, it was 2.9 times and one in ten (349 SYNTHETIC curves).  For a population fit salt_redshift_scan keeps both.
+    REAL DES supernovae with real photometric redshifts (1,378): z scatters by 1.27 of its error and 7 % lie beyond 3 errors; the scan has 1.01 and 2.5 %.
+    For large samples with z_phot_err up to about 0.02 (1 + z), salt_z_response(..., z_err=z_phot_err) gives the same numbers in a third of the time."""
     if z_phot is None or z_phot_err is None or not np.isfinite([z_phot, z_phot_err]).all() or z_phot <= 0 or z_phot_err <= 0:
         raise ValueError("need a positive finite z_phot and z_phot_err")
     from scipy.stats import chi2 as chi2_law
@@ -1515,10 +1643,8 @@ def fit_salt_photoz(t, z_phot, z_phot_err, ebv_sf11, model="salt3", version=None
     def supported(r, lo, hi):
         """Epochs of the fit r whose bands stay inside the model from redshift lo to hi."""
         d = rows[rows["_sncandler_row"].isin(r["rows_used"])]
-        ok = {}
-        for b in d.band.unique():
-            m = [_salt_model(model, version, z, ebv_sf11, mw_law, mw_rv) for z in (lo, hi)]
-            ok[b] = all(bool(x.bandoverlap(sncosmo.get_bandpass(b))) for x in m)
+        ends = [_salt_model(model, version, z, ebv_sf11, mw_law, mw_rv) for z in (lo, hi)]
+        ok = {b: all(bool(x.bandoverlap(sncosmo.get_bandpass(b))) for x in ends) for b in d.band.unique()}
         q = (d.mjd - r["t0"]) / (1 + lo)                    # and whose phases do, with room for the date to move
         return d[d.band.map(ok).astype(bool) & q.between(-19, 47)].reset_index(drop=True)
 
@@ -1541,9 +1667,9 @@ def fit_salt_photoz(t, z_phot, z_phot_err, ebv_sf11, model="salt3", version=None
         else:
             continue
         m = _salt_model(model, version, z, ebv_sf11, mw_law, mw_rv, night)
-        p, C, c2, good = _salt_z_prior(d, m, (np.clip(z, *span), r["t0"], r["x0"], r["x1"], r["c"]), z_phot, z_phot_err, span)
+        p, C, c2, total, good = _salt_z_prior(d, m, (np.clip(z, *span), r["t0"], r["x0"], r["x1"], r["c"]), z_phot, z_phot_err, span)
         if good:
-            sol.append((c2 + ((p[0] - z_phot) / z_phot_err) ** 2, p, C))
+            sol.append((total, p, C))
     if not sol:
         return out | {"reason": (last or first)["reason"] or "no solution with the redshift free"}
     best = min(sol, key=lambda q: q[0])
@@ -1559,7 +1685,7 @@ def fit_salt_photoz(t, z_phot, z_phot_err, ebv_sf11, model="salt3", version=None
             return out | {"reason": "fewer than 6 points or 2 bands stay inside the model over the range of redshifts"}
         old = p
         m = _salt_model(model, version, float(p[0]), ebv_sf11, mw_law, mw_rv, night)
-        p, C, c2, good = _salt_z_prior(d, m, p, z_phot, z_phot_err, span)
+        p, C, c2, total, good = _salt_z_prior(d, m, p, z_phot, z_phot_err, span)
         if not good:
             return out | {"reason": "no solution with the redshift free"}
         if abs(p[0] - old[0]) < 0.1 * np.sqrt(C[0, 0]):
@@ -1698,25 +1824,16 @@ def _expand(d, r, m):
     return np.array([move[0], -2.5 / np.log(10) * move[1] / best[2], move[2], move[3]]), float(rest @ W @ rest), float(rest @ W @ left)
 
 
-def _solve_at(m, k, cols, y, noise, p):
-    """Least squares of (t0, x0, x1, c) at the redshift of the model m, from p.  Returns (p, covariance, chi2, ln det of the flux covariance) or None.
+def _solve_at(light, y, noise, p):
+    """Least squares of (t0, x0, x1, c) at one redshift, from p.  Returns (p, covariance, chi2, ln det of the flux covariance) or None.
     The covariance of the fluxes, with the model's own errors, is taken again at every step, as fit_salt does between its passes."""
-    def flux(q):
-        m.parameters[k] = q
-        return m.bandflux(*cols)
-    p, h, worst = np.array(p, float), (0.05, 0.005), np.inf
-    for i in range(25):
-        f = flux(p)
-        V = noise + m.bandfluxcov(*cols)[1]
+    p, last, share = np.array(p, float), None, 1.0
+    for i in range(40):
+        f, A = light.slopes(p)
         try:
-            root = np.linalg.cholesky(V)
-        except np.linalg.LinAlgError:
-            return None
-        A = np.array([(flux(p + [h[0], 0, 0, 0]) - flux(p - [h[0], 0, 0, 0])) / (2 * h[0]), f / p[1], flux(p + [0, 0, 1, 0]) - f,
-                      (flux(p + [0, 0, 0, h[1]]) - flux(p - [0, 0, 0, h[1]])) / (2 * h[1])]).T
-        s = np.array([1, p[1], 1, 1])
-        a, r = np.linalg.solve(root, A * s), np.linalg.solve(root, y - f)
-        try:
+            root = np.linalg.cholesky(noise + light.covariance(p, f))
+            s = np.array([1, p[1], 1, 1])
+            a, r = np.linalg.solve(root, A * s), np.linalg.solve(root, y - f)
             C = np.linalg.inv(a.T @ a)
         except np.linalg.LinAlgError:
             return None
@@ -1727,11 +1844,27 @@ def _solve_at(m, k, cols, y, noise, p):
         if size < 0.03 or (i > 15 and size < 0.3):
             return p, C * np.outer(s, s), float(r @ r), 2 * float(np.log(np.diag(root)).sum())
         step *= min(1.0, 3.0 / abs(step[0]) if step[0] else 1.0, 0.5 / abs(step[1]) if step[1] else 1.0, 2.0 / abs(step[2]) if step[2] else 1.0, 0.3 / abs(step[3]) if step[3] else 1.0)
-        p = p + s * step * (0.5 if size > worst and i > 3 else 1.0)
-        worst = size
+        if last is not None and i > 3 and float(last @ np.linalg.solve(C, step)) < 0:          # it turns back: the errors of the model change with the solution
+            share = max(0.5 * share, 0.05)
+        last, p = step, p + s * step * share
         if not (p[1] > 0 and abs(p[2]) < 15 and abs(p[3]) < 4):
             return None
     return None
+
+
+def _where_two_bands_hold(rows, m, z, lo, hi):
+    """The range of redshifts around z, inside (lo, hi), over which two filters and six points stay inside the model m: a faint host with a redshift error
+    of 0.9 asks for z = 4, where no band is left."""
+    import sncosmo
+    source, span = m.source, {}
+    for b in rows.band.unique():
+        q = sncosmo.get_bandpass(b)
+        span[b] = q.maxwave() / source.maxwave() - 1, q.minwave() / source.minwave() - 1
+    first, last = (rows.band.map({b: v[k] for b, v in span.items()}).astype(float) for k in (0, 1))
+    enough = lambda k: rows.band[k].map(_filter_of).nunique() > 1 and _band_nights(rows[k], m.night) > 5          # noqa: E731
+    top = next((min(hi, e) for e in sorted({hi, *last[last < hi]}, reverse=True) if enough((first < z) & (last >= e))), hi)
+    low = next((max(lo, e) for e in sorted({lo, *first[first > lo]}) if enough((first <= e) & (last > z))), lo)
+    return low + 1e-4 * (low > lo), top - 1e-4 * (top < hi)
 
 
 def salt_redshift_scan(t, z_phot, z_phot_err, ebv_sf11, *, reach=4.0, step=0.01, t0=None, **options):
@@ -1763,7 +1896,7 @@ def salt_redshift_scan(t, z_phot, z_phot_err, ebv_sf11, *, reach=4.0, step=0.01,
     rows, _ = _salt_rows(t, options.get("band_map"), options.get("magsys"))
     rows = rows[rows["_sncandler_row"].isin(r["rows_used"])]
     model = lambda z: _salt_model(r["model"], r["model_version"], z, ebv_sf11, r["mw_law"], r["mw_rv"], r["night"])          # noqa: E731
-    lo, hi = max(0.2 * z_phot, z_phot - reach * z_phot_err), z_phot + reach * z_phot_err
+    lo, hi = _where_two_bands_hold(rows, model(z_phot), z_phot, max(0.2 * z_phot, z_phot - reach * z_phot_err), z_phot + reach * z_phot_err)
     for turn in range(2):                                   # the second time over the redshifts that are left, with the bands that hold there
         ends = [model(z) for z in (lo, hi)]
         d = rows[rows.band.map({b: all(bool(e.bandoverlap(sncosmo.get_bandpass(b))) for e in ends) for b in rows.band.unique()}).astype(bool)]
@@ -1771,7 +1904,7 @@ def salt_redshift_scan(t, z_phot, z_phot_err, ebv_sf11, *, reach=4.0, step=0.01,
         if d.band.map(_filter_of).nunique() < 2 or _band_nights(d, r["night"]) < 6:
             return out | dict(reason="fewer than 6 points or 2 bands stay inside the model over the range of redshifts")
         d = _by_night(d, r["night"])
-        cols = d.band.to_numpy(str), d.mjd.to_numpy(float), d.zp.to_numpy(float), d.zpsys.to_numpy(str)
+        cols = _columns(d)
         y, noise = d.flux.to_numpy(float), flux_covariance(d)
         noise = np.diag(d.flux_err.to_numpy(float) ** 2) if noise is None else noise
         h = min(step * (1 + z_phot), (hi - lo) / 16)       # a nearby supernova can know its redshift better than one step
@@ -1782,14 +1915,13 @@ def salt_redshift_scan(t, z_phot, z_phot_err, ebv_sf11, *, reach=4.0, step=0.01,
             back = [] if way.step == -1 else [below]         # solutions behind this one
             back = [i for i in back if fits[i]]
             for i in way:
-                m = model(z[i])
-                k = [m.param_names.index(q) for q in ("t0", "x0", "x1", "c")]
+                light = model(z[i]).light(*cols)
                 start = np.array([r["t0"], r["x0"], r["x1"], r["c"]]) if not back else fits[back[-1]][0].copy()
                 if len(back) > 1:                          # go on in a straight line
                     a, b = back[-2:]
                     start = start + (fits[b][0] - fits[a][0]) * (z[i] - z[b]) / (z[b] - z[a])
                     start[1] = max(start[1], 0.3 * fits[b][0][1])
-                fits[i] = _solve_at(m, k, cols, y, noise, start) or (_solve_at(m, k, cols, y, noise, fits[back[-1]][0]) if back else None)
+                fits[i] = _solve_at(light, y, noise, start) or (_solve_at(light, y, noise, fits[back[-1]][0]) if back else None)
                 if fits[i]:
                     back.append(i)
         good = np.array([f is not None for f in fits])
@@ -1840,7 +1972,7 @@ def salt_z_response(t, z_hel, ebv_sf11, dz=None, *, z_err=None, **options):
     Checked on SYNTHETIC curves (LSST at z .1-.8, Roman at z .6-1.7).  Against refits, the median dy_dz agrees to .04 in mB, .2 in x1 and .03 in c;
     single refits differ by .1, 1 and .1 because points enter and leave.  Typical values are (.2, 2.5, -1.5) for LSST and (.2, .6, -.8) for
     Roman.  z_lc_err is .008 to .010 (1 + z), and z_lc scatters by .8 to 1.06 of it.  photoz with z_err = .02 (1 + z), 599 curves: z, mB, x1 and c scatter
-    by .97 to 1.12 of their errors; the same as fit_salt_photoz within half an error in 193 of 198, in half the time.  With .05 (1 + z) the light
+    by .97 to 1.12 of their errors; the same as fit_salt_photoz within half an error in 193 of 198, in a third of the time.  With .05 (1 + z) the light
     curve can fit at a second redshift too: 15 of 182 differ, and z has tails (rms 1.4 to 3.3 errors, 1.0 to 1.8 in fit_salt_photoz): use that."""
     if z_err is not None and not (np.isfinite(z_err) and z_err > 0):
         raise ValueError("z_err must be positive")

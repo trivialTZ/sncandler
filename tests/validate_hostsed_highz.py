@@ -2,7 +2,7 @@
 
 COSMOS2020 Classic (Weaver+22) from IRSA: 2,819 galaxies of a 0.15 x 0.15 deg box, HSC i < 25, 0.2 < LePhare z < 2.5.  Bands: CFHT u,
 HSC grizy, UltraVISTA YJHKs, 2" apertures with the catalogue's offset to total.  Filter curves: speclite (installed) and the SVO service.
-Needs the network once (replies are cached) and about 3 CPU hours for the whole sample (the ultraviolet slope is free at these redshifts).
+Needs the network once (replies are cached) and about 1 CPU hour for the whole sample (the ultraviolet slope is free at these redshifts).
 
     python tests/validate_hostsed_highz.py OUT.csv [PART PARTS]     fit (run the parts side by side)
     python tests/validate_hostsed_highz.py --summary OUT.csv ...    the table of docs/limits.md, P(log M > 10), and hostsed.same_footing
@@ -17,9 +17,10 @@ from sncandler import frames, hostsed as HS, measure as ME, query as Q
 
 A = dict(cfht_u=4.1, hsc_g=3.24, hsc_r=2.27, hsc_i=1.68, hsc_z=1.32, hsc_y=1.09, uvista_y=1.05, uvista_j=0.71, uvista_h=0.45, uvista_ks=0.30)
 OPTICAL, NIR = [b for b in A if not b.startswith("uvista")], [b for b in A if b.startswith("uvista")]
-SETS = {"optical": (OPTICAL, {}), "optical_delayed": (OPTICAL, dict(family="delayed")), "plus_j": (OPTICAL + ["uvista_j"], {}),
-        "plus_jh": (OPTICAL + ["uvista_j", "uvista_h"], {}), "all": (OPTICAL + NIR, {}), "all_calzetti": (OPTICAL + NIR, dict(dust="calzetti"))}
-WITH_SYS = ("optical", "plus_jh", "all")                               # these with the second history family and logm_sys
+FLAT, JH = dict(prior="flat"), OPTICAL + ["uvista_j", "uvista_h"]
+SETS = {"optical": (OPTICAL, FLAT), "optical_auto": (OPTICAL, {}), "optical_delayed": (OPTICAL, dict(family="delayed")), "plus_j": (OPTICAL + ["uvista_j"], FLAT),
+        "plus_jh": (JH, FLAT), "plus_jh_auto": (JH, {}), "all": (OPTICAL + NIR, FLAT), "all_calzetti": (OPTICAL + NIR, dict(dust="calzetti", **FLAT))}
+WITH_SYS = ("optical", "optical_auto", "plus_jh", "all")                               # these with the second history family and logm_sys
 
 
 def filters():
@@ -48,7 +49,7 @@ def one(r):
     for name, (bands, kw) in SETS.items():
         o, D = HS.fit(T, z, frames.zcmb(z, r["ra"], r["dec"]), bands=bands, systematics=name in WITH_SYS, ml_check=False, return_draws=True, **kw)
         out.update({f"{name}_{q}": o.get(f"logm_{q}") for q in ("p16", "p50", "p84", "p16_tot", "p84_tot", "sys")})
-        out.update({f"{name}_{q}": o.get(q) for q in ("rest_red_um", "rest_blue_um")}, **{name + "_above10": float((D.logm > 10).mean())})
+        out.update({f"{name}_{q}": o.get(q) for q in ("rest_red_um", "rest_blue_um", "prior", "flat_share")}, **{name + "_above10": float((D.logm > 10).mean())})
         out[name + "_young"] = any(f["code"] == "young_light" for f in o["flags"])
     return out
 
@@ -64,11 +65,11 @@ def summary(files):
               + ", ".join(f"{k} {stat(q[k + '_p50'] - q.all_p50)} [{((q.all_p50 > q[k + '_p16']) & (q.all_p50 < q[k + '_p84'])).mean():.2f}]" for k in SETS if k != "all")
               + f";  young_light {q.all_young.mean():.2f}")
     true = (c.all_p50 > 10).to_numpy(float)
-    for k in ("optical", "plus_jh"):
+    for k in ("optical", "optical_auto", "plus_jh", "plus_jh_auto"):
         P, inside = c[k + "_above10"], (c.all_p50 > c[k + "_p16_tot"]) & (c.all_p50 < c[k + "_p84_tot"])
         print(f"{k}: mean P(log M > 10) {P.mean():.3f}, share above 10 with all bands {true.mean():.3f}; mass with all bands inside the 68 % interval with systematic terms {inside.mean():.2f}; "
               + ", ".join(f"P {P[q].mean():.2f}: {true[q].mean():.2f} ({q.sum()})" for a, b in ((0, .1), (.1, .3), (.3, .5), (.5, .7), (.7, .9), (.9, 1.01)) for q in [(P >= a) & (P < b)] if q.any()))
-        f = HS.same_footing(c.rename(columns={k + "_p50": "logm_p50", k + "_rest_red_um": "rest_red_um", k + "_rest_blue_um": "rest_blue_um"}), z=c.lp_zbest,
+        f = HS.same_footing(c.rename(columns={k + "_p50": "logm_p50", k + "_rest_red_um": "rest_red_um", k + "_rest_blue_um": "rest_blue_um", k + "_prior": "prior", k + "_flat_share": "flat_share"}), z=c.lp_zbest,
                             edges=[0.2, 0.5, 0.8, 1.1, 1.5, 2.0, 2.5])
         print(f["table"].round(2).to_string(), *f["notes"], sep="\n")
 

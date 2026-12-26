@@ -164,6 +164,8 @@ def stellar_mass(flux, flux_err, z_hel, z_cmb=None, z_err=0.0, system="south", n
                      9010 too)
     Returns rest colours, absolute magnitudes, logm (Taylor+11), logm_bell, logm_w1 and an error budget in dex:
     sig_phot (noise + 0.02 mag floor), sig_templ (template choice), sig_dist (redshift and 300 km/s), sig_ml, sig_total.
+    z_err is taken through the whole calculation, because it moves the rest-frame colour with the distance: SYNTHETIC hosts with a
+    photometric redshift (error 0.05 (1 + z)) at z 0.5 scatter by 0.05 dex (blue) and 0.25 dex (red), where the distance alone says 0.11.
     Needs g and at least three optical bands, a positive distance and a heliocentric redshift
     within the template grid (default 0 to 2.4). Otherwise logm is nan.
 
@@ -203,6 +205,19 @@ def stellar_mass(flux, flux_err, z_hel, z_cmb=None, z_err=0.0, system="south", n
         return out
     g, r, i, kw = rest(c)
     out.update(rest_g_i=g - i, M_i=i, rest_g_r=g - r, M_r=r, logm=taylor11(g - i, i), logm_bell=bell03(g - r, r))
+
+    def redshift_scatter(dz):
+        """SD of logm for a redshift drawn from N(z, dz), from its 10, 30, 50, 70 and 90 % quantiles.  One step to each side is not
+        enough: beyond z 0.5 the mass can rise on both, and half the difference is then near 0."""
+        q = np.array([-1.2816, -0.5244, 0.5244, 1.2816])
+        got = [out["logm"]]
+        for shift in np.maximum(q * dz, -0.9 * z_cmb):
+            zh = z_hel + shift
+            zt = float(np.clip(zh, S.z[0], S.z[-1])) if hasattr(S, "z") else zh
+            At, k = np.array([S.observed(BANDS[system][b], zt) for b in use]), 10 ** (0.4 * COSMO.mu(z_cmb + shift, zh)) / scale
+            a, _, b, _ = rest(fit_templates(At, y * k, s * k))
+            got.append(taylor11(a - b, b))
+        return np.std(got) / np.sqrt(np.sum(q ** 2) / 5)
     rng = np.random.default_rng(seed)
     m = []
     for _ in range(n_mc):
@@ -219,8 +234,9 @@ def stellar_mass(flux, flux_err, z_hel, z_cmb=None, z_err=0.0, system="south", n
             a, _, b, _ = rest(k)
             t.append(taylor11(a - b, b))
     out["sig_templ"] = float(np.std(t)) if len(t) >= 4 else np.nan
-    dz = np.hypot(z_err if np.isfinite(z_err) else 0.0, 300.0 / C_KMS)
-    out["sig_dist"] = float(0.2 * (COSMO.mu(z_cmb + dz, z_hel) - COSMO.mu(max(z_cmb - dz, 1e-5), z_hel)))
+    dv = 300.0 / C_KMS                                   # a velocity moves the distance only, an error of the redshift also the rest-frame bands
+    v = 0.2 * (COSMO.mu(z_cmb + dv, z_hel) - COSMO.mu(max(z_cmb - dv, 1e-5), z_hel))
+    out["sig_dist"] = float(np.hypot(v, redshift_scatter(z_err) if np.isfinite(z_err) and z_err > 0 else 0.0))
     out["sig_total"] = float(np.sqrt(sum(out[k] ** 2 for k in ("sig_phot", "sig_templ", "sig_dist")) + SIGMA_ML["taylor"] ** 2))
     if np.isfinite(flux.get("w1", np.nan)) and flux["w1"] > 0:
         out["logm_w1"] = float(np.log10(0.7) - 0.4 * (abs_mag(flux["w1"] * scale * kw) - VEGA_TO_AB["w1"] - 3.24))

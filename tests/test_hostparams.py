@@ -318,6 +318,19 @@ class Position(unittest.TestCase):
         for c in err:
             self.assertAlmostEqual(np.nanmedian(parts[c] / whole[c]), 1.0, delta=0.02, msg=c)
 
+    def test_one_error_per_supernova_in_a_large_sample(self):
+        # SYNTHETIC.  Errors given as columns met blocks of another length and stopped the call above MC_BLOCK supernovae.
+        n = 60
+        dec, sp, sr = 2.0 + np.linspace(1, 3, n) / 3600, np.linspace(0.02, 0.4, n), np.full(n, 0.05)
+        sp[7] = np.nan
+        call = lambda: H.sn_position(150.0, dec, 150.0, 2.0, "SER", 1.5, 0.1, 0.1, 2.0, 0.5, sigma_pos_arcsec=sp, sigma_logre=sr, n_mc=400)  # noqa: E731
+        whole = call()
+        with mock.patch.object(H, "MC_BLOCK", 25):
+            parts = call()
+        self.assertTrue(np.isnan(parts.d_dlr_err[7]) and parts.d_dlr_err.drop(7).notna().all())
+        self.assertAlmostEqual(np.nanmedian(parts.d_dlr_err / whole.d_dlr_err), 1.0, delta=0.05)
+        self.assertGreater(parts.r_sn_kpc_err.iloc[-1], 5 * parts.r_sn_kpc_err.iloc[0])
+
 
 if __name__ == "__main__":
     unittest.main()

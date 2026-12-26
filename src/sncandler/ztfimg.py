@@ -267,16 +267,22 @@ def dr2_position(hdr):
 
 
 # ------------------------------------------------------------------ PSF photometry
-def pixel(header, ra, dec):
-    """0-based (x, y) of a sky position through the header WCS (ZTF headers carry TPV distortion)."""
+def _wcs(header):
+    """WCS of a header with TPV distortion.  Building it takes about 10 ms, 3 times a PSF fit: build it once per image."""
     from astropy.wcs import WCS, FITSFixedWarning
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FITSFixedWarning)
-        x, y = WCS(header).all_world2pix(np.atleast_1d(ra), np.atleast_1d(dec), 0)
+        return WCS(header)
+
+
+def pixel(header, ra, dec):
+    """0-based (x, y) of a sky position through the header WCS (ZTF headers carry TPV distortion).  header: a FITS header or an astropy WCS."""
+    w = header if hasattr(header, "all_world2pix") else _wcs(header)
+    x, y = w.all_world2pix(np.atleast_1d(ra), np.atleast_1d(dec), 0)
     return float(x[0]), float(y[0])
 
 
-def placed(psf, x, y, shape, order=5):
+def placed(psf, x, y, shape, order=5, psf_oversample=1, psf_has_pixel=True):
     """Full-size image with the PSF centred at (x, y): spline shift of the stamp (order 5; order=3 is the cubic one used up to
     version 0.8.0), renormalised to unit sum.  None when the stamp's footprint leaves the image.
 
@@ -284,11 +290,20 @@ def placed(psf, x, y, shape, order=5):
     a pixel centre.  SYNTHETIC noise-free pixel-integrated Gaussian and Moffat (beta 4) stars at random sub-pixel phases, mean
     flux error for a stamp FWHM of 1.9-2.0 pixels: cubic +0.3 to +0.7 %, quintic -0.2 to +0.05 %; at 2.6: +0.2 against 0.02 %.
     Below 1.85 pixels no order is better than 0.5-1 % (real stamps: 1.74 and up, 97 % above 1.85).  REAL: against the published
-    DR2 fluxes of 93 exposures (S/N >= 8) the median ratio - 1 is -0.05 % with a robust SD of 0.18 % (cubic: +0.36, 0.40 %)."""
+    DR2 fluxes of 93 exposures (S/N >= 8) the median ratio - 1 is -0.05 % with a robust SD of 0.18 % (cubic: +0.36, 0.40 %).
+
+    psf_oversample k > 1: the stamp is on a grid k times finer than the image, the source at the middle of the array (odd or even size).
+    Needed for Roman and other cameras with sharp images.  psf_has_pixel: the stamp already holds the response of the image's pixel;
+    False (the oversampled stamps of STPSF / WebbPSF): it is summed over each pixel here.  The names are those of morph.fit_sersic.
+    SYNTHETIC stars at random places on Roman's 0.11 arcsec pixels (obstructed mirror, charge diffusion, no noise; tests/validate_undersampled.py),
+    flux error of fit_psf, mean and SD: -8 and 3.5 % in F087, -1.4 and 0.6 % in F158 with a stamp on the image's pixels; below 0.1 and
+    0.04 % in all bands with k = 4."""
     from scipy.ndimage import shift
     if not np.isfinite(x) or not np.isfinite(y):
         return None
     psf = np.asarray(psf, float)
+    if psf_oversample != 1:
+        return _placed_fine(psf, x, y, shape, order, psf_oversample, psf_has_pixel)
     if psf.ndim != 2 or psf.shape[0] != psf.shape[1] or psf.shape[0] % 2 == 0 or not np.isfinite(psf).all() or not psf.sum() > 0:
         raise ValueError("PSF must be a finite odd square stamp with positive sum")
     h = psf.shape[0] // 2
@@ -299,6 +314,28 @@ def placed(psf, x, y, shape, order=5):
     ps *= 1.0 / ps.sum()
     m = np.zeros(shape)
     m[yi - h:yi + h + 1, xi - h:xi + h + 1] = ps
+    return m
+
+
+def _placed_fine(psf, x, y, shape, order, k, has_pixel):
+    """placed for a stamp on a grid k times finer than the image."""
+    from scipy.ndimage import map_coordinates
+    if not isinstance(k, (int, np.integer)) or k < 1:
+        raise ValueError("psf_oversample must be a positive integer")
+    if psf.ndim != 2 or psf.shape[0] != psf.shape[1] or not np.isfinite(psf).all() or not psf.sum() > 0:
+        raise ValueError("PSF must be a finite square stamp with positive sum")
+    n = psf.shape[0]
+    h = n // 2 // k
+    xi, yi = int(np.round(x)), int(np.round(y))
+    if xi - h < 0 or yi - h < 0 or xi + h + 1 > shape[1] or yi + h + 1 > shape[0]:
+        return None
+    cell = np.zeros(1) if has_pixel else (np.arange(k) + 0.5) / k - 0.5            # points in a pixel
+    at = np.arange(-h, h + 1)[:, None] + cell
+    gy, gx = ((n - 1) / 2 + k * (at - d).ravel() for d in (y - yi, x - xi))
+    ps = map_coordinates(psf, np.meshgrid(gy, gx, indexing="ij"), order=order, mode="constant", cval=0.0)
+    ps = ps.reshape(2 * h + 1, cell.size, 2 * h + 1, cell.size).sum(axis=(1, 3))
+    m = np.zeros(shape)
+    m[yi - h:yi + h + 1, xi - h:xi + h + 1] = ps / ps.sum()
     return m
 
 
@@ -359,7 +396,7 @@ def mask_edges(data, nsig=20.0, grow=2, fill=True, min_fill=4, flat=0.2):
     return d
 
 
-def fit_psf(data, psf, xy, others_xy=(), sigma=None, gain=None, poisson=True, psf_err=PSF_ERR, order=5):
+def fit_psf(data, psf, xy, others_xy=(), sigma=None, gain=None, poisson=True, psf_err=PSF_ERR, order=5, psf_oversample=1, psf_has_pixel=True):
     """Amplitudes (DN) of the PSF at xy and at others_xy, fitted jointly by unweighted least squares over the pixels where any
     shifted PSF is positive and data are finite.  Returns dict(amp, cov, cov_stat, chi2dof, chi2dof_max, pixel_shift, masked, n_pix,
     sigma_pix, n_others, model) or None when the target's footprint leaves the image (others off the image, on masked pixels or within 0.3 pixel
@@ -375,10 +412,13 @@ def fit_psf(data, psf, xy, others_xy=(), sigma=None, gain=None, poisson=True, ps
     sigma: pixel noise, default robust_sigma of the cut-out.  chi2dof over the target's core (PSF > 1e-3 of its peak);
     chi2dof_max: the same if the PSF model were wrong by PSF_ERR_MAX.  pixel_shift: the largest change of the target's flux when one
     pixel is left out, in flux errors (psf_err at least PSF_ERR).  masked: share of the target PSF's weight on NaN pixels.
-    psf_err=0, order=3 give the fluxes and errors of version 0.8.0."""
+    psf_err=0, order=3 give the fluxes and errors of version 0.8.0.
+    psf_oversample, psf_has_pixel: a stamp on a finer grid than the image, see placed.  Use it where stars are narrower than about 1.8
+    pixels, as in the Roman bands from F062 to F184: with a stamp on the image's own pixels the flux is up to 9 % low and nothing here says so."""
     data = floats(data)
     sig = robust_sigma(data) if sigma is None else float(sigma)
-    m0 = placed(psf, xy[0], xy[1], data.shape, order)
+    fine = dict(psf_oversample=psf_oversample, psf_has_pixel=psf_has_pixel)
+    m0 = placed(psf, xy[0], xy[1], data.shape, order, **fine)
     if m0 is None or not np.isfinite(sig) or sig <= 0 or (poisson and gain is not None and not 0 < gain < np.inf):
         return None
     ok = np.isfinite(data)
@@ -387,7 +427,7 @@ def fit_psf(data, psf, xy, others_xy=(), sigma=None, gain=None, poisson=True, ps
         return float(1 - m[ok & (m > 0)].sum() / m[m > 0].sum())
     masked, models, at = hidden(m0), [m0], [tuple(xy)]
     for x, y in others_xy:
-        m = placed(psf, x, y, data.shape, order)
+        m = placed(psf, x, y, data.shape, order, **fine)
         if m is not None and min(np.hypot(x - a, y - b) for a, b in at) > 0.3 and hidden(m) < 0.98:
             models.append(m), at.append((x, y))
     n = len(models)
@@ -448,13 +488,14 @@ def _magzp(header):
 
 
 def psf_flux(data, header, psf, ra, dec, others=(), zp=30.0, sigma=None, gain=None, poisson=True, edges=True, fill=True,
-             joint_within=16.0, max_chi2=3.0, max_masked=0.2, psf_err=PSF_ERR, order=5):
+             joint_within=16.0, max_chi2=3.0, max_masked=0.2, psf_err=PSF_ERR, order=5, wcs=None):
     """Fixed-position PSF flux at (ra, dec) on a difference cut-out, on zero point zp (flux = DN x 10^(0.4 (zp - MAGZP))).
 
     others: (ra, dec) of other sources (the real SN when measuring a site near it) fitted jointly when within joint_within
     pixels; without it a site 3" from the SN picks up 4-13 % of the SN's flux.  gain: e-/DN, default the header GAIN.
     edges, fill: mask_edges switches (edges=False masks nothing; fill=False masks only regions that touch the border).
     psf_err, order: see fit_psf and placed (psf_err=0, order=3: as in version 0.8.0).
+    wcs: the astropy WCS of header, if you measure several positions on one image (it is most of the time of a call).
     Returns dict(flux, flux_err, flux_err_stat, flux_dn, err_dn, chi2dof, masked, x, y, sigma_pix, gain, magzp, zp, quality,
     usable, ap_ratio, ap_ratio_err, others_flux).  flux_err holds the PSF-model error, flux_err_stat only pixel and source noise.
     quality: '' or reasons: 'off image', 'no MAGZP', 'noise' (too few pixels, invalid noise or gain), 'masked' (> max_masked of the PSF weight on
@@ -470,11 +511,12 @@ def psf_flux(data, header, psf, ra, dec, others=(), zp=30.0, sigma=None, gain=No
                sigma_pix=np.nan, gain=np.nan, magzp=np.nan, zp=zp, quality="", others_flux=[], flux_err_stat=np.nan, usable=False,
                ap_ratio=np.nan, ap_ratio_err=np.nan)
     d = mask_edges(data, fill=fill) if edges else floats(data)
-    x, y = pixel(header, ra, dec)
+    wcs = _wcs(header) if wcs is None else wcs
+    x, y = pixel(wcs, ra, dec)
     g = float(header.get("GAIN", 6.2)) if gain is None else float(gain)
     oxy = []
     for r_, d_ in others:
-        xo, yo = pixel(header, r_, d_)
+        xo, yo = pixel(wcs, r_, d_)
         if np.hypot(xo - x, yo - y) < joint_within:
             oxy.append((xo, yo))
     out.update(x=x, y=y, gain=g)
@@ -514,7 +556,7 @@ def centroid(images, ra, dec, half_arcsec=1.6, step_arcsec=0.1, fine_arcsec=0.02
     ims = []
     for im in images:
         D, H, P = (im["data"], im["header"], im["psf"]) if isinstance(im, dict) else im
-        D = mask_edges(D)
+        D, H = mask_edges(D), _wcs(H)
         x, y = pixel(H, ra, dec)
         f = fit_psf(D, P, (x, y), poisson=False, psf_err=0.0, order=order)
         if f is None or not f["amp"][0] / np.sqrt(f["cov"][0, 0]) >= min_snr:
@@ -766,12 +808,12 @@ def light_curve(ra, dec, sn_window, start=None, end=None, bands="gr", group="all
 
 
 # ------------------------------------------------------------------ fake supernovae (SYNTHETIC)
-def inject(data, psf, x, y, flux, gain=None, rng=None, order=5):
+def inject(data, psf, x, y, flux, gain=None, rng=None, order=5, psf_oversample=1, psf_has_pixel=True):
     """SYNTHETIC: data + flux x PSF centred at pixel (x, y), plus the source's Poisson noise in the Gaussian approximation
     (variance flux P / gain, DN^2; none if gain or rng is None).  flux in DN of this image.  The PSF is the one the fit uses
     (spline-shifted stamp): injection and measurement share it, so a wrong PSF model or shift is NOT tested here (ap_ratio of
-    psf_flux does that on a bright source)."""
-    m = placed(psf, x, y, np.shape(data), order)
+    psf_flux does that on a bright source).  psf_oversample, psf_has_pixel: see placed."""
+    m = placed(psf, x, y, np.shape(data), order, psf_oversample, psf_has_pixel)
     if m is None:
         raise ValueError("injection footprint leaves the image")
     src = flux * m
@@ -803,14 +845,15 @@ def recover(images, sites, fluxes, rng=None, zp=30.0, others=(), keep=("mjd", "b
         meta = {k: im.get("epoch", {}).get(k) for k in keep if k in im.get("epoch", {})}
         g = float(H.get("GAIN", 6.2))
         k = 10 ** (0.4 * (zp - _magzp(H)))
+        w, clean = _wcs(H), mask_edges(D)
         for _, s in sites.iterrows():
-            m0 = psf_flux(D, H, P, s.ra, s.dec, others=others, zp=zp, psf_err=0.0, order=order)
+            m0 = psf_flux(D, H, P, s.ra, s.dec, others=others, zp=zp, psf_err=0.0, order=order, wcs=w)
             base = meta | {c: s[c] for c in sites.columns} | dict(flux_0=m0["flux"], chi2_0=m0["chi2dof"])
             if m0["quality"] == "off image" or not np.isfinite(k):
                 continue
             for f in np.atleast_1d(fluxes):
-                Dj = inject(mask_edges(D), P, m0["x"], m0["y"], f / k, g, rng, order)
-                m1 = psf_flux(Dj, H, P, s.ra, s.dec, others=others, zp=zp, edges=False, psf_err=0.0, order=order)
+                Dj = inject(clean, P, m0["x"], m0["y"], f / k, g, rng, order)
+                m1 = psf_flux(Dj, H, P, s.ra, s.dec, others=others, zp=zp, edges=False, psf_err=0.0, order=order, wcs=w)
                 rows.append(base | dict(flux_inj=float(f), flux_rec=m1["flux"], flux_err=m1["flux_err"], chi2dof=m1["chi2dof"],
                                         masked=m1["masked"], quality=m1["quality"], usable=m1["usable"],
                                         ratio=(m1["flux"] - m0["flux"]) / f if f else np.nan, ratio_raw=m1["flux"] / f if f else np.nan,

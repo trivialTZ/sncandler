@@ -315,7 +315,7 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
     fitted), angle_major (0 = along the major axis, 90 = minor; nan unless measured and off-centre), angle_plane (in the
     disc plane, tan = tan(angle)/q; meaningful for discs), n, light_inside (light_fraction at d_DLR) and, with logm,
     v_sn, v_re, dv.  Everything in kpc or km/s is nan where z <= 0.  With n_mc > 0 adds *_err columns (SD over draws of SN
-    position, log R_e and e1/e2).  Defaults for the errors are zero; sigma(log R_e) is 0.075 dex against Euclid at z < 0.1, and Tractor's ivar is
+    position, log R_e and e1/e2).  The errors are numbers or one value per supernova, zero by default; sigma(log R_e) is 0.075 dex against Euclid at z < 0.1, and Tractor's ivar is
     ~100 times too small.  The same z sets kpc for every row: use the distance redshift.  When the position error is
     comparable to the DLR, d_DLR near the centre is biased high (it is a length) and its SD error under-covers (tests).
     PSF and DUP hosts get nan here; hosts.dlr_vote floors them at 0.5" instead.  A catalogued R_e below 0.5" is itself uncertain:
@@ -356,12 +356,13 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
             out["v_sn"], out["v_re"], out["dv"] = escape_terms(logm, re, n, d)
     if n_mc > 0:
         rng, logm = np.random.default_rng(seed), None if logm is None else np.broadcast_to(logm, shape)
+        sp, sr, se = (np.broadcast_to(np.atleast_1d(column(v)), shape) for v in (sigma_pos_arcsec, sigma_logre, sigma_e))
         errors = []
         for k in range(0, max(shape[0], 1), MC_BLOCK):                          # 26 kB per supernova at n_mc 200
             b = slice(k, k + MC_BLOCK)
             errors.append(_mc_errors(out.iloc[b], rng=rng, one=lambda *v, b=b: one(*v, t=t[b]), dx=dx[b], dy=dy[b], r=r[b], a1=a1[b], a2=a2[b],
                                      kpa=kpa[b], n=n[b], logm=None if logm is None else logm[b],
-                                     sp=sigma_pos_arcsec, sr=sigma_logre, se=sigma_e, n_mc=n_mc))
+                                     sp=sp[b], sr=sr[b], se=se[b], n_mc=n_mc))
         for k in errors[0]:
             out[k] = np.concatenate([e[k] for e in errors])
     return out

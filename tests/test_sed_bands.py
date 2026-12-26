@@ -165,6 +165,107 @@ def lsst_galaxy():
     return t, z, living[0]
 
 
+@pytest.mark.parametrize("family,err", [("continuity", 0.1), ("continuity", 0.01), ("delayed", 0.03)])
+def test_fit_adds_up_every_model_of_its_grid(lsst_galaxy, family, err):
+    # fit() leaves out models that cannot matter.  The same sums over all of them, one by one, with a limit in the bluest band and a dust luminosity.
+    t, z, _ = lsst_galaxy
+    t = t.assign(err_total=err * t.flux, limit=np.nan)
+    t.loc[0, ["status", "limit"]] = "limit", 0.4 * t.flux[0]
+    spec = H.GridSpec(logz=(-0.26, 0.18), av=(0.0, 0.3, 0.6, 1.2, 2.4), z_prior="flat", dlog_age=0.1, log_tau=(-0.5, 0.0, 0.5, 1.0))
+    out = H.fit(t, z, z, family=family, spec=spec, dust="calzetti", prior="flat", ir=dict(log_lir=10.6, err=0.3, mode="upper"), n_sfh=300, systematics=False, ml_check=False)
+    g, tu = H.grid(), float(H.age_universe_gyr(z))
+    if family == "continuity":
+        M = H.continuity_draws(round(tu, 2), 300)[0]
+    else:
+        la = np.arange(-1.0, np.log10(tu) + 1e-9, 0.1)
+        M = H.delayed_bins(*(x.ravel() for x in np.meshgrid(10 ** la, 10 ** np.array(spec.log_tau), indexing="ij")), g.edges)
+    lw, chi = [], []
+    for lz in spec.logz:
+        for av in spec.av:
+            F = H.model_photometry(list(t.band), z, z, M, lz, av, g=g)[0]
+            f, s, G = t.flux.to_numpy()[1:], t.err_total.to_numpy()[1:], F[:, 1:]
+            a, b = np.sum(G ** 2 / s ** 2, 1), np.sum(G * f / s ** 2, 1)
+            chi.append(np.sum(((f - (b / a)[:, None] * G) / s) ** 2, 1))
+            light = M @ (g.at_logz(lz)[0] * (1 - 10 ** (-0.4 * av * g.kcal)) @ (g.lam * g.dlnlam))
+            with np.errstate(divide="ignore"):
+                lir = np.log10(b / a * light)
+            lw.append(-0.5 * chi[-1] - np.log(b / np.sqrt(a)) + H.log_ndtr((3 * t.limit[0] - b / a * F[:, 0]) / t.limit[0]) + H.log_ndtr((10.6 - lir) / 0.3))
+    lw = np.array(lw)
+    w = np.exp(lw - lw.max())
+    assert out["chi2_min"] == pytest.approx(np.min(chi), abs=1e-6)
+    assert out["log_evidence"] == pytest.approx(lw.max() + np.log(w.mean()), abs=1e-6)
+    assert out["ess"] == pytest.approx(w.sum() ** 2 / np.sum(w ** 2), rel=1e-6)
+
+
+def test_optical_prior_is_used_where_no_band_sees_red_light(lsst_galaxy):
+    t, z, _ = lsst_galaxy
+    blue = t[t.band.isin(LSST[:5])]
+    # The default is 'auto'.  Rest 0.93 micron is seen well: the 'flat' fit, number for number.
+    a, b = H.fit(t, z, z, **FAST), H.fit(t, z, z, prior="flat", **FAST)
+    assert a["prior"] == "flat" and a["family"] == "continuity" and a["flat_share"] == 1 and a["logm_p50"] == b["logm_p50"]
+    # u to z at z 0.7 end at rest 0.51 micron.
+    a, b = H.fit(blue, z, z, **FAST), H.fit(blue, z, z, prior="optical", **FAST)
+    assert a["prior"] == "optical" and a["family"] == "delayed" and a["flat_share"] == 0 and a["logm_p50"] == b["logm_p50"]
+    codes = [f["code"] for f in a["flags"]]
+    assert "no_red_band" in codes and "optical_prior" in codes and "population_prior" not in codes
+    same = H.fit(blue, z, z, family="delayed", prior="population", spec=H.GridSpec(av_scale="mass"), **FAST)
+    assert same["logm_p50"] == a["logm_p50"] and same["log_evidence"] == a["log_evidence"]
+    # An own scale for the dust stays, the second fit takes the other history family with the same priors, and errors hold half the difference.
+    own = H.fit(blue, z, z, spec=H.GridSpec(av_scale=0.2), **FAST)
+    assert own["av_p50"] < a["av_p50"]
+    full = H.fit(blue, z, z, **{**FAST, "systematics": True})
+    other = H.fit(blue, z, z, family="continuity", prior="population", spec=H.GridSpec(av_scale="mass"), **{**FAST, "n_draws": 500})
+    assert full["logm_p50_other_family"] == other["logm_p50"] and full["logm_sys"] >= 0.5 * full["family_mass_dex"]
+    # A family that was asked for is kept.
+    asked = H.fit(blue, z, z, family="delayed", **FAST)
+    assert asked["prior"] == "flat" and asked["family"] == "delayed" and asked["logm_p50"] != a["logm_p50"]
+    # In a redshift distribution every redshift decides for itself.
+    pz = H.fit_pz(blue, [0.2, 0.3, 0.4, 0.65, 0.7, 0.75], [0.0, 1.0, 0.0, 0.0, 4.0, 0.0], z_cmb=[0.2, 0.3, 0.4, 0.65, 0.7, 0.75], same_fluxes=True, **FAST)
+    assert pz["n_z"] == 2 and pz["prior"] == "optical"
+    with pytest.raises(ValueError, match="'auto'"):
+        H.fit(blue, z, z, prior="lsst", **FAST)
+    with pytest.raises(ValueError, match="av_scale"):
+        H.fit(blue, z, z, spec=H.GridSpec(av_scale=-1.0), **FAST)
+
+
+def test_default_mass_does_not_jump_where_red_light_fades(lsst_galaxy):
+    # A switch between the priors at rest 0.6 micron, or at 3 sigma in a red band, would move log M by the whole difference of the two.
+    t, z, _ = lsst_galaxy
+    fast = {**FAST, "n_draws": 4000}
+    lsst = t[t.band.isin(LSST)]
+    share = lambda out: out["flat_share"]                                                # noqa: E731
+    y = H.BANDS["lsst_y"].lam_um
+    nodes = [y / um - 1 for um in (0.66, 0.605, 0.595, 0.54)]
+    runs = [H.fit(lsst, q, q, **fast) for q in nodes]
+    assert [r["prior"] for r in runs] == ["flat", "mixed", "mixed", "optical"] and np.all(np.diff([share(r) for r in runs]) < 0)
+    gap = runs[1]["logm_p50_flat"] - runs[1]["logm_p50_optical"]
+    assert gap > 0.08 and abs(runs[1]["logm_p50"] - runs[2]["logm_p50"]) < 0.3 * gap
+    # A near-infrared band at rest 0.93 micron that grows from 1 to 100 sigma.
+    def with_h(sn):
+        h = t[t.band == "roman_f158"]
+        return H.fit(pd.concat([lsst[lsst.band != "lsst_y"], h.assign(err_total=h.flux / sn)], ignore_index=True), z, z, **fast)
+    weak = [with_h(sn) for sn in (1.0, 2.9, 3.1, 7.0, 20.0)]
+    assert [r["prior"] for r in weak] == ["optical", "optical", "mixed", "mixed", "flat"]
+    assert abs(weak[1]["logm_p50"] - weak[2]["logm_p50"]) < 0.04 and 0.4 < share(weak[3]) < 0.6
+    # The mixture: its draws, intervals and evidence lie between those of the two fits.
+    m, D = H.fit(lsst, nodes[1], nodes[1], return_draws=True, **{**fast, "systematics": True})
+    a, b = (H.fit(lsst, nodes[1], nodes[1], prior=p, **{**fast, "systematics": True}) for p in ("flat", "optical"))
+    assert len(D) == 4000 and D.logm.median() == m["logm_p50"] and b["logm_p50"] < m["logm_p50"] < a["logm_p50"]
+    assert sorted([a["log_evidence"], b["log_evidence"]])[0] < m["log_evidence"] < max(a["log_evidence"], b["log_evidence"])
+    assert min(a["logm_sys"], b["logm_sys"]) <= m["logm_sys"] <= max(a["logm_sys"], b["logm_sys"]) and m["logm_p16_tot"] < m["logm_p16"]
+    codes = [f["code"] for f in m["flags"]]
+    assert codes.count("optical_prior") == 1 and len(codes) == len(set(codes)) and "logm_p50_other_family" not in m
+    # From z 1.6 on red light counts from wavelengths 0.05 micron shorter.
+    assert H._red_light(np.array([0.60]), np.array([20.0]), 1.7) == pytest.approx(1) and H._red_light(np.array([0.60]), np.array([20.0]), 1.0) == pytest.approx(0.5)
+
+
+def test_mean_dust_of_a_mass():
+    # Garn & Best 2010: 0.91 mag at H-alpha at 10^10 Msun; the stars see 0.44 of the gas's reddening.
+    assert H.mean_av(10.0) == pytest.approx(0.91 * 0.44 * 4.05 / 3.33) and H.mean_av(9.0) == pytest.approx((0.91 - 0.77 + 0.11 + 0.09) * 0.44 * 4.05 / 3.33)
+    m = H.mean_av(np.arange(5.0, 13.0, 0.1))
+    assert (np.diff(m) > -0.01).all() and m[0] > 0.1 and m[-1] < 1.2
+
+
 def test_narrow_redshift_distribution_gives_the_plain_fit(lsst_galaxy):
     t, z, _ = lsst_galaxy
     a = H.fit(t, z, z, **FAST)
@@ -242,8 +343,8 @@ def test_a_galaxy_that_is_hardly_seen_has_an_upper_limit():
 def test_exponential_dust_prior_reweights_the_uniform_one(lsst_galaxy):
     t, z, _ = lsst_galaxy
     t = t[t.band.isin(LSST)].assign(err_total=lambda d: 0.3 * d.flux)                  # weak data: the prior shows
-    a, D = H.fit(t, z, z, return_draws=True, **{**FAST, "n_draws": 20000})
-    b, E = H.fit(t, z, z, return_draws=True, spec=H.GridSpec(av_scale=0.4), **{**FAST, "n_draws": 20000})
+    a, D = H.fit(t, z, z, return_draws=True, prior="flat", **{**FAST, "n_draws": 20000})
+    b, E = H.fit(t, z, z, return_draws=True, prior="flat", spec=H.GridSpec(av_scale=0.4), **{**FAST, "n_draws": 20000})
     w = np.exp(-D.av / 0.4)
     assert E.av.mean() == pytest.approx(np.average(D.av, weights=w), abs=0.02) and b["av_p50"] < a["av_p50"] - 0.1
     assert E.logm.mean() == pytest.approx(np.average(D.logm, weights=w), abs=0.02)
@@ -317,13 +418,24 @@ def test_young_light_limit_moves_with_the_main_sequence():
 
 def test_mass_error_without_a_red_band_holds_half_the_family_difference(lsst_galaxy):
     t, z, _ = lsst_galaxy
-    t = t[t.band.isin(LSST)]
+    t = t[t.band.isin(LSST[:5])]
     out = H.fit(t, z, z, **{**FAST, "systematics": True})
     d = abs(out["logm_p50"] - out["logm_p50_other_family"])
     assert out["family_mass_dex"] == d and out["rest_red_um"] < H.REST_RED_UM
     assert out["logm_sys"] == pytest.approx(np.hypot(H.SYS["logm"][("nouv", "sf", "high")], 0.5 * d))
     table = H.fit(t, z, z, **{**FAST, "systematics": "table"})
     assert table["logm_sys"] == pytest.approx(np.hypot(H.SYS["logm"][("nouv", "sf", "high")], 0.5 * H.MASS_FAMILY_TYPICAL))
+
+
+def test_ultraviolet_light_alone_gives_a_weak_mass(monkeypatch):
+    # The default prior makes the interval narrow where nothing older than 1 Gyr is seen: a REAL galaxy with FUV, NUV and u only came out 1 dex low and 'ok'.
+    monkeypatch.setattr(H, "WEAK_MASS_DEX", 2.0)                       # so that the width of the interval does not decide
+    z, g = 1.0, H.grid()
+    flux, _ = H.model_photometry(LSST, z, z, H.delayed_bins([3.0], [2.0], g.edges)[0] * 10 ** 10, -0.04, 0.3, g=g)
+    t = pd.DataFrame(dict(band=LSST, flux=flux[0], err_total=0.02 * flux[0], status="ok", fit=True))
+    blue, optical = H.fit(t[:3], z, z, **FAST), H.fit(t, z, z, **FAST)
+    assert blue["rest_red_um"] < H.BREAK_UM < optical["rest_red_um"]
+    assert (blue["grade_logm"], optical["grade_logm"]) == ("weak", "ok")
 
 
 def test_a_red_band_must_see_the_galaxy(lsst_galaxy):
@@ -396,9 +508,22 @@ def test_same_footing_of_a_sample():
     assert any("mixed" in n for n in H.same_footing(footing(z, some, seen))["notes"])
 
 
+def test_same_footing_knows_the_optical_prior():
+    # SYNTHETIC: the same sample fitted with the default prior='auto', whose share of the 'flat' prior falls to 0 between rest 0.65 and 0.55 micron.
+    rng = np.random.default_rng(4)
+    z, true = rng.uniform(0.05, 1.2, 4000), rng.normal(9.9, 0.6, 4000)
+    red = H.BANDS["lsst_y"].lam_um / (1 + z)
+    share = np.clip((red - 0.55) / 0.1, 0, 1)
+    names = np.where(share == 1, "flat", np.where(share == 0, "optical", "mixed"))
+    auto = H.same_footing(footing(z, red, true, prior=names, flat_share=share, family=np.where(share == 1, "continuity", np.where(share == 0, "delayed", "mixed"))))
+    flat = H.same_footing(footing(z, red, true, prior="flat", family="continuity"))
+    assert np.isfinite(auto["shift"]).all() and np.abs(auto["shift"]).max() < 0.05 and auto["ok"] and 0.2 < flat["shift_range"]
+    assert auto["table"].step_kept.iloc[-1] > flat["table"].step_kept.iloc[-1]
+
+
 def test_same_footing_takes_fits_and_says_what_it_leaves_out(lsst_galaxy):
     t, z, _ = lsst_galaxy
-    fits = [H.fit(t, z, z, **FAST), H.fit(t[t.band.isin(LSST)], z, z, **FAST), H.fit(t, z, z, family="delayed", **FAST), H.fit(t.iloc[:2], z, z, **FAST)]
+    fits = [H.fit(t, z, z, **FAST), H.fit(t[t.band.isin(LSST)], z, z, prior="flat", **FAST), H.fit(t, z, z, family="delayed", **FAST), H.fit(t.iloc[:2], z, z, **FAST)]
     out = H.same_footing([f for f in fits if "logm_p50" in f], z=[0.2, 0.7, 0.7], edges=[0.1, 0.5, 1.0])
     assert not out["ok"] and out["table"].n.tolist() == [1, 1] and np.isnan(out["shift"][2]) and "delayed" in out["notes"][0]
     assert out["shift"][0] == 0.0 or out["shift"][0] < 0.02 and out["shift"][1] > 0.1

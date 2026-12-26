@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
+import pandas as pd
 import pytest
 from scipy import stats
 
@@ -241,20 +242,21 @@ def test_what_the_model_lacks_is_refused():
             P.distance_templates(d["z"], bad)
 
 
-def test_processes_hold_everything():
+def test_processes_hold_everything(monkeypatch):
     """The sum over two processes, with a prior, fitted limits that differ between the supernovae, two surveys, templates and a second kind."""
     d = P.inputs(P.world(150, ("near", "deep"), seed=15))
     d["selection"] = {u: dict(q, m_lim=q["m_lim"] + 0.1 * np.sin(np.arange(300))) for u, q in d["selection"].items()}
     D, lay = model_of({**d, "p_ia": np.linspace(0.3, 1, 300), "templates": np.random.default_rng(1).normal(size=(300, 3, 2)) * 0.05}, prior=[0.02, 0.05], fit_errors="all",
                       fit_selection=("m_lim", "width"))
     t = P._start(D, lay, 0) + 0.5 * lay.table(2, D.hs)
-    workers = P._workers(D, lay, 2)
+    monkeypatch.setattr(P, "BLOCK", 100)
+    workers = P._workers({"all": D}, lay, 2)
     try:
-        a, b = P._evaluate(t, D, lay), P._evaluate(t, D, lay, workers=workers)
+        a, b = P._evaluate(t, D, lay), P._evaluate(t, D, lay, workers=(workers, "all"))
     finally:
         for q in workers:
             q.shutdown()
-    assert np.isclose(a[0], b[0], atol=1e-4) and np.allclose(a[1], b[1], atol=2e-3)           # the number of colour nodes follows the widest row of a piece
+    assert a[0] == b[0] and np.array_equal(a[1], b[1])            # the same pieces, added in the same order
 
 
 def test_large_samples_and_processes(monkeypatch):
@@ -267,9 +269,61 @@ def test_large_samples_and_processes(monkeypatch):
     evaluate, calls = P._evaluate, []
     monkeypatch.setattr(P, "_evaluate", lambda theta, D, *a, **k: calls.append(D.n) or evaluate(theta, D, *a, **k))
     part = P.fit(**d, other=True, fit_errors="c")
-    assert len(part["starts"]) == 2 and 600 <= min(calls) < 700 and calls.count(2500) < 110
+    assert len(part["starts"]) == 2 and 600 <= min(calls) < 700 and calls.count(2500) < 2 * len(part["names"]) + 12         # one Hessian and a few steps, not a search
     both = P.fit(**d, other=True, fit_errors="c", n_jobs=2)
     for f in (part, both):
         assert f["converged"] and np.isclose(f["nll"], want["nll"], atol=1e-3)
         assert all(abs(f["params"][k] - want["params"][k]) < 0.05 * want["err"][k] and np.isclose(f["err"][k], want["err"][k], rtol=0.02) for k in f["names"])
-    assert np.isclose(part["nll"], both["nll"], rtol=1e-12)
+    assert part["params"] == both["params"] and part["err"] == both["err"]
+
+
+def test_bootstrap_starts_from_a_newton_step(monkeypatch):
+    """A draw needs few evaluations, leaves out what it did not draw, ends where a search from the fit ends, and is the same in two processes."""
+    f = P.fit(**P.inputs(P.world(1000, "near", seed=9)), n_start=1)
+    evaluate, calls = P._evaluate, []
+    monkeypatch.setattr(P, "_evaluate", lambda theta, D, *a, **k: calls.append(D.n) or evaluate(theta, D, *a, **k))
+    b = P.bootstrap(f, n_boot=8, seed=1)
+    assert b["n_failed"] == 0 and sum(calls) < 4 * 8 * 1000
+    monkeypatch.undo()
+    pd.testing.assert_frame_equal(b["draws"], P.bootstrap(f, n_boot=8, seed=1, n_jobs=2)["draws"], check_exact=True)
+    D, lay, F = f["_data"], f["_layout"], f["_free"]
+    w = np.random.default_rng(1).multinomial(1000, np.ones(1000) / 1000).astype(float)
+    r = P._minimise(lambda u: P._project(P._evaluate(F.full(u), D, lay, w), F), f["_u"], *f["_range"], f["_scale"])
+    assert all(abs(b["draws"].iloc[0] - r.x) < 0.1 * np.array([f["err"][k] for k in f["names"]]))
+    with pytest.raises(ValueError, match="n_jobs"):
+        P.bootstrap(f, n_boot=2, n_jobs=0)
+
+
+def test_a_part_that_misleads_does_not_decide(monkeypatch):
+    """Almost no dust: the part of the sample leads to a flat place that is no minimum.  The fit then starts anew with all rows."""
+    d = P.inputs(P.world(900, "near", seed=4, lt0=np.log(0.005)))
+    want = P.fit(**d, n_start=1)
+    monkeypatch.setattr(P, "LARGE", 500)
+    monkeypatch.setattr(P, "N_START", 300)
+    finish, ok = P._finish, []
+    monkeypatch.setattr(P, "_finish", lambda *a: (lambda o: ok.append(o["converged"]) or o)(finish(*a)))
+    got = P.fit(**d, n_start=1)
+    assert ok[0] is False and ok[-1] is True and want["converged"] and got["converged"] and abs(got["nll"] - want["nll"]) < 0.01 and got["at_bound"] == want["at_bound"]
+
+
+@pytest.mark.parametrize("seed", [7, 11])
+def test_a_part_does_not_pick_the_lesser_of_two_solutions(monkeypatch, seed):
+    """Little dust: the likelihood has two maxima, and the part leads to the lower one, where the fit converges but leaves dust terms unmeasured."""
+    d = P.inputs(P.world(900, "near", seed=seed, lt0=np.log(0.012)))
+    want = P.fit(**d)
+    monkeypatch.setattr(P, "LARGE", 500)
+    monkeypatch.setattr(P, "N_START", 300)
+    got = P.fit(**d)
+    assert got["converged"] and got["nll"] < want["nll"] + 0.01
+
+
+def test_a_variant_from_a_fit_costs_less(monkeypatch):
+    """warm=f: the same answer as from the usual starts, in less than half the evaluations."""
+    d = P.inputs(P.world(1200, "near", seed=5, gamma=0.04, r=0.8))
+    f, evaluate, calls = P.fit(**d), P._evaluate, []
+    monkeypatch.setattr(P, "_evaluate", lambda *a, **k: calls.append(1) or evaluate(*a, **k))
+    cold = P.fit(**d, dust_shape=2)
+    n, _ = len(calls), calls.clear()
+    warm = P.fit(**d, dust_shape=2, warm=f)
+    assert len(calls) < 0.55 * n and warm["converged"] and abs(warm["nll"] - cold["nll"]) < 1e-4
+    assert all(abs(warm["params"][k] - cold["params"][k]) < 0.01 * cold["err"][k] and np.isclose(warm["err"][k], cold["err"][k], rtol=0.01) for k in cold["names"])

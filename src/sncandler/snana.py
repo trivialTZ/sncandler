@@ -25,7 +25,8 @@ Checked (docs/VALIDATION.md, 2026-12-17)
                 template's SIM_FUDGE_MAG_ERROR and SALT3 model errors, with no scatter in this sim)
 
 Conventions
-    ids are CID strings exactly as SNANA prints them ('2004ef', not 2004.0); a sim's CIDs are integers as text.
+    ids are CID strings exactly as SNANA prints them ('2004ef'); a sim's CIDs are integers as text.  A number is taken as its integer:
+    2004.0, what pandas makes of a CID column with an empty cell, is '2004'.
     FITRES 'SN:' rows shorter than VARNAMES are dropped by lightcurves.read_fitres; merge_fits counts them.
     M0DIF: MUDIF, MUDIFERR, MUREF in mag; bins as written (zHDMIN/zHDMAX, or zMIN/zMAX in old files).  MUDIF is the
     distance minus MUREF at the bin's own mean redshift, so two runs compare in MUDIF only with one reference cosmology.
@@ -48,6 +49,7 @@ import numpy as np
 import pandas as pd
 
 from .lightcurves import _open, read_fitres  # re-exported: one FITRES reader for the package
+from .samples import _text as _label         # an id as text: 2004.0, from a table with an empty cell, is '2004'
 
 GRACEFUL = ("ENDING PROGRAM GRACEFULLY", "Program stopping gracefully", "DONE with snlc_sim")      # snlc_fit twice, snlc_sim
 FATAL = ("FATAL ERROR ABORT", "ABORT program on Fatal Error")
@@ -198,7 +200,7 @@ def edit_namelist(text, overrides, drop_yaml=False, marker="[sncandler removed]"
 # ------------------------------------------------------------------ a fit in chunks
 def split_ids(ids, n_chunks):
     """Deal ids into n_chunks lists in stride (ids[k::n]): chunks then mix redshifts and seasons alike."""
-    ids = ["" if pd.isna(i) else str(i).strip() for i in ids]
+    ids = ["" if pd.isna(i) else _label(i) for i in ids]
     if len(set(ids)) != len(ids):
         d = pd.Series(ids)
         raise ValueError(f"duplicate ids would be fitted twice: {sorted(set(d[d.duplicated()]))[:10]}")
@@ -523,7 +525,7 @@ def merge_fits(plan, out=None, expect=None):
     s = pd.Series(got, dtype=object)
     dup = sorted(set(s[s.duplicated()]))
     checked = expect is not None or not n_unknown
-    exp = [str(i) for i in (ids if expect is None else expect)]
+    exp = [_label(i) for i in (ids if expect is None else expect)]
     n_exp = len(exp) + (0 if checked else n_unknown)
     missing = sorted(set(exp) - set(got))
     unexpected = sorted(set(got) - set(exp)) if checked else []
@@ -741,7 +743,7 @@ def _stats(d, ndec=None):
 
 def _ids(column):
     """Preserve printed identifiers. Absent keys must never form a match by becoming the string 'nan'."""
-    ids = column.astype(str).str.strip()
+    ids = column.astype(str).str.strip() if column.dtype.kind in "iu" else pd.Series([_label(v) for v in column], column.index, dtype=object)
     if column.isna().any() or (ids == "").any():
         raise ValueError(f"missing or empty {column.name} in the match keys")
     return ids
@@ -1183,15 +1185,20 @@ def read_sim_truth(path, prefix="SIM_"):
     return t[["CID"] + sim] if sim else t
 
 
-_HEAD_NAME = {"SIM_x1": "SIM_SALT2x1", "SIM_c": "SIM_SALT2c", "SIM_mB": "SIM_SALT2mB", "SIM_ZCMB": "SIM_REDSHIFT_CMB"}      # FITRES name: HEAD-file name
+_TRUTH_NAMES = (("SIM_x1", "SIM_SALT2x1"), ("SIM_c", "SIM_SALT2c"), ("SIM_mB", "SIM_SALT2mB"), ("SIM_ZCMB", "SIM_REDSHIFT_CMB"),      # FITRES, HEAD file
+                ("SIM_PKMJD", "SIM_PEAKMJD"))
+_NO_TRUTH = (-9., -99., -999., -9999.)               # SNANA's codes for a parameter that was not drawn for this event
 
 
 def truth_residuals(fitres, truth=None, pairs=(("x1", "SIM_x1"), ("c", "SIM_c"), ("mB", "SIM_mB"), ("PKMJD", "SIM_PEAKMJD"), ("zHD", "SIM_ZCMB"))):
     """Fitted minus true for each pair present.  Returns (rows, summary) with median, NMAD and, where an ERR column
-    exists, n_pull, mean and SD using finite residuals with finite, positive errors.  An explicit truth table (joined on
-    CID) supplies only the truth values, in place of embedded SIM_ columns. Its names may be those of a FITRES (SIM_x1)
-    or of HEAD files (SIM_SALT2x1). ValueError if a fitted CID has two truths.
-    rows.attrs: n_no_truth (fits without a truth row, left out with a warning) and pairs_skipped (fitted, no truth column).
+    exists, n_pull, mean, SD and NMAD of the pulls using finite residuals with finite, positive errors.  An explicit truth table (joined on
+    CID) supplies only the truth values, in place of embedded SIM_ columns. Its names may be those of a FITRES (SIM_x1, SIM_PKMJD)
+    or of HEAD files (SIM_SALT2x1, SIM_PEAKMJD). ValueError if a fitted CID has two truths.
+    A truth of -9, -99, -999 or -9999 is SNANA's code for a parameter that was not drawn, as x1 of a core-collapse supernova: nan here.
+    pull_nmad is the width without the few failed fits that can rule pull_sd (one among 3,300 can move it from 0.9 to 2.4).
+    rows.attrs: n_no_truth (fits without a truth row, left out with a warning), pairs_skipped (fitted, no truth column) and
+    n_placeholder ({fitted name: rows without a true value}).
     mB: SNANA's SIM_mB uses the same 10.635 - 2.5 log10(x0) convention as the fit only for SALT2/SALT3 sims.
     Host dust: SIM_c is the intrinsic colour and SIM_mB the brightness before dust.  In a simulation with SIM_AV > 0, as in the
     dust models behind the DES and Roman examples of SNANA, d_c and d_mB therefore hold the dust and not only the error of the
@@ -1214,8 +1221,8 @@ def truth_residuals(fitres, truth=None, pairs=(("x1", "SIM_x1"), ("c", "SIM_c"),
         t = t[t.CID.isin(tr.CID)].reset_index(drop=True)
         source = tr.set_index("CID").reindex(t.CID)
     rows, summ = pd.DataFrame({"CID": t.CID}), {}
-    pairs = [(f, s if s in source else _HEAD_NAME.get(s, s)) for f, s in pairs]
-    rows.attrs.update(n_no_truth=n_no, pairs_skipped=[f for f, s in pairs if f in t and s not in source])
+    pairs = [(f, next((n for names in _TRUTH_NAMES if s in names for n in (s, *names) if n in source), s)) for f, s in pairs]
+    rows.attrs.update(n_no_truth=n_no, n_placeholder={}, pairs_skipped=[f for f, s in pairs if f in t and s not in source])
     if {"SIM_AV", "SIM_RV"} <= set(source):
         av, rv = (source[c].to_numpy(float, na_value=np.nan) for c in ("SIM_AV", "SIM_RV"))
         dusty = (av > 0) & (rv > 0)
@@ -1227,7 +1234,11 @@ def truth_residuals(fitres, truth=None, pairs=(("x1", "SIM_x1"), ("c", "SIM_c"),
                               "SIM_c and SIM_mB are without it, so d_c and d_mB are not the errors of the fit alone")
     for f, s in pairs:
         if f in t and s in source:
-            d = t[f].to_numpy(float, na_value=np.nan) - source[s].to_numpy(float, na_value=np.nan)
+            true = source[s].to_numpy(float, na_value=np.nan)
+            code = np.isin(true, _NO_TRUTH)
+            if code.any():
+                rows.attrs["n_placeholder"][f] = int(code.sum())
+            d = t[f].to_numpy(float, na_value=np.nan) - np.where(code, np.nan, true)
             rows[f"d_{f}"] = d
             finite = np.isfinite(d)
             o = dict(n=int(finite.sum()), median=float(np.median(d[finite])) if finite.any() else np.nan, nmad=_nmad(d))
@@ -1236,6 +1247,6 @@ def truth_residuals(fitres, truth=None, pairs=(("x1", "SIM_x1"), ("c", "SIM_c"),
                 good = finite & np.isfinite(err) & (err > 0)
                 pull = d[good] / err[good]
                 o.update(n_pull=len(pull), pull_mean=float(pull.mean()) if len(pull) else np.nan,
-                         pull_sd=float(pull.std(ddof=1)) if len(pull) > 1 else np.nan)
+                         pull_sd=float(pull.std(ddof=1)) if len(pull) > 1 else np.nan, pull_nmad=_nmad(pull))
             summ[f] = o
     return rows, summ

@@ -35,6 +35,7 @@ From a table t of SALT fits (SNANA columns) with host masses:
     f["params"]["gamma"], f["err"]["gamma"]                           # grey step; > 0: hosts of class 1 are fainter
     popfit.decompose(f)["table"]                                      # width, intrinsic colour, dust, grey
     popfit.fit(**d, dust_shape=2)["params"]["gamma"]                  # the change is the systematic error from the dust shape
+    popfit.fit(**d, dust_shape=2, warm=f)                             # the same, starting from f: less than half the time
     popfit.fit(**d, fit_selection=("m_lim", "width"))                 # if the limit is only a guess
     popfit.fit(**d, p_ia=t.PROB_IA)                                   # types from a classifier;  other=True without one
     popfit.fit(**d, fit_errors="all")                                 # if the light-curve errors may be off by a factor
@@ -48,9 +49,10 @@ Likelihood: p(mB, x1, c | host, distance, errors) / P(selected | host, distance,
 is done in closed form, with functions that stay exact far in the tails.  The selected fraction is part of the likelihood, not a
 correction afterwards: closed form for a magnitude limit or a colour window alone, usually 24 x 5 nodes of quadrature for both.  A host
 class known with probability p_low, or a host value with an error, is averaged over in numerator and denominator.  So are the alternatives
-of alt=: several redshifts, several candidate hosts.  The gradient is analytic; 1,000 supernovae take 2 to 5 s of processor time (0.2 s without a
-magnitude limit), 2,000 about 6 s; with nine redshifts and one start 5,000 take 3 minutes, 20,000 ten.  100,000 take 7 minutes on one core and 80 s
-with n_jobs=8; with nine redshifts, other types and an error scale (1.4 million rows, 1 GB) 7 minutes with n_jobs=16.
+of alt=: several redshifts, several candidate hosts.  The gradient is analytic.  Processor time on one core of a laptop:
+1,000 supernovae 1 s (0.1 s without a magnitude limit), 20,000 7 s, 100,000 30 s; with nine redshifts each 5,000 take 30 s, 20,000 90 s, 100,000
+(1.4 million rows, 2.4 GB) 2 minutes with n_jobs=3.  Above 4,000 supernovae the starts are tried on 2,000 of them, and a few Newton-like steps with all of them follow.
+With little dust, or anything else that leaves a parameter weak or at its edge, every start is tried with all of them too: three to seven times as long.
 
 What the data cannot separate:
   * beta against R.  Colour noise and a narrow intrinsic colour (sc below the colour errors) leave beta free, and M with it.  Small
@@ -152,8 +154,10 @@ Limits:
 """
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 from copy import copy
-from functools import lru_cache
+from functools import lru_cache, partial
+from multiprocessing import get_context
 
 import numpy as np
 import pandas as pd
@@ -172,9 +176,9 @@ INPUTS = ("mB", "x1", "c", "cov", "mu", "sigma_mu", "host", "host_err", "p_low",
 OPTIONS = ("host_prior", "host_basis", "host_names", "other", "fit_errors", "template_prior", "template_names")          # what else a sample says about its model
 ALTERNATIVE = {"weight": (), "mu": (), "dy": (3,), "cov_add": (3, 3), "host": None, "host_err": None, "p_low": (), "z": ()}      # keys of alt= and their axes after (n, K)
 SIX = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))                    # order of the elements of a 3 x 3 covariance below
-BLOCK = 60000                                 # rows of the likelihood taken at a time: keeps the memory flat for large samples
+BLOCK = 6000                                  # rows of the likelihood taken at a time: keeps the memory flat, and is what a worker process takes
 TIGHT = 2.1                                   # an x1 window narrower than this (sd to either side) is integrated together with the colour window
-LARGE, N_START = 20000, 4000                  # with more rows than LARGE (and 2 N_START supernovae) the starts are tried on N_START supernovae
+LARGE, N_START = 4000, 2000                   # with more supernovae than LARGE the starts are tried on N_START of them
 
 # One row per local quantity: its value at host = 0, its slope with the host, and the word in depends= that frees the slope.
 # _BASE: lowest and highest value allowed, a typical error for 1,000 supernovae (it scales the search), and the error above which
@@ -201,10 +205,10 @@ PER_GROUP = ("M", "mx0", "mc0")               # what every survey has for itself
 # ------------------------------------------------------------------ functions that stay exact far in the tails
 def _log_mills(t):
     """ln[Phi(t) / phi(t)]."""
-    n = t < 0
-    out = np.empty_like(t)
-    out[n] = np.log(erfcx(-t[n] / np.sqrt(2))) + 0.5 * np.log(np.pi / 2)
-    out[~n] = log_ndtr(t[~n]) + 0.5 * t[~n] ** 2 + HALF_LOG_2PI
+    out = np.log(erfcx(np.maximum(-t, -20.0) / np.sqrt(2))) + 0.5 * np.log(np.pi / 2)
+    far = t > 20                                                  # erfcx overflows beyond 37
+    if far.any():
+        out[far] = log_ndtr(t[far]) + 0.5 * t[far] ** 2 + HALF_LOG_2PI
     return out
 
 
@@ -283,17 +287,26 @@ def _cut_normal_rule(n):
     return a, v, np.log(U[:, 0, :] ** 2)
 
 
+@lru_cache(maxsize=32)
+def _cut_normal_table(n):
+    """The cubic through every four neighbours of that grid: first a of the grid, last a, coefficients (interval, power, nodes and then log weights)."""
+    a, v, lw = _cut_normal_rule(n)
+    y = np.concatenate([v, lw], 1)
+    y0, y1, y2, y3 = y[:-3], y[1:-2], y[2:-1], y[3:]
+    return a[0], a[-1], np.stack([y0, (-11 * y0 + 18 * y1 - 9 * y2 + 2 * y3) / 6, (2 * y0 - 5 * y1 + 4 * y2 - y3) / 2, (-y0 + 3 * y1 - 3 * y2 + y3) / 6], 1)
+
+
 def _cut_normal(a, n):
     """Nodes and log weights of the rule above at any a (last axis: nodes)."""
-    g, v, lw = _cut_normal_rule(n)
-    b = np.clip(a, g[0], g[-1])
-    i = np.clip(((b - g[0]) / 0.25).astype(int) - 1, 0, len(g) - 4)
-    f = (b - g[i]) / 0.25
-    c = np.stack([-(f - 1) * (f - 2) * (f - 3) / 6, f * (f - 2) * (f - 3) / 2, -f * (f - 1) * (f - 3) / 2, f * (f - 1) * (f - 2) / 6], -1)
-    j = i[..., None] + np.arange(4)
-    s = np.einsum("...k,...kn->...n", c, v[j])
-    s = np.where((a < g[0])[..., None], s * (g[0] / np.minimum(a, g[0]))[..., None], s + np.maximum(a - g[-1], 0)[..., None])
-    return s, np.einsum("...k,...kn->...n", c, lw[j])
+    lo, hi, table = _cut_normal_table(n)
+    b = (np.clip(a, lo, hi) - lo) / 0.25
+    i = np.clip(b.astype(int) - 1, 0, len(table) - 1)
+    f = b - i
+    o = np.einsum("...k,...kn->...n", np.stack([np.ones_like(f), f, f * f, f * f * f], -1), table.take(i, 0))
+    s, lw = o[..., :n], o[..., n:]
+    if (a < lo).any() or (a > hi).any():
+        s = np.where((a < lo)[..., None], s * (lo / np.minimum(a, lo))[..., None], s + np.maximum(a - hi, 0)[..., None])
+    return s, lw
 
 
 # ------------------------------------------------------------------ density and selected fraction of one row
@@ -366,36 +379,52 @@ def _both(A, kc, w2, lo, hi, shape, m, V, R, tau, n_c=24, n_e=5):
     # Near an endpoint Gauss-Legendre node spacing scales as the span divided by n^2.
     span = np.max((b0 - a0) / t)
     x, w = _legendre(max(n_c, int(np.ceil(8 * np.sqrt(min(576., span))))))
-    c = a0[:, None] + (b0 - a0)[:, None] * (x + 1) / 2
-    b, z = V[2] / V[5], (c - m[2][:, None]) / t[:, None]
+    z = ((a0 - m[2])[:, None] + (b0 - a0)[:, None] * (x + 1) / 2) / t[:, None]
+    v, b = V[5], V[2] / V[5]
     S2 = w2 + V[0] - V[2] * b
     S = np.sqrt(S2)
     lam = shape / tau
     a = z - (t * lam)[:, None]
     # At fixed observed colour, a change t in E moves the argument of Phi by (b - R) t / S.
     # Resolve that transition for sharp limits and the s**(shape - 1) factor for gamma dust.
-    sharp = np.max(np.abs(R - b) * t / S)
-    n_e = max(n_e, int(np.ceil(min(32., shape + 4 * sharp))))
+    slope = (b - R) * t / S
+    n_e = max(n_e, int(np.ceil(min(32., shape + 4 * np.max(np.abs(slope))))))
     s, lw = _cut_normal(a, n_e)
     if shape > 1:
         lw = lw + (shape - 1) * np.log(s)
-    E = t[:, None, None] * s
-    d = (c - m[2][:, None])[..., None] - E
-    Q = ((A - m[0])[:, None, None] - kc[:, None, None] * c[..., None] - b[:, None, None] * d - R[:, None, None] * E) / S[:, None, None]
-    lq = log_ndtr(Q)
-    l = lw + lq + ((np.log((b0 - a0) / 2 * lam) + (shape - 1) * np.log(lam * t) - gammaln(shape))[:, None] - 0.5 * z ** 2 - HALF_LOG_2PI + _log_mills(a) + np.log(w))[..., None]
-    top = l.max((1, 2))
-    p = np.exp(l - top[:, None, None])
+    # The observed colour is mean + t z, the dust colour t s.  Phi(Q), Q = q + slope s, is the chance to pass the limit there.
+    q = ((A - m[0] - kc * m[2]) / S)[:, None] - ((kc + b) * t / S)[:, None] * z
+    Q = slope[:, None, None] * s
+    Q += q[..., None]
+    lw += ((np.log((b0 - a0) / 2 * lam) + (shape - 1) * np.log(lam * t) - gammaln(shape))[:, None] - 0.5 * z ** 2 - HALF_LOG_2PI + _log_mills(a) + np.log(w))[..., None]
+    top = lw.max((1, 2))
+    lw -= top[:, None, None]
+    p = np.exp(lw)
+    h = Q * Q
+    h *= -0.5
+    np.exp(h, out=h)
+    h *= p
+    h /= np.sqrt(2 * np.pi)
+    p *= ndtr(Q)
     tot = p.sum((1, 2))
-    p /= tot[:, None, None]
-    h = p * np.exp(-0.5 * Q * Q - HALF_LOG_2PI - lq)
-    r1, rE, rQ, rd = h.sum((1, 2)), (h * E).sum((1, 2)), (h * Q).sum((1, 2)), (h * d).sum((1, 2))
-    pd_ = p * d
-    d1, d2, e1 = pd_.sum((1, 2)), (pd_ * d).sum((1, 2)), (p * E).sum((1, 2))
-    z = np.zeros_like(t)
-    v = V[5]
-    return top + np.log(tot), np.array([-r1 / S, z, d1 / v + b * r1 / S, -0.5 * rQ / S2, z, b * rQ / S2 - rd / (v * S), z, z,
-                                        0.5 * (d2 / v - 1) / v + b * rd / (v * S) - 0.5 * b * b * rQ / S2, -rE / S, e1 * lam - shape])
+    far = ~(tot > 1e-250)                                         # far beyond the limit Phi leaves the range of the numbers: logarithms there
+    if far.any():
+        lq = log_ndtr(Q[far])
+        l = lw[far] + lq
+        more = l.max((1, 2))
+        p[far] = np.exp(l - more[:, None, None])
+        h[far] = p[far] * np.exp(-0.5 * Q[far] ** 2 - HALF_LOG_2PI - lq)
+        top[far] += more
+        tot[far] = p[far].sum((1, 2))
+    # Sums over s first, then over z.  d = t (z - s) is the intrinsic colour minus its mean.
+    p0, p1, p2, h0, h1 = p.sum(2), np.einsum("ijk,ijk->ij", p, s), np.einsum("ijk,ijk,ijk->i", p, s, s), h.sum(2), np.einsum("ijk,ijk->i", h, s)
+    over = lambda *o: np.einsum(",".join(["ij"] * len(o)) + "->i", *o) / tot                                                          # noqa: E731
+    r1, rz, rs, ps = over(h0), over(h0, z), h1 / tot, over(p1)
+    rE, rQ, rd = t * rs, over(h0, q) + slope * rs, t * (rz - rs)
+    d1, d2 = t * (over(p0, z) - ps), v * (over(p0, z, z) - 2 * over(p1, z) + p2 / tot)
+    o = np.zeros_like(t)
+    return top + np.log(tot), np.array([-r1 / S, o, d1 / v + b * r1 / S, -0.5 * rQ / S2, o, b * rQ / S2 - rd / (v * S), o, o,
+                                        0.5 * (d2 / v - 1) / v + b * rd / (v * S) - 0.5 * b * b * rQ / S2, -rE / S, t * ps * lam - shape])
 
 
 def _inside_width(inner, lo, hi, m, V, R, tau, n_x=10):
@@ -440,7 +469,7 @@ def _log_selected(D, m, V, R, lt, shape=1):
 
     def put(where, inner, add=False, back=False, x=False, **n):
         rows = np.flatnonzero(where)
-        block = 50 if x and inner is two else 600                 # the joint rule adds an axis of width nodes
+        block = (60 if x else 1200) if inner is two else 1200 if x else len(rows) or 1             # arrays that fit the cache: by the nodes of a row
         for q in range(0, len(rows), block):
             k = rows[q:q + block]
             a = m[:, k], V[:, k], R[k], tau[k]
@@ -933,7 +962,7 @@ class _Data:
         self.has_lim = k
 
     def large(self):
-        return self.N > LARGE and self.n > 2 * N_START
+        return self.n > LARGE
 
     def sum(self, a):
         """Sum over the rows of each supernova (last axis)."""
@@ -941,8 +970,9 @@ class _Data:
 
     def parts(self):
         """(slice of supernovae, the data of these) in pieces of about BLOCK rows."""
-        if self.N <= BLOCK:
-            return [(slice(None), self)]
+        return [(slice(None), self)] if self.N <= BLOCK else self.pieces()
+
+    def pieces(self):
         return self.split(np.searchsorted(self.start, np.arange(BLOCK, self.N, BLOCK)))
 
     def split(self, at):
@@ -1203,20 +1233,17 @@ def _limits(theta, D, lay):
 def _evaluate(theta, D, lay, w=None, scores=False, center=0.0, workers=None):
     """Negative log likelihood and gradient over all parameters.  With scores: ln L of each supernova, its gradient, its probability to be type Ia
     given the data, and the share of every row in its density.  w: weights of the supernovae.  center: of the template prior.
-    workers: processes that hold the pieces of D (_workers)."""
+    workers: processes that hold the pieces of D (_workers), and the name of D there.  Pieces and order of the sum are the same with and without them."""
     if workers is not None:
-        o = [q.result() for q in [p.submit(_in_worker, theta) for p in workers]]
-        f, g = sum(q[0] for q in o), sum(q[1] for q in o)
+        o = [q for k in [p.submit(_in_worker, theta, workers[1]) for p in workers[0]] for q in k.result()]
     else:
         if lay.fit_selection:
             D.limit(*_limits(theta, D, lay))
+        o = [(s, _evaluate_part(theta, d, lay)) for s, d in D.parts()]
         if scores:
-            o = [_evaluate_part(theta, d, lay) for _, d in D.parts()]
-            return o[0] if len(o) == 1 else tuple(np.concatenate(q, -1) for q in zip(*o))
-        f, g = 0.0, np.zeros(lay.K)
-        for s, d in D.parts():
-            ll, S = _evaluate_part(theta, d, lay)[:2]
-            f, g = (f - ll.sum(), g - S.sum(1)) if w is None else (f - ll @ w[s], g - S @ w[s])
+            return o[0][1] if len(o) == 1 else tuple(np.concatenate(q, -1) for q in zip(*(q[1] for q in o)))
+        o = [(ll.sum(), S.sum(1)) if w is None else (ll @ w[s], S @ w[s]) for s, (ll, S, *_) in o]
+    f, g = -sum(q[0] for q in o), -sum(q[1] for q in o)
     if lay.templates and lay.templates["prec"] is not None:
         d = theta[lay.i_t] - center
         p = lay.templates["prec"] @ d
@@ -1386,13 +1413,15 @@ def _start(D, lay, variant):
     return t
 
 
-def _information(fun, u, s):
-    """Hessian of the negative log likelihood from central differences of the analytic gradient (steps in units of s)."""
-    H = np.empty((len(u), len(u)))
+def _information(fun, u, s, g=None):
+    """Hessian of the negative log likelihood from central differences of the analytic gradient (steps in units of s).  With the gradient g at u:
+    from one small step to one side, half the time.  The errors then differ by 1e-4 of themselves; small samples keep the wider, central step, because
+    the number of quadrature nodes may change between two points."""
+    h, H = 0.02 if g is None else 0.0005, np.empty((len(u), len(u)))
     for i in range(len(u)):
         e = np.zeros(len(u))
-        e[i] = 0.02 * s[i]
-        H[i] = (fun(u + e)[1] - fun(u - e)[1]) / (0.04 * s[i])
+        e[i] = h * s[i]
+        H[i] = (fun(u + e)[1] - fun(u - e)[1]) / (2 * e[i]) if g is None else (fun(u + e)[1] - g) / e[i]
     return 0.5 * (H + H.T)
 
 
@@ -1442,7 +1471,8 @@ def fit(mB, x1, c, cov, mu=None, *, host=None, host_err=None, p_low=None, sigma_
     templates  (n, 3, J), or (n, K, 3, J) with one per alternative: shifts of the means of (mB - mu, x1, c) with free amplitudes t[name], the same for both
                kinds: distance_templates, or d(mB, x1, c)/d(zero point) of every band.  template_names: J names
     template_prior  J errors or their (J, J) covariance, mean zero: the calibration uncertainty.  The errors of all parameters then hold it
-    n_jobs     processes for the sum over supernovae.  Worth it above 20,000; a script needs the usual if __name__ == "__main__":
+    n_jobs     processes for the sum over supernovae, with the same result to the last digit.  They take a few seconds to start: worth it above some
+               100,000 rows (supernovae x alternatives x host nodes).  A script needs the usual if __name__ == "__main__":
     alt        what is not known about each supernova, as K alternatives: dict(weight (n, K), mu (n, K), dy (n, K, 3), cov_add (n, K, 3, 3),
                host (n, K) or (n, K, q), host_err, p_low (n, K), z (n, K)).  Only weight must be there; nan or 0 marks an empty slot.  weight is
                the probability of the alternative BEFORE the survey selects, any scale; dy is added to (mB, x1, c), cov_add to cov.  What alt
@@ -1461,7 +1491,8 @@ def fit(mB, x1, c, cov, mu=None, *, host=None, host_err=None, p_low=None, sigma_
                fitted, and the differences from it (for the width the ratios) stay
     cluster    name of the host galaxy, for errors that allow for two supernovae in one galaxy. Also used by bootstrap.
                Each row still contributes to the likelihood. Reconcile repeat observations of the same supernova before fitting.
-    n_start    number of starting points; warm: a fit, or a dict of parameters, to start from instead
+    n_start    number of starting points; warm: a fit, or a dict of parameters, to start from instead.  With warm=f the variants you quote beside f
+               (dust_shape=2, another m_lim, other errors) need less than half the time.  A new fit from its own starts is the better check for a second solution
 
     Returns a dict:
       params, err        value and error of every parameter, with sx, sc, tau0 and sigma_int in plain units.
@@ -1479,7 +1510,8 @@ def fit(mB, x1, c, cov, mu=None, *, host=None, host_err=None, p_low=None, sigma_
       alt_posterior      with alt: probability of every alternative given the light curve too, (n, K).  (alt_posterior * alt["z"]).sum(1) is the
                          mean redshift.  It describes the supernovae with the fitted model; it is no independent measurement
     The other keys (_data ...) carry what bootstrap, simulate, decompose and transfer need.
-    With more than 20,000 rows (supernovae x alternatives x host nodes) and 8,000 supernovae the starts are tried on 4,000 supernovae, and the best goes on with all.
+    With more than 4,000 supernovae the starts are tried on 2,000 of them, and the best goes on with all.  Where they disagree, or the fit leaves a parameter
+    weak or at its edge, every start is tried with all supernovae too: there a part can lead to the lesser of two solutions.
     """
     D = _Data(mB, x1, c, cov, mu, sigma_mu, host, host_err, p_low, groups, selection, host_prior, n_host, z=z, alt=alt, host_basis=host_basis, host_names=host_names,
               p_ia=p_ia, templates=templates)
@@ -1501,63 +1533,106 @@ def fit(mB, x1, c, cov, mu=None, *, host=None, host_err=None, p_low=None, sigma_
             shift = np.median(location[lay.base[0, D.gi] == k] if lay.kind[k][0] == "M" else location) - (lo[j] + hi[j]) / 2
             lo[j] += shift
             hi[j] += shift
-    if warm is not None:
-        warm = dict(zip(warm["names"], warm["_u"])) if "_u" in warm else warm
-    workers = _workers(D, lay, n_jobs)
-    fun = lambda u, D=D, workers=workers: _project(_evaluate(F.full(u), D, lay, workers=workers), F)                 # noqa: E731
+    close = None                                                  # (parameters, covariance expected there, how far it may be) to search from
+    if warm is not None and "_u" in warm:
+        if warm["converged"] and not warm["at_bound"] and warm["names"] == F.names:
+            close = warm["_u"], warm["cov"] * warm["n"] / D.n, 4.0
+        warm = dict(zip(warm["names"], warm["_u"]))
+    part, n_jobs = None, _jobs(n_jobs)
+    if warm is None and D.large():                                # a part of the sample for the starts
+        rng, k = np.random.default_rng(0), np.zeros(D.n, bool)
+        for j in range(len(D.groups)):
+            of = np.flatnonzero(D.gi == j)
+            k[rng.permutation(of)[:max(int(np.ceil(N_START * len(of) / D.n)), 100)]] = True
+        part = D.piece(k, k[D.obj], k[D.so])
+    data = {"all": D} | ({"part": part} if part else {})
+    workers = _workers(data, lay, n_jobs)
+    fun = lambda u, name="all": _project(_evaluate(F.full(u), data[name], lay, workers=workers and (workers, name)), F)               # noqa: E731
 
-    def search(D, workers, first, count):
+    def limits(u0):
+        return np.where(np.isfinite(lo), lo, u0 - 3.0), np.where(np.isfinite(hi), hi, u0 + 3.0)
+
+    def search(name, first, count, ftol=1e-10):
         best, tried = None, []
         for v in range(count):
-            u0 = _start(D, lay, v % 3)[F.index]
+            u0 = _start(data[name], lay, v % 3)[F.index]
             u0 = u0 if first is None else np.array([first.get(k, q) for k, q in zip(F.names, u0)])
-            a, b = np.where(np.isfinite(lo), lo, u0 - 3.0), np.where(np.isfinite(hi), hi, u0 + 3.0)
+            a, b = limits(u0)
             u0 = np.clip(u0, a + 1e-3 * s, b - 1e-3 * s)
             with np.errstate(all="ignore"):
-                r = _minimise(lambda u: fun(u, D, workers), u0, a, b, s)
+                r = _minimise(lambda u: fun(u, name), u0, a, b, s, ftol)
             tried.append(float(r.fun))
             if best is None or r.fun < best[0].fun:
                 best = r, a, b
         return best, tried
+    clear = lambda o: o["converged"] and agreed and not o["at_bound"] and not o["weak"]                               # noqa: E731
+    tried, done, agreed = [], [], True
     try:
-        if warm is None and D.large():                            # all starts on a part of the sample, then one search with all of it from the best
-            rng, k = np.random.default_rng(0), np.zeros(D.n, bool)
-            for j in range(len(D.groups)):
-                of = np.flatnonzero(D.gi == j)
-                k[rng.permutation(of)[:max(int(np.ceil(N_START * len(of) / D.n)), 100)]] = True
-            (r, _, _), tried = search(D.piece(k, k[D.obj], k[D.so]), None, None, n_start)
-            (r, a, b), _ = search(D, workers, dict(zip(F.names, r.x)), 1)
-        else:
-            (r, a, b), tried = search(D, workers, warm, 1 if warm is not None else n_start)
-        return _finish(r.x, r, tried, D, lay, F, fun, s, a, b, weak)
+        if part is not None:                                      # all starts on the part, then one search with all of the sample from the best
+            (r, _, _), tried = search("part", None, n_start, 1e-8)
+            share, best, agreed = part.n / D.n, r.x, max(tried) - min(tried) < 0.1
+            C, definite = _invert(_information(lambda u: fun(u, "part"), r.x, s, fun(r.x, "part")[1]) / share, s)
+            close = (r.x, C, 4 / np.sqrt(share)) if definite else None
+        if close is not None and not _near(close[0], *limits(close[0]), s).any():
+            a, b = limits(close[0])
+            r = _whitened(fun, close[0], fun(close[0])[1], close[1], a, b, s, gtol=0.002, reach=close[2])
+            if np.isfinite(r.fun) and np.abs(r.jac).max() < 0.1 and not _near(r.x, a, b, s).any():
+                done.append(_finish(r.x, r, tried or [float(r.fun)], D, lay, F, fun, s, a, b, weak))
+                if clear(done[0]):
+                    return done[0]
+        # Small samples, and data that leave a direction flat, a parameter unmeasured or at its edge, or two solutions.  A part may mislead then: every
+        # start with all rows after it, and the best of all.
+        routes = [(warm, 1)] if warm is not None else [(dict(zip(F.names, best)), 1), (None, n_start)] if part is not None else [(None, n_start)]
+        for first, count in routes:
+            if first is not None and part is not None and done and done[0]["converged"]:
+                continue                                          # that search has been made
+            (r, a, b), found = search("all", first, count)
+            done.append(_finish(r.x, r, tried if first is not None and part is not None else found, D, lay, F, fun, s, a, b, weak))
+            if clear(done[-1]):
+                return done[-1]
+        return min(done, key=lambda o: o["nll"] - 0.01 * o["converged"])
     finally:
         for q in workers or ():
             q.shutdown(cancel_futures=True)
 
 
-_HELD = {}                                    # in a worker process: its piece of the data
+_HELD = {}                                    # what a worker process keeps between two calls
 
 
-def _workers(D, lay, n_jobs):
-    """n_jobs processes, each with a piece of the data of about the same number of rows; None for one."""
-    if not isinstance(n_jobs, (int, np.integer)) or n_jobs < 1:
-        raise ValueError("n_jobs must be a positive integer")
+def _hold(**what):
+    _HELD.update(what)
+
+
+def _pool(n_workers, **what):
+    """n_workers processes that hold what."""
+    return ProcessPoolExecutor(n_workers, mp_context=get_context("spawn"), initializer=partial(_hold, **what))
+
+
+def _workers(data, lay, n_jobs):
+    """n_jobs processes, each with its share of the pieces of data, {name: _Data}; None for one."""
     if n_jobs == 1:
         return None
-    from concurrent.futures import ProcessPoolExecutor
-    from multiprocessing import get_context
     lay = copy(lay)
     lay.basis, lay.templates = None, lay.templates and dict(lay.templates, prec=None)            # the prior of the templates is added once, not by every piece
-    at = np.searchsorted(D.start, np.linspace(0, D.N, n_jobs + 1)[1:-1])
-    return [ProcessPoolExecutor(1, mp_context=get_context("spawn"), initializer=_hold, initargs=(d, lay)) for _, d in D.split(at)]
+    share = {k: np.array_split(np.arange(len(D.pieces())), n_jobs) for k, D in data.items()}
+    return [_pool(1, lay=lay, **{k: [D.pieces()[j][1] for j in share[k][i]] for k, D in data.items()}) for i in range(n_jobs)]
 
 
-def _hold(D, lay):
-    _HELD["piece"] = D, lay
+def _in_worker(theta, name):
+    lay, o = _HELD["lay"], []
+    for d in _HELD[name]:
+        if lay.fit_selection:
+            d.limit(*_limits(theta, d, lay))
+        with np.errstate(all="ignore"):
+            ll, S = _evaluate_part(theta, d, lay)[:2]
+        o.append((ll.sum(), S.sum(1)))
+    return o
 
 
-def _in_worker(theta):
-    return _evaluate(theta, *_HELD["piece"])
+def _jobs(n_jobs):
+    if not isinstance(n_jobs, (int, np.integer)) or n_jobs < 1:
+        raise ValueError("n_jobs must be a positive integer")
+    return int(n_jobs)
 
 
 def _project(e, F):
@@ -1567,11 +1642,32 @@ def _project(e, F):
     return f, F.T.T @ g
 
 
-def _minimise(fun, u0, a, b, s, maxiter=400):
+def _minimise(fun, u0, a, b, s, ftol=1e-10, maxiter=400):
     g = lambda z: (lambda f, d: (f, d * s))(*fun(u0 + s * z))     # noqa: E731
     r = minimize(g, np.zeros(len(u0)), jac=True, method="L-BFGS-B", bounds=list(zip((a - u0) / s, (b - u0) / s)),
-                 options=dict(maxiter=maxiter, maxcor=30, ftol=1e-10, gtol=1e-3))
+                 options=dict(maxiter=maxiter, maxcor=30, ftol=ftol, gtol=1e-3))
     r.x = np.clip(u0 + s * r.x, a, b)
+    return r
+
+
+def _near(u, a, b, s):
+    return (u - a < 0.02 * s) | (b - u < 0.02 * s)
+
+
+def _whitened(fun, u0, g0, C, a, b, s, gtol=0.02, reach=4.0):
+    """Minimum of fun, searched in units of the errors C expected there, so that few evaluations do.  It starts with a Newton step from u0, where the
+    gradient is g0, of at most reach errors.  r.x is the minimum inside a ... b, r.jac the gradient in those units."""
+    v, U = np.linalg.eigh(C / np.outer(s, s))
+    B = (U * np.sqrt(np.clip(v, 1e-8, 25.0))) * s[:, None]
+
+    def g(z):
+        u = np.clip(u0 + B @ z, a, b)
+        f, d = fun(u)
+        out = u0 + B @ z - u                                       # outside the allowed range the function rises again
+        return f + 0.5 * np.sum((out / s) ** 2), B.T @ (np.where(out != 0, 0, d) + out / s ** 2)
+    with np.errstate(all="ignore"):
+        r = minimize(g, np.clip(-B.T @ g0, -reach, reach), jac=True, method="BFGS", options=dict(gtol=gtol, maxiter=150))
+    r.x = np.clip(u0 + B @ r.x, a, b)
     return r
 
 
@@ -1581,8 +1677,8 @@ def _finish(u, r, tried, D, lay, F, fun, s, a, b, weak):
     second = np.array([lay.kind[i][0] in ("other.a", *("other." + k for k in OTHER)) for i in F.index])
     # A second kind with fewer members than parameters is not measured: its mean and widths are held where they are.
     empty = second & bool(lay.other and (1 - _evaluate(F.full(u), D, lay, scores=True)[2]).sum() < len(OTHER))
-    edge = lambda q: (q - a < 0.02 * s) | (b - q < 0.02 * s) | empty                                                  # noqa: E731
-    H = _information(fun, u, s)
+    edge = lambda q: _near(q, a, b, s) | empty                                                                        # noqa: E731
+    H = _information(fun, u, s, g if D.large() else None)
     ends = np.array([lay.kind[i][0] == "other.q" for i in F.index])                # where one kind of host holds no other types the slope of the share runs off
     empty = empty | ends & (np.diag(H) * s ** 2 < 0.01)
     moved = 0.0
@@ -1600,8 +1696,8 @@ def _finish(u, r, tried, D, lay, F, fun, s, a, b, weak):
             break
         moved += np.max(np.abs(np.clip(new, a, b) - u)[k] / np.sqrt(np.diag(C)))
         u, f, g = np.clip(new, a, b), f2, g2
-    if moved and (not D.large() or moved > 0.1 or (edge(u) == inside).any()):         # errors and bound flags belong to the polished fit; a large sample
-        H = _information(fun, u, s)                                                    # keeps the matrix after a step below a tenth of the errors
+    if moved > 0.01 or (edge(u) == inside).any():                 # errors and bound flags belong to the polished fit; a step below 0.01 errors leaves them
+        H = _information(fun, u, s, g if D.large() else None)
         inside = ~edge(u)
         k = np.flatnonzero(inside)
     C, definite = _invert(H[np.ix_(k, k)], s[k])
@@ -1764,14 +1860,29 @@ def _spread(fit, boot=None):
     return B @ (W * np.maximum(w, 1.0)) @ W.T @ B * np.outer(s, s)
 
 
-def bootstrap(fit, cluster=None, n_boot=100, seed=0):
+def _refit(held, draw):
+    """The parameters for one set of weights, or None."""
+    (D, lay, F, u0, C, a, b, s), (w, center, g) = held, draw
+    k = w > 0                                                     # a third of the supernovae is not in a draw
+    part, w = D.piece(k, k[D.obj], k[D.so]), w[k]
+    r = _whitened(lambda u: _project(_evaluate(F.full(u), part, lay, w, center=center), F), u0, g, C, a, b, s)
+    return r.x if np.isfinite(r.fun) and r.fun <= 1e19 and np.linalg.norm(r.jac) <= 0.5 else None
+
+
+def _refit_in_worker(draw):
+    return _refit(_HELD["fit"], draw)
+
+
+def bootstrap(fit, cluster=None, n_boot=100, seed=0, n_jobs=1):
     """Resample whole host galaxies and refit.  cluster: name of the host galaxy per supernova, as given to fit by default.
     Resampling is within each survey. Galaxies spanning several surveys are resampled together within that combination of surveys.
 
     Returns dict(draws (one row per refit), sd, err = 1.10 x the largest of sd, Hessian and sandwich error (the rule of
     standardize.se), n_failed, n_at_bound).  Refits that failed are counted, not hidden.  Pass the result as boot= to decompose
     and transfer.  Worth it when fit names a weak parameter, for small samples, and for galaxies with several supernovae.
-    About 0.3 s of processor time per draw for 1,000 supernovae.
+    n_jobs: processes, each with draws of its own; the draws are the same.  A script needs the usual if __name__ == "__main__":
+    A draw starts from a Newton step and needs about three evaluations of the likelihood: 0.05 s for 1,000 supernovae, 0.4 s for 20,000, ten times
+    that with nine redshifts each.
     """
     D, lay, F, (a, b) = fit["_data"], fit["_layout"], fit["_free"], fit["_range"]
     ci = D.cluster if cluster is None else _clusters(cluster, D.n)
@@ -1787,31 +1898,29 @@ def bootstrap(fit, cluster=None, n_boot=100, seed=0):
         raise ValueError("cannot resample hosts: each survey or combination of surveys has only one host")
     s, u0 = fit["_scale"], fit["_u"]
     lost = np.array([k in fit["at_bound"] for k in fit["names"]])
-    v, U = np.linalg.eigh(fit["cov"] / np.outer(s, s) + np.diag(lost.astype(float)))
-    B = (U * np.sqrt(np.clip(v, 1e-4, 25.0))) * s[:, None]        # search in units of the errors of the fit
-    rows, failed, edge = [], 0, 0
-    for _ in range(n_boot):
-        m = np.zeros(len(memberships))
-        for q in strata:
-            m[q] = rng.multinomial(len(q), np.ones(len(q)) / len(q))
-        w = m[ci]
-        center = 0.0                                               # the prior of the templates is a measurement too: draw it anew
-        if lay.templates and lay.templates["prec"] is not None:
-            center = rng.multivariate_normal(np.zeros(len(lay.i_t)), np.linalg.inv(lay.templates["prec"]))
+    C, theta, n_jobs = fit["cov"] + np.diag(np.where(lost, s ** 2, 0.0)), F.full(u0), _jobs(n_jobs)
+    S = _evaluate(theta, D, lay, scores=True)[1]                  # one gradient per supernova: from it a Newton step, where every draw starts
 
-        def fun(z):
-            u = np.clip(u0 + B @ z, a, b)
-            f, g = _project(_evaluate(F.full(u), D, lay, w, center=center), F)
-            out = u0 + B @ z - u                                   # outside the allowed range the function rises again
-            return f + 0.5 * np.sum((out / s) ** 2), B.T @ (np.where(out != 0, 0, g) + out / s ** 2)
-        with np.errstate(all="ignore"):
-            r = minimize(fun, np.zeros(len(u0)), jac=True, method="BFGS", options=dict(gtol=0.02, maxiter=150))
-        u = np.clip(u0 + B @ r.x, a, b)
-        if not np.isfinite(r.fun) or r.fun > 1e19 or np.linalg.norm(r.jac) > 0.5:
-            failed += 1
-            continue
-        edge += bool(((u - a < 0.02 * s) | (b - u < 0.02 * s)).any())
-        rows.append(u)
+    def draws():
+        for _ in range(n_boot):
+            m = np.zeros(len(memberships))
+            for q in strata:
+                m[q] = rng.multinomial(len(q), np.ones(len(q)) / len(q))
+            w = m[ci]
+            center, g = 0.0, -S @ w
+            if lay.templates and lay.templates["prec"] is not None:       # the prior of the templates is a measurement too: draw it anew
+                center = rng.multivariate_normal(np.zeros(len(lay.i_t)), np.linalg.inv(lay.templates["prec"]))
+                g[lay.i_t] += lay.templates["prec"] @ (theta[lay.i_t] - center)
+            yield w, center, np.where(lost, 0.0, F.T.T @ g)
+    if n_jobs == 1:
+        done = [_refit((D, lay, F, u0, C, a, b, s), q) for q in draws()]
+    else:
+        small = copy(lay)
+        small.basis = None
+        with _pool(n_jobs, fit=(D.split([])[0][1], small, F, u0, C, a, b, s)) as pool:
+            done = list(pool.map(_refit_in_worker, draws()))
+    rows = [u for u in done if u is not None]
+    failed, edge = n_boot - len(rows), sum(bool(_near(u, a, b, s).any()) for u in rows)
     t = pd.DataFrame(np.array(rows).reshape(-1, len(u0)), columns=fit["names"])
     sd = t.std(ddof=1)
     top = {n: np.nan if n in fit["at_bound"] else max(sd[n], fit["err_hessian"][n], fit["err_sandwich"][n]) for n in fit["names"]}

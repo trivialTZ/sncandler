@@ -58,6 +58,7 @@ BOUNDS = [(-25., -15.), (-1., 1.), (0., 8.), (-1., 1.), (np.log(1e-4), np.log(1.
 BOUND_RHO = (-3., 3.)
 BIG = 1e30
 EIG_TOL = 1e-4          # room for rounding; the 15 impossible rows of Pantheon+ (4 with no correlation above 1) lie below -1e-3
+_TRI = np.array([[0, 1, 2], [1, 3, 4], [2, 4, 5]])          # where element (a, b) stands in the list 11 12 13 22 23 33
 PAIRS = ((0, 3), (5, 6), (8, 9))          # (value at L = 0, change with L) for brightness, width, colour
 
 
@@ -271,9 +272,10 @@ def nll_grad(theta, D, rho_free=False, want_grad=True):
         raise ValueError('a free correlation of x1 and c is not implemented together with cuts in both')
     nll += sum(float(q.logP.sum()) for q in cuts)
     if len(D.surveys) > 1:                                                           # integrate over the means of each survey
-        sv, w = np.unique(D.sv, return_inverse=True)[1], np.exp(D.logw)
-        Vi = np.array([[c11, c12, c13], [c12, c22, c23], [c13, c23, c33]]) / det     # (3, 3, n, K)
-        Ji = np.einsum('abik,ik->iab', Vi, w)
+        there, w = np.bincount(D.sv) > 0, np.exp(D.logw)                             # a resampled set may lack a survey
+        sv = (np.cumsum(there) - 1)[D.sv]
+        Vi = [q / det for q in (c11, c12, c13, c22, c23, c33)]                       # upper triangles of the inverse covariances: _TRI
+        J = np.array([np.bincount(sv, (q * w).sum(1)) for q in Vi])
         if cuts:
             Si = np.array([[a33, -a23], [-a23, a22]])[..., 0] / (a22 * a33 - a23 ** 2)[:, 0]          # inverse covariance of (x1, c)
             root = np.ones((2, D.n))
@@ -282,9 +284,9 @@ def nll_grad(theta, D, rho_free=False, want_grad=True):
                 q.each = 1 / np.bincount(sv, 1 + q.K)
                 nll += float(np.sum(np.log(q.each * np.bincount(sv))))
             root = root[:, None] * root
-            Ji[:, 1:, 1:] += np.moveaxis(Si * (root - 1), 2, 0)                      # stays positive definite whatever the cuts are
-        J = np.zeros((sv.max() + 1, 3, 3))
-        np.add.at(J, sv, Ji)
+            more = Si * (root - 1)                                                   # J stays positive definite whatever the cuts are
+            J[3:] += [np.bincount(sv, q) for q in (more[0, 0], more[0, 1], more[1, 1])]
+        J = np.moveaxis(J[_TRI], 2, 0)
         logdet = np.linalg.slogdet(J)[1]
         nll += .5 * float(logdet.sum())
     if not want_grad:
@@ -302,10 +304,12 @@ def nll_grad(theta, D, rho_free=False, want_grad=True):
     W[1, 2] = W[2, 1] = wsum(c23, u2, u3)
     W[2, 2] = wsum(c33, u3, u3)
     if len(D.surveys) > 1:
-        Jinv = np.linalg.inv(J)[sv]
-        W -= np.einsum('abik,ibc,cdik,ik->ad', Vi, Jinv, Vi, w, optimize=True)
+        Jinv = np.moveaxis(np.linalg.inv(J), 0, 2)[:, :, sv]
+        for a in range(3):                                                           # sum over rows and states of w V^-1 J^-1 V^-1
+            ViJ = [w * sum(Vi[_TRI[a, b]] * Jinv[b, c, :, None] for b in range(3)) for c in range(3)]
+            W[a] -= [sum(np.vdot(ViJ[c], Vi[_TRI[c, d]]) for c in range(3)) for d in range(3)]
         if cuts:
-            part = np.moveaxis(Jinv[:, 1:, 1:], 0, 2)
+            part = Jinv[1:, 1:]
             W[1:, 1:] -= np.einsum('abi,bci,cdi->ad', Si, part * (root - 1), Si)
             half = .5 * (part * Si * root).sum(1)
 

@@ -66,7 +66,7 @@ class Rules:
     zphot_pad: float = 0.05
     z_unknown: float | tuple = 0.1      # p_none of a transient without a redshift: the one assumed, or a tuple drawn from the survey's own
                                         # distribution.  0.1 suits nearby searches; a deep survey must give its own, or p_none is too small
-    deep_unseen: bool = False           # p_none from unseen_share (light of REAL galaxies) instead of unseen_prior, which is 3 to 4 times too small beyond z = .3
+    deep_unseen: bool = True            # p_none from unseen_share (the light of REAL galaxies); False: from unseen_prior, 3 to 4 times too small beyond z = .5
     open_share: float = 0.2             # a live runner-up with this share of local light caps the score
     cap: float = 7.5
     firm: float = 8.0
@@ -220,7 +220,7 @@ def candidates_from_profiles(t: pd.DataFrame, zeropoint, *, catalog, depth_r=np.
                inside the profile), zphot_lo, zphot_hi (95 %), zphot, zspec, flux_g, flux_z, source_id (integers, or strings of digits only).
     zeropoint  AB magnitude of flux 1: 31.4 for nJy, 22.5 for nanomaggies.  One band for all rows, r if there is one, corrected for
                Milky Way dust.
-    depth_r    5 sigma AB depth for a small galaxy in that band; without it 23.5 is assumed and p_none is too large for a deep survey.
+    depth_r    5 sigma AB depth for a small galaxy in r (for a depth in H add 1); without it 23.5 is assumed and p_none is too large for a deep survey.
 
     Read the descriptions of the shape columns first.  Some releases store radii that must be multiplied by a constant, radii in
     pixels, or angles from east.  Sizes below 0.5" are set to 0.5", as for Legacy Surveys; a smaller limit found fewer hosts even with
@@ -244,7 +244,9 @@ def candidates_from_profiles(t: pd.DataFrame, zeropoint, *, catalog, depth_r=np.
     for k in ("zphot_lo", "zphot_hi", "zphot", "zspec", "blend"):
         if k in t:
             o[k] = floats(t[k])
-    o["zspec"] = o.zspec.where(o.zspec > 0)
+    o["zspec"] = o.zspec.where((o.zspec > 0) & (o.zspec < Z_MAX))
+    failed = (o[["zphot", "zphot_lo", "zphot_hi"]] >= Z_MAX).any(axis=1)          # 99: no photo-z, not one that excludes every transient
+    o.loc[failed, ["zphot", "zphot_lo", "zphot_hi"]] = np.nan
     o["zspec_src"] = np.where(o.zspec > 0, catalog, "")
     if "is_star" in t:
         o["is_star"] = positive_flag(t.is_star).to_numpy()
@@ -472,7 +474,7 @@ class SpecZ:
         # a blank or a sentinel such as -99 is no redshift: it must not disagree with the transient, nor hide a good spectrum
         cols = ["ra", "dec", "z"]
         num = table[cols].apply(pd.to_numeric, errors="coerce").to_numpy(float, na_value=np.nan)
-        keep = np.isfinite(num).all(axis=1) & (np.abs(num[:, 1]) <= 90.) & (num[:, 2] > Z_MIN)
+        keep = np.isfinite(num[:, 0]) & (np.abs(num[:, 1]) <= 90.) & _is_z(num[:, 2])
         t = table[keep].reset_index(drop=True).copy()
         t[cols] = num[keep]       # retain the conversion for saved text tables, including discordance checks
         t["rank"] = pd.to_numeric(t["rank"], errors="coerce").astype(float).fillna(np.inf) if "rank" in t else 2
@@ -527,6 +529,7 @@ class SpecZ:
         if self.tree is not None:
             radius = max(5., rules.spec_arcsec)
             idx = self.tree.query_ball_point(sky.unit_vectors(g.ra, g.dec)[0], sky.chord(radius))
+        if self.tree is not None and idx:
             t = self.t.iloc[idx]
             sep = sky.separation(g.ra, g.dec, t.ra.to_numpy(), t.dec.to_numpy())
             t = t.assign(offset_arcsec=sep).sort_values("offset_arcsec")
@@ -577,10 +580,18 @@ def _position(ra, dec):
     return ra, dec
 
 
+Z_MAX = 20.0        # 99, 999 and 9999 stand for a missing or failed redshift in many tables
+
+
+def _is_z(z):
+    """Where an array holds a redshift, and neither nan nor a sentinel (see known_z)."""
+    return np.isfinite(z) & (z > Z_MIN) & (z < Z_MAX)
+
+
 def known_z(z):
-    """z as a float; nan for None, nan or a sentinel such as -9 or -99 (at or below Z_MIN)."""
+    """z as a float; nan for None, nan or a sentinel such as -9, -99 (at or below Z_MIN) or 99 (at or above Z_MAX)."""
     z = float(z) if z is not None and z is not pd.NA else np.nan
-    return z if np.isfinite(z) and z > Z_MIN else np.nan
+    return z if np.isfinite(z) and Z_MIN < z < Z_MAX else np.nan
 
 
 def is_nearby(z, rules=NEARBY, z_err=np.nan):
@@ -598,7 +609,7 @@ def lowest_z(z, z_err=np.nan):
 
 
 def _z_sigma(z_err):
-    return float(z_err) if z_err is not None and z_err is not pd.NA and np.isfinite(z_err) and z_err > 0 else 0.005
+    return float(z_err) if z_err is not None and z_err is not pd.NA and 0 < z_err < Z_MAX else 0.005
 
 
 def z_tolerance(z_err=np.nan, rules=RULES):
@@ -701,6 +712,19 @@ def logm_proxy(g: Galaxy, z):
     return float(-0.306 + 1.097 * (-2.5 * np.log10(g.flux_g / g.flux_r)) - 0.15 - 0.4 * (m_r - 4.67))
 
 
+class _Columns(dict):
+    """The columns of a table as arrays, each read once: a decision looks at some of them twenty times, and pandas takes longer to hand
+    them over than numpy to use them."""
+
+    def __init__(self, table):
+        super().__init__()
+        self.table = table
+
+    def __missing__(self, k):
+        self[k] = v = self.table[k].to_numpy()
+        return v
+
+
 class _Scene:
     """Catalogue rows around one transient, plus the lookups the rule needs."""
 
@@ -708,6 +732,7 @@ class _Scene:
         self.ra, self.dec, self.z, self.z_err, self.tol, self.rules = ra, dec, z, z_err, z_tolerance(z_err, rules), rules
         kept = [c[_valid_positions(c) & ~c.is_star.astype(bool)].reset_index(drop=True) for c in cands if c is not None and len(c)]
         self.cands = [c for c in kept if len(c)]
+        self.cols = [_Columns(c) for c in self.cands]                       # in the order of cands
         self.primary = self.cands[0] if self.cands and bool(self.cands[0].has_profile.any()) else None
         self.specz, self.counts = specz or SpecZ(), counts
 
@@ -719,16 +744,15 @@ class _Scene:
         g.a, g.q, g.pa, g.has_profile = 0.5, 1.0, 0.0, False
         g.blend = g.voter_zspec = np.nan
         cat_z, cat_src = np.nan, ""
-        for c in self.cands:
-            s = sky.separation(ra, dec, c.ra.to_numpy(), c.dec.to_numpy())
+        for c, t in zip(self.cands, self.cols):
+            s = sky.separation(ra, dec, t["ra"], t["dec"])
             j = int(np.argmin(s))
             if s[j] <= self.rules.counterpart_arcsec:
-                r = c.iloc[j]
-                g.ra, g.dec, g.catalog, g.source_id, g.type = float(r.ra), float(r.dec), r.catalog, r.source_id, str(r["type"])
+                g.ra, g.dec, g.catalog, g.source_id, g.type = float(t["ra"][j]), float(t["dec"][j]), t["catalog"][j], c.source_id.iat[j], str(t["type"][j])
                 for k in ("r_half", "a", "q", "pa", "sersic", "flux_g", "flux_r", "flux_z", "zphot", "zphot_lo", "zphot_hi"):
-                    setattr(g, k, float(r[k]))
-                g.has_profile, cat_z, cat_src = bool(r.has_profile), known_z(r.zspec), str(r.zspec_src)
-                g.blend = float(r.get("blend", np.nan))
+                    setattr(g, k, float(t[k][j]))
+                g.has_profile, cat_z, cat_src = bool(t["has_profile"][j]), known_z(t["zspec"][j]), str(t["zspec_src"][j])
+                g.blend = float(t["blend"][j]) if "blend" in c else np.nan
                 break
         # The vote cluster can be much larger than a fibre match. Always use the
         # final image position, including after a knot is folded into its parent.
@@ -877,13 +901,15 @@ class _Scene:
         d = self.primary
         if d is None or not g.has_profile or not (np.isfinite(g.flux_r) and g.flux_r > 0):
             return []
-        s = sky.separation(g.ra, g.dec, d.ra.to_numpy(), d.dec.to_numpy())
-        q = d[(s <= 60) & (s > 0.5) & (d["type"] != "PSF").to_numpy()]
-        if not len(q):
+        t = self.cols[0]
+        f = t["flux_r"].astype(float)
+        i = np.flatnonzero((f >= self.rules.frag_ratio * g.flux_r) & (t["type"] != "PSF"))
+        if not len(i):
             return []
-        f = q.flux_r.to_numpy(float)
-        ok = np.flatnonzero((f >= self.rules.frag_ratio * g.flux_r) & (self._inside(g.ra, g.dec, q) <= self.rules.frag_dlr))
-        return [(float(q.ra.iat[i]), float(q.dec.iat[i]), str(q["type"].iat[i])) for i in ok[np.argsort(-f[ok])]]
+        dx, dy = sky.offsets(g.ra, g.dec, t["ra"][i], t["dec"][i])
+        s = np.hypot(dx, dy)
+        i = i[(s <= 60) & (s > 0.5) & (sky.ellipse_radius(dx, dy, t["a"][i], t["q"][i], t["pa"][i]) <= self.rules.frag_dlr)]
+        return [(float(t["ra"][j]), float(t["dec"][j]), str(t["type"][j])) for j in i[np.argsort(-f[i])]]
 
     def parent_allowed(self, g, votes):
         """The brightest parent whose spectrum contradicts neither the transient nor g."""
@@ -905,16 +931,22 @@ class _Scene:
         if (not self.cands or not (g.has_profile or g.catalog == "PS1") or g.type == "PSF" or g.independent_z_state != "none"
                 or not np.isfinite(g.flux_r) or g.flux_r <= 0):
             return None
-        d = self.cands[0]
-        if d.catalog.iloc[0] != g.catalog:
+        d, t = self.cands[0], self.cols[0]
+        if t["catalog"][0] != g.catalog:
             return None
-        sep = sky.separation(g.ra, g.dec, d.ra.to_numpy(), d.dec.to_numpy())
+        sep = sky.separation(g.ra, g.dec, t["ra"], t["dec"])
         nearby = (sep > rules.counterpart_arcsec) & (sep <= rules.cluster_arcsec)
         if not nearby.any():
             return None
+        # Every test below needs a blended g or some redshift near it: without either no neighbour has to be looked up.
+        if not (g.blend > rules.blend_limit or np.isfinite(t["zspec"][nearby].astype(float)).any() or any(np.isfinite(known_z(v.zspec)) for v in votes)
+                or self.specz.tree is not None and self.specz.tree.query_ball_point(
+                    sky.unit_vectors(g.ra, g.dec)[0], sky.chord(rules.cluster_arcsec + rules.spec_arcsec))):
+            return None
         candidates = []
+        d = d[nearby]
         resolved = d.type.isin(["REX", "EXP", "DEV", "SER", "PS1"]) & (d.r_half > 0) & (d.flux_r > 0) & np.isfinite(d.flux_r)
-        for r in d[nearby & resolved].itertuples():
+        for r in d[resolved].itertuples():
             alt = self.galaxy(r.ra, r.dec, n=0, votes=votes)
             if alt.independent_z_state in ("inconsistent", "ambiguous") or alt.zphot_excludes:
                 continue
@@ -959,18 +991,19 @@ class _Scene:
         For it a source as faint that its neighbours outshine (`blend`) is a piece too, and so is any fainter source inside the D25 ellipse of
         a nearby galaxy (x_d25 given), but never one whose spectrum differs from g's; point sources do not count.  PS1, NSC and 2MASS cut a
         galaxy into parts of similar brightness: there only a source brighter than g and outside that ellipse counts."""
-        d = self.primary if self.primary is not None else (self.cands[0] if self.cands else None)
-        if d is None or not len(d):
+        if not self.cands:                 # the first table, which is also self.primary where that is set
             return np.nan, 0, np.nan, np.nan, []
-        dx, dy = sky.offsets(ra, dec, d.ra.to_numpy(float), d.dec.to_numpy(float))
+        d, t = self.cands[0], self.cols[0]
+        dx, dy = sky.offsets(ra, dec, t["ra"], t["dec"])
         sep = np.hypot(dx, dy)
-        dd = sky.ellipse_radius(dx, dy, d.a.to_numpy(float), d.q.to_numpy(float), d.pa.to_numpy(float))
-        other = sky.separation(g.ra, g.dec, d.ra.to_numpy(float), d.dec.to_numpy(float)) > self.rules.counterpart_arcsec
+        dd = sky.ellipse_radius(dx, dy, t["a"], t["q"], t["pa"])
+        other = sky.separation(g.ra, g.dec, t["ra"], t["dec"]) > self.rules.counterpart_arcsec
         other &= in_circle(sep, dd, z, self.rules)
-        f, small, within = d.flux_r.fillna(0).to_numpy(float), np.zeros(len(d), bool), np.zeros(len(d), bool)
+        f, small, within = t["flux_r"].astype(float), np.zeros(len(d), bool), np.zeros(len(d), bool)
+        f[np.isnan(f)] = 0.0
         if g.matched and np.isfinite(g.flux_r) and g.flux_r > 0:
             small = f * self.rules.frag_ratio <= g.flux_r
-            within = sky.ellipse_radius(*sky.offsets(d.ra.to_numpy(float), d.dec.to_numpy(float), g.ra, g.dec), g.a, g.q, g.pa) <= self.rules.frag_dlr
+            within = sky.ellipse_radius(*sky.offsets(t["ra"], t["dec"], g.ra, g.dec), g.a, g.q, g.pa) <= self.rules.frag_dlr
         depth = float(np.nanmedian(d.depth_r.to_numpy(float))) if "depth_r" in d and d.depth_r.notna().any() else np.nan
         apart = other & ~(small & within)
         out = float(dd[apart].min()) if apart.any() else np.inf, int((sep <= 60).sum()), depth
@@ -978,10 +1011,10 @@ class _Scene:
         if not own > 0:
             return *out, np.nan, []
         if "blend" in d:
-            within |= d.blend.to_numpy(float) > self.rules.blend_limit
-        light = np.where(other & (d["type"] != "PSF").to_numpy(), np.nan_to_num(_source_light(d, dd)), 0.0)
+            within |= t["blend"].astype(float) > self.rules.blend_limit
+        light = np.where(other & (t["type"] != "PSF"), np.nan_to_num(_source_light(t, dd)), 0.0)
         for i in np.flatnonzero(light > 1e-3 * own):
-            o = self.galaxy(d.ra.iat[i], d.dec.iat[i], n=0)
+            o = self.galaxy(t["ra"][i], t["dec"][i], n=0)
             inside = np.isfinite(x_d25) and g.in_isophote(o.ra, o.dec)
             if g.has_profile:
                 piece = (small[i] and within[i] or inside and f[i] < g.flux_r) and not self._separate(o, g)
@@ -999,9 +1032,9 @@ class _Scene:
             return np.nan
         n = 0
         if self.primary is not None:
-            d = self.primary
-            near = sky.separation(self.ra, self.dec, d.ra.to_numpy(), d.dec.to_numpy()) <= 60
-            n = max(int((d.flux_r.to_numpy(float)[near & (d["type"] != "PSF").to_numpy()] >= 0.999 * g.flux_r).sum()) - 1, 0)
+            t = self.cols[0]
+            near = sky.separation(self.ra, self.dec, t["ra"], t["dec"]) <= 60
+            n = max(int((t["flux_r"].astype(float)[near & (t["type"] != "PSF")] >= 0.999 * g.flux_r).sum()) - 1, 0)
         sigma = (n + 0.5) / (np.pi * 60.0 ** 2)
         if self.counts is not None:
             sigma = 0.5 * (sigma + float(np.interp(22.5 - 2.5 * np.log10(g.flux_r), *self.counts)))
@@ -1554,6 +1587,7 @@ _LOGM = np.linspace(4.0, 12.5, 341)
 def unseen_prior(z, depth_r=23.5):
     """Share of type Ia supernovae at heliocentric z whose host is fainter than depth_r (r, AB, 5 sigma): absent from every catalogue.
 
+    Used with Rules(deep_unseen=False) only: beyond z = .5 it is 3 to 4 times too small (see unseen_share).
     An assumption, not a measurement: rate per galaxy A M + B SFR (Sullivan et al. 2006: 5.3e-14, 3.9e-4), galaxies from the Baldry
     et al. 2012 mass function, SFR on the Speagle et al. 2014 main sequence above 1e9 solar masses and at constant specific SFR below,
     the r mass-to-light ratio of a dwarf (log M/L = -0.2) and K = -2.5 log10(1 + z).  This puts 2.4 % of supernovae in hosts below
@@ -1581,37 +1615,57 @@ def unseen_logm(z, depth_r=23.5):
     heavier than 10^10.  Below z = .22 the table is moved by the distance modulus.  (nan, nan) without a redshift; without a depth 23.5.
     Share below 10^10 among the hidden hosts of 60,000 SYNTHETIC supernovae in REAL deep-field galaxies with a named host missing: .51 (true) and .51
     (this) at depth 23.5, .53 and .56 at 25.4, .45 and .65 at 26.6, .69 and .72 in a Roman-like survey."""
-    if not np.isfinite(known_z(z)):
-        return np.nan, np.nan
-    w, _ = _hidden_rate(z, depth_r)
-    mean = np.sum(w * _LOGM) / np.sum(w)
-    return float(mean), float(np.sqrt(np.sum(w * (_LOGM - mean) ** 2) / np.sum(w)))
+    mean, sd = _unseen_logm([known_z(z)], [np.nan if depth_r is None else depth_r])[0]
+    return float(mean), float(sd)
+
+
+def _unseen_logm(z, depth_r):
+    """unseen_logm of many hosts, (n, 2)."""
+    z, depth_r = floats(z), floats(depth_r)
+    out = np.full((len(z), 2), np.nan)
+    ok = np.flatnonzero(_is_z(z))
+    for k in np.array_split(ok, len(ok) // 2000 + 1):          # 2,000 x 341 masses at a time
+        w = _hidden_rate(z[k], depth_r[k])[0]
+        t = w.sum(1)
+        mean = (w * _LOGM).sum(1) / t
+        out[k] = np.column_stack([mean, np.sqrt((w * (_LOGM - mean[:, None]) ** 2).sum(1) / t)])
+    return out
 
 
 def unseen_share(z, depth_r=23.5):
-    """unseen_prior from the observed light of REAL galaxies (as unseen_logm), for Rules.deep_unseen.  At depth 23.5: 1.4 % at z .1, 6 % at .3, 17 % at
-    .5, 65 % at .9; at 25.4: .5, 2, 4 and 13 %.  Up to z = .3 both agree.  Galaxies in COSMOS, which the table does not use, give 24 % (z .3-.6), 61 % (.6-1)
-    and 95 % (1-1.5) at 23.5 where this gives 12, 55 and 95 %, and unseen_prior 9, 16 and 23 %.
-    What it does to P(host), on 60,000 planted positions with a redshift (z .1 to 2.5, four depths): 130 of 30,600 firm hosts are wrong
-    instead of 187 of 34,000; but values of .5 to .8 are then too low (.68 is right in .86; without it in .62), because MODEL was fitted with the other prior.  So it is not the default."""
+    """Share of type Ia supernovae at heliocentric z whose host is fainter than depth_r (r, AB, 5 sigma), from the observed light of REAL
+    galaxies (as unseen_logm): the prior of p_none.  At depth 23.5: 1.4 % at z .1, 6 % at .3, 17 % at .5, 65 % at .9; at 25.4: .5, 2, 4 and 13 %.
+    Without a redshift z = .1 is used (a blueshift counts as z = .001); without a depth, 23.5 is.  For a depth in H add 1: galaxies of H 25-26
+    are 0.7 to 1.2 mag fainter in r.
+    Galaxies in COSMOS, which the table does not use, give 24 % (z .3-.6), 61 % (.6-1) and 95 % (1-1.5) at 23.5 where this gives 12, 55 and 95 %,
+    and unseen_prior 9, 16 and 23 %.  Below z = .6 the deep fields are too small, and their photometric redshifts too uncertain, to decide."""
     w, rate = _hidden_rate(z, depth_r)
     return float(np.clip(np.sum(w) / np.sum(rate), 1e-4, 0.98))
 
 
+def _z_and_depth(z, depth_r):
+    """Both as columns, with z = .1 and depth 23.5 where they are missing."""
+    z, depth_r = (floats([np.nan if v is None else v]) if np.ndim(v) == 0 else floats(v) for v in (z, depth_r))
+    z = np.where(_is_z(z), np.maximum(z, 1e-3), 0.1)
+    return z[:, None], np.where(np.isfinite(depth_r), depth_r, 23.5)[:, None]
+
+
 def _hidden_rate(z, depth_r):
-    """Supernova rate per log10 stellar mass on _LOGM in hosts fainter than depth_r, and in all."""
-    z = 0.1 if z is None or not np.isfinite(z) or z <= Z_MIN else max(float(z), 1e-3)
-    depth_r = 23.5 if depth_r is None or not np.isfinite(depth_r) else float(depth_r)
-    row = np.array([np.interp(z, _R_Z, c) for c in _R_MEDIAN.T]) + min(COSMO.mu(z) - COSMO.mu(_R_Z[0]), 0.0)
-    r = np.interp(_LOGM, _R_LOGM, row) + 2.4 * np.clip(_R_LOGM[0] - _LOGM, 0, None)
+    """Supernova rate per log10 stellar mass on _LOGM in hosts fainter than depth_r, and in all, a row for each z."""
     rate = _host_rate(z, depth_r)[0]
+    z, depth_r = _z_and_depth(z, depth_r)
+    k = np.clip(np.searchsorted(_R_Z, z[:, 0]) - 1, 0, len(_R_Z) - 2)           # median r of each mass at z, linear between the rows of the table
+    f = np.clip((z - _R_Z[k, None]) / (_R_Z[k + 1] - _R_Z[k])[:, None], 0, 1)
+    row = _R_MEDIAN[k] * (1 - f) + _R_MEDIAN[k + 1] * f + np.minimum(COSMO.mu(z) - COSMO.mu(_R_Z[0]), 0.0)
+    j = np.clip(np.searchsorted(_R_LOGM, _LOGM) - 1, 0, len(_R_LOGM) - 2)
+    g = np.clip((_LOGM - _R_LOGM[j]) / (_R_LOGM[j + 1] - _R_LOGM[j]), 0, 1)
+    r = row[:, j] * (1 - g) + row[:, j + 1] * g + 2.4 * np.clip(_R_LOGM[0] - _LOGM, 0, None)
     return rate * ndtr((r - depth_r) / _R_SCATTER), rate
 
 
 def _host_rate(z, depth_r):
-    """Supernova rate per log10 stellar mass on _LOGM, and the mass whose dwarf is as faint as depth_r (see unseen_prior)."""
-    z = 0.1 if z is None or not np.isfinite(z) or z <= Z_MIN else max(float(z), 1e-3)
-    depth_r = 23.5 if depth_r is None or not np.isfinite(depth_r) else float(depth_r)
+    """Supernova rate per log10 stellar mass on _LOGM, and the mass whose dwarf is as faint as depth_r (see unseen_prior), a row for each z."""
+    z, depth_r = _z_and_depth(z, depth_r)
     m, ms, t = 10 ** _LOGM, 10 ** 10.66, _age_gyr(z)
     phi = np.exp(-m / ms) * (3.96e-3 * (m / ms) ** 0.65 + 0.79e-3 * (m / ms) ** -0.47)
     ms_sfr = lambda lm: (0.84 - 0.026 * t) * lm - (6.51 - 0.11 * t)      # noqa: E731
@@ -1656,17 +1710,19 @@ def _terms(ev):
     return t
 
 
-# Coefficients fitted on the 'choose' half of SYNTHETIC positions planted in REAL galaxies (tests/validate_hosts_planted.py; terms in
-# _terms).  host and rivals: P(the named galaxy is the host | the host is in a catalogue) = 1 / (1 + exp(-sum of the terms) + rivals x R),
+# Coefficients fitted on SYNTHETIC positions planted in REAL galaxies (tests/validate_hosts_planted.py, stage fit; terms in _terms).
+# host and rivals: P(the named galaxy is the host | the host is in a catalogue) = 1 / (1 + exp(-sum of the terms) + rivals x R),
 # R the light of the other galaxies at the transient over that of the named one (_Scene.competition); a supernova rate that simply follows
 # the light would give rivals = 1.
-# none: the odds that the host is in no catalogue are unseen_prior odds x exp(sum of the terms); the fit took the test's own share of
-# hidden hosts as offset, so the prior replaces it in use.  no_host: the same when no galaxy was named (p_host is then 0).
+# none: the odds that the host is in no catalogue are the prior odds (unseen_share) x exp(sum of the terms); the fit took the test's own
+# share of hidden hosts as offset, so the prior replaces it in use.  no_host: the same when no galaxy was named (p_host is then 0).
+# Both are fitted on hidden hosts fainter than r = 21, empty sky and two deep fields.  Up to version 0.11 bright galaxies were taken out of the
+# catalogue too: they left pieces and satellites near the position, and a galaxy next to the transient counted for too little.
 MODEL = {
     "host": {"1": 3.638, "log_d_dlr": -4.162, "spec_yes": 1.471, "log_p_chance": -1.023, "not_ls": -2.671},
     "rivals": 1.211,
-    "none": {"1": 1.872, "log_d_dlr": 2.724, "log_ratio": 0.53, "spec_yes": -4.228, "no_z": -0.523, "log_p_chance": 1.276},
-    "no_host": {"1": 3.401, "log_z": -0.098}
+    "none": {"1": -0.19, "log_d_dlr": 6.091, "spec_yes": -1.674, "log_p_chance": 1.918, "phot_ok": -0.977, "phot_no": 1.595},
+    "no_host": {"1": 3.541}
 }
 
 
@@ -1680,7 +1736,9 @@ def probability(ev, model=None):
     else:
         zz = ev.get("z_unknown", RULES.z_unknown)
         zz = [float(x) for x in zz.strip("()[] ").split(",") if x.strip()] if isinstance(zz, str) else np.atleast_1d(zz)      # a tuple that went through a csv
-    pi = float(np.mean([(unseen_share if ev.get("deep_unseen") in (True, 1) else unseen_prior)(x, ev.get("depth_r", np.nan)) for x in zz]))
+    deep = ev.get("deep_unseen", np.nan)               # missing: evidence saved without it, or by hand
+    deep = RULES.deep_unseen if pd.isna(deep) else deep in (True, 1)
+    pi = float(np.mean([(unseen_share if deep else unseen_prior)(x, ev.get("depth_r", np.nan)) for x in zz]))
     if ev.get("empty") in (True, 1):                  # (a table's missing value is not an empty answer)
         ln = np.log(pi / (1 - pi)) + sum(c * t.get(k, 0.0) for k, c in model.get("no_host", {}).items())
         return 0.0, float(1 / (1 + np.exp(-np.clip(ln, -30, 30))))
@@ -1817,33 +1875,31 @@ def decide_many(table, candidates, specz=None, *, rules=NEARBY):
     rules       for transients without a redshift set z_unknown: dataclasses.replace(NEARBY, z_unknown=(.3, .5, .8))
 
     A transient with no source at all within 60" is 'incomplete': the catalogue does not cover it.  Below z = .03 use query.find_host:
-    big galaxies need the catalogues with D25 sizes, which are not asked here.  About 5 ms per transient; to use more cores split `table`.
+    big galaxies need the catalogues with D25 sizes, which are not asked here.  1 to 3 ms per transient; to use more cores split `table`.
     """
     c = candidates[_valid_positions(candidates)].reset_index(drop=True)
     tree = cKDTree(sky.unit_vectors(c.ra, c.dec)) if len(c) else None
     n, col = len(table), lambda k: floats(table[k]) if k in table else np.full(len(table), np.nan)
     ra, dec, z, ze, zc = (col(k) for k in ("ra", "dec", "z", "z_err", "z_cmb"))
-    good = np.isfinite(ra) & (np.abs(dec) <= 90)
-    near = [[]] * n
-    if tree is not None and good.any():
-        near = np.empty(n, object)
-        near[good] = tree.query_ball_point(sky.unit_vectors(ra[good], dec[good]), sky.chord(60.0), return_sorted=True)
+    good, x = np.isfinite(ra) & (np.abs(dec) <= 90), sky.unit_vectors(ra, dec)
     if specz is None:                      # share one empty spectrum table across the batch
         specz = SpecZ()
     rows = []
     for i in range(n):
-        if not good[i] or not len(near[i]):
+        # one list at a time: those of 100,000 transients in a deep catalogue hold some 10^7 numbers
+        near = tree.query_ball_point(x[i], sky.chord(60.0), return_sorted=True) if tree is not None and good[i] else []
+        if not near:
             why = "no source of the catalogue within 60 arcsec" if good[i] else "no valid position"
             rows.append(HostDecision("incomplete", "incomplete", 0.0, reasons=[(why, 0.0)]).row())
             continue
-        t = c.iloc[near[i]].reset_index(drop=True)
+        t = c.iloc[near].reset_index(drop=True)
         v, info = dlr_vote(ra[i], dec[i], t, z[i], rules=rules, max_blend=rules.blend_limit, specz=specz, z_err=ze[i])
         d = decide(ra[i], dec[i], z[i], [v] if v else [], [t], specz, z_err=ze[i], z_cmb=zc[i] if "z_cmb" in table else None, rules=rules)
         d.image_catalog = str(t.catalog.iloc[0])
         rows.append(d.row())
-    out = pd.DataFrame(rows, index=table.index)
+    out = pd.DataFrame(rows, index=table.index, columns=None if rows else HostDecision("incomplete", "incomplete", 0.0).row().keys())
     if "z" in table:
-        out["z"] = np.where(np.isfinite(z) & (z > Z_MIN), z, np.nan)
+        out["z"] = np.where(_is_z(z), z, np.nan)
     for k in ("host_source_id", "alt_source_id"):       # exact: a missing host must not turn 64-bit ids into floats
         if k in out:
             out[k] = pd.array([r[k] if r[k] is not None else pd.NA for r in rows], dtype="Int64")
@@ -1916,7 +1972,7 @@ def candidate_table(decisions, n_other=2, *, z=None, p_review=None):
         c["name"] = c.sn.astype(str)
     # Apply the same limits as known_z to each source before taking the first available redshift.
     values = [c[k].to_numpy(float) for k in ("z", "zspec", "zphot")]
-    valid = [np.isfinite(v) & (v > Z_MIN) for v in values]
+    valid = [_is_z(v) for v in values]
     c["z"] = np.select(valid, values, default=np.nan)
     c["z_source"] = np.select(valid, ["transient", "host_zspec", "host_zphot"], default="missing")
     return c
@@ -1941,9 +1997,9 @@ def alternatives(candidates, value=None, value_err=None, *, unseen, zero=0.0, be
         popfit.fit(mB[keep], ..., mu=mu[keep], alt={k: v[keep] for k, v in alt.items()})
 
     A slot without a value (nan) is dropped and the others share its weight.  Weights need not add up to 1.  'mass' has none without a redshift.
-    Test (tests/validate_alternatives.py): 60,000 SYNTHETIC supernovae in REAL deep-field galaxies, z .1 to 2.5, masses good to 0.15 dex, a SYNTHETIC
+    Test (tests/validate_alternatives.py): 28,000 SYNTHETIC supernovae in REAL deep-field galaxies, z .1 to 2.5, masses good to 0.15 dex, a SYNTHETIC
     step of 0.040 at 10^10 solar masses, four depths from 23.5 to Roman.  The step comes out as .032 to .035 with the named galaxy taken for the host, .035
-    to .036 with firm hosts only, .036 to .039 with prob_above of the named galaxy, .038 to .041 with this average (.038 to .040 when the
+    to .036 with firm hosts only, .036 to .039 with prob_above of the named galaxy, .038 to .040 with this average (the same when the
     supernovae without a named host are kept too), and .040 when the right galaxy is known.
     Where the redshift comes from the host too, use c.z per slot with popfit.redshift_alternatives and popfit.merge_alternatives.
     """
@@ -1959,7 +2015,7 @@ def alternatives(candidates, value=None, value_err=None, *, unseen, zero=0.0, be
     if unseen is None:
         p = np.where(hidden, 0.0, p)
     elif value is not None:
-        u = np.array([unseen_logm(*q) for q in zip(c.z[hidden], c.depth_r[hidden])]).reshape(-1, 2) if isinstance(unseen, str) else np.tile(np.array(unseen, float), (hidden.sum(), 1))
+        u = _unseen_logm(c.z[hidden], c.depth_r[hidden]) if isinstance(unseen, str) else np.tile(np.array(unseen, float), (hidden.sum(), 1))
         v, e = v.copy(), e.copy()
         v[hidden], e[hidden] = u.T
     known = np.isfinite(v) & np.isfinite(e) & (e >= 0)

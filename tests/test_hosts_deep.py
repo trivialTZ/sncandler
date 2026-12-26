@@ -167,6 +167,30 @@ class LocalCatalogue(unittest.TestCase):
             self.assertAlmostEqual(d.p_host, m.p_host[i], places=9)
             self.assertEqual(d.host.ra if d.host is not None else None, m.host_ra[i] if d.host is not None else None)
 
+    def test_a_batch_without_rows(self):
+        d = H.decide_many(self.sn.iloc[:0], H.candidates_from_tractor(self.ls))
+        c = H.candidate_table(d)
+        self.assertEqual((len(d), len(c), H.alternatives(c, unseen=None)["weight"].shape[0]), (0, 0, 0))
+        self.assertEqual(list(d.columns), list(H.decide_many(self.sn.iloc[:1], H.candidates_from_tractor(self.ls)).columns))
+
+    def test_99_is_no_redshift(self):
+        """SYNTHETIC.  99, 999 and 9999 for a failed redshift: of the transient, its error, a photometric or a spectroscopic one of the galaxy."""
+        cat = pd.DataFrame(dict(ra=[10., 10.004], dec=[2., 2.001], a_arcsec=0.8, q=1., pa_deg=0., flux=[4e2, 3e2], zphot=[0.4, 0.4], zphot_lo=[0.3, 0.3], zphot_hi=[0.5, 0.5]))
+        sn = pd.DataFrame(dict(ra=[10. + 1.2 / 3600], dec=[2.], z=[0.4], z_err=[0.01]))
+        run = lambda t, g: H.decide_many(t, H.candidates_from_profiles(g, 31.4, catalog="SYNTHETIC", depth_r=26.5)).iloc[0]      # noqa: E731
+        for bad in (99., 9999., -99.):
+            r, no_z = run(sn.assign(z=bad), cat), run(sn.assign(z=np.nan), cat)
+            self.assertEqual((r.host_class, r.p_host, r.p_none), ("firm", no_z.p_host, no_z.p_none))
+            self.assertTrue(np.isnan(r.z))
+            self.assertEqual(run(sn.assign(z_err=bad), cat).p_host, run(sn.assign(z_err=np.nan), cat).p_host)
+            failed = run(sn, cat.assign(zphot=[bad, 0.4], zphot_lo=[bad, 0.3], zphot_hi=[bad, 0.5]))
+            none = run(sn, cat.assign(zphot=[np.nan, 0.4], zphot_lo=[np.nan, 0.3], zphot_hi=[np.nan, 0.5]))
+            self.assertEqual(failed.p_host, none.p_host)
+            r = run(sn, cat.assign(zspec=[bad, np.nan]))
+            self.assertEqual((r.host_class, r.host_zspec_state), ("firm", "none"))
+        self.assertEqual(H.SpecZ(pd.DataFrame(dict(ra=[1., 2.], dec=0., z=[99., 0.1], src="DESI", rank=0))).t.z.tolist(), [0.1])
+        self.assertAlmostEqual(H.unseen_share(99.), H.unseen_share(np.nan))
+
     def test_redshifts_reach_named_and_unseen_hosts(self):
         # SYNTHETIC.  The second transient has catalogue coverage but no nearby host.
         t = pd.DataFrame(dict(ra=[10., 20., 30.], dec=2., z=[0.5, 0.8, -99.], z_cmb=[0.51, 0.81, 0.91]), index=[9, 3, 9])

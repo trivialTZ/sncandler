@@ -240,7 +240,7 @@ row = hosts.decide(ra, dec, z, votes, [cands], hosts.SpecZ(spec_table), tried={"
 # The class comes from a score here. query.find_host takes it from P(host): pass rules=hosts.NEARBY for the same.
 ```
 
-For many transients and one deep catalogue (Rubin coadds, Roman, your own table) use `decide_many`. It takes about 5 ms per transient, asks no archive, and gives P(host) with the rules of `find_host`.
+For many transients and one deep catalogue (Rubin coadds, Roman, your own table) use `decide_many`. It takes 1 to 3 ms per transient, more in a deeper catalogue, asks no archive, and gives P(host) with the rules of `find_host`.
 
 ```python
 import dataclasses

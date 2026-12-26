@@ -5,6 +5,7 @@ import pandas as pd
 
 # Keep nearby blueshifts, reject missing-value codes such as -9 and -99.
 Z_MIN = -0.005
+Z_MAX = 20            # and above it 99, 999 and 9999
 DESI_DELTACHI2_MIN = 40
 
 
@@ -57,7 +58,7 @@ def host_spec_mask(table, *, default=False):
         use = pd.Series(default or "zflag" in table or "f_dL" in table, index=table.index, dtype=bool)
     if "z" in table:
         z = pd.to_numeric(table.z, errors="coerce")
-        use &= (np.isfinite(z) & z.gt(Z_MIN)).fillna(False)
+        use &= (np.isfinite(z) & z.gt(Z_MIN) & z.lt(Z_MAX)).fillna(False)
     # Saved or externally supplied survey rows may predate the online SQL cuts.
     for col in table:
         key = str(col).lower()

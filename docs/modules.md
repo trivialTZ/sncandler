@@ -21,6 +21,7 @@ Find what you want to do; the second column is what to call. Every module's docs
 | Photometry of a large nearby galaxy | `bigphot.assemble`, `fit`, `distance` | One ellipse from ultraviolet to infrared, on images; called by itself when needed |
 | Mass, star formation, age and dust | `hostsed.assemble`, `hostsed.fit` | GALEX to WISE, Bayesian, systematic errors included |
 | A mass with a photometric redshift | `hostsed.fit_pz`, `pz_from_quantiles` | Takes the p(z) of the Rubin and Euclid catalogues as it is |
+| Masses from optical bands alone above z 0.5 | `hostsed.fit`, default `prior="auto"` | Priors stand in for the missing red light; near-infrared bands are better |
 | Do the masses of a sample mean the same at every redshift? | `hostsed.same_footing` | False shift of log M with redshift, and how much of a mass step is left |
 | Rubin, Euclid and other photometry for the fit | `hostsed.lsst_measurements`, `euclid_measurements`, `add_band` | LSST, Euclid and Roman bands are built in |
 | The same with a photometric redshift; Rubin and Roman bands | `hostsed.fit_pz`, `lsst_measurements`, `add_band` | P(log M > 10) over p(z); an optical band set alone is not enough above z 0.5 |
@@ -46,10 +47,11 @@ Find what you want to do; the second column is what to call. Every module's docs
 | To read Rubin photometry | `lightcurves.read_lsst`, `dp2_ab` | Alert packets, ALeRCE, Fink, DP1 and DP2 tables; always the difference flux; every dropped row is counted |
 | To use the official LSST and Roman passbands | `lightcurves.lsst_bands`, `roman_bands`, `passband_versions` | Downloaded once and cached; Roman per detector |
 | To carry a photometric redshift through a SALT fit | `lightcurves.fit_salt_photoz`, `salt_z_response` | The second gives d(mB, x1, c)/dz and what the light curve says about the redshift |
-| The light curve's own probability of every redshift, for a population fit | `lightcurves.salt_redshift_scan` | One fit per redshift, 0.7 s per supernova; the `scan=` of `popfit` |
+| The light curve's own probability of every redshift, for a population fit | `lightcurves.salt_redshift_scan` | One fit per redshift, 0.1 to 0.2 s per supernova; the `scan=` of `popfit` |
 | To check the reference image for supernova light | `lightcurves.template_light` | From the dates of the image; gives the bias in mB, x1 and c |
 | Peak, Δm15, second maximum, tail | `lcparams` | No light-curve model |
 | Photometry on public ZTF images | `ztfimg.light_curve`, `centroid`, `recover`, `bias_table` | Plants fake supernovae to measure its own bias; select rows with `usable` |
+| The flux of a star or supernova on a sharp image, such as Roman's | `ztfimg.fit_psf`, `inject` with `psf_oversample=` | Takes arrays and a PSF stamp on a finer grid (STPSF's). A stamp on the image's own pixels reads up to 9 % low |
 | Line velocities and widths, stacks | `snspec` | Si II with calibrated errors, and nan where it cannot be trusted; Na I D; synthetic magnitudes |
 | Extinction laws and colour distributions | `dustlaw.band_extinction`, `one_law`, `fit_core_tail`, `fit_joint_core_tail` | Always names the law and the scale of an R_V |
 | One label from many classifications | `labels.family`, `merge`, `compare` | Shows where sources disagree, and which labels it could not read |
@@ -58,7 +60,7 @@ Find what you want to do; the second column is what to call. Every module's docs
 
 ## Statistics
 
-Internal helpers `_arrays` and `_covariance` handle masked measurements, short arrays and checks on measurement covariances. Install the package as a whole.
+`_saltcore` computes the band fluxes, derivatives and model errors of a SALT surface and the least squares of `fit_salt`. Internal helpers `_arrays` and `_covariance` handle masked measurements, short arrays and checks on measurement covariances. Install the package as a whole.
 
 | You want | Use | Good to know |
 |---|---|---|

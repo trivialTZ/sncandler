@@ -168,3 +168,29 @@ def test_local_dilution_against_a_blurred_image():
     share = np.sum(galaxy * placed(1.5) * seen) / np.sum(galaxy * seen)
     out = M.local_dilution(z, 1.5, fwhm, 3.0, 3.0, 1.0, 0.6, 30.0)
     assert out["dilution"] == pytest.approx(share, abs=0.004) and 0.2 < share < 0.5 and out["fwhm_kpc"] == pytest.approx(w)
+
+
+def test_mass_error_of_a_photometric_redshift_holds_the_colour():
+    """SYNTHETIC power-law galaxies: the quoted error against the scatter of masses computed at redshifts drawn from their error."""
+    class Lib:
+        slopes = np.array([0.3, 1.5, 3.0])                       # f_nu ~ wavelength^slope
+        z = np.array([0., 3.])
+        wave = {"g": 4800., "r": 6400., "i": 7800., "z": 9200., "wise2010-W1": 34000.}
+
+        def __init__(self):
+            self.rest = {n: (w / 6200.) ** self.slopes for n, w in (("sdss2010-g", 4700.), ("sdss2010-r", 6200.), ("sdss2010-i", 7500.), ("wise2010-W1", 34000.))}
+
+        def observed(self, name, z):
+            w = next(v for k, v in self.wave.items() if name == M.BANDS["south"].get(k, k))
+            return (1 + z) * (w / (1 + z) / 6200.) ** self.slopes
+
+    lib, z, dz = Lib(), .5, .06
+    rng = np.random.default_rng(1)
+    for weights in ([1., 0, 0], [0, 0, 1.]):
+        flux = {b: 30 * lib.observed(M.BANDS["south"][b], z) @ weights for b in "griz"}
+        err = {b: .005 * v for b, v in flux.items()}
+        quoted = M.stellar_mass(flux, err, z, z_err=dz, n_mc=0, lib=lib)["sig_dist"]
+        got = np.std([M.stellar_mass(flux, err, q, n_mc=0, lib=lib)["logm"] for q in rng.normal(z, dz, 300)])
+        assert quoted == pytest.approx(got, rel=.15)
+    exact = M.stellar_mass(flux, err, z, n_mc=0, lib=lib)["sig_dist"]                # 300 km/s alone: distance only
+    assert exact == pytest.approx(.4 * 5 / np.log(10) * 300 / 299792 / z, rel=.35)

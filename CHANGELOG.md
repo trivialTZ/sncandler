@@ -2,6 +2,53 @@
 
 All notable changes to **`sncandler`** (formerly `sniakit`) are documented in this file.
 
+## [0.12.0] - 2026-12-26
+
+Ten times faster SALT fits that no longer go through sncosmo's fitter, three times faster population fits, and host masses and hidden hosts that hold beyond z = 0.5. The first list says which results change.
+
+### Results that can change
+
+- **P(host) and `p_none`, mostly beyond z = 0.3.** The share of supernovae whose host is in no catalogue was far too small: 16 % at depth r = 23.5 and z 0.6 to 1, where REAL galaxies in COSMOS give 61 %. The package now uses 55 %, and the model behind P(host) was fitted again on realistic hidden hosts. On 28,000 SYNTHETIC positions in REAL deep fields both probabilities are better at every depth and in every redshift bin. The named galaxies do not change; some classes do. Of 779 published hosts 752 agree as before, and 653 of 660 `firm` ones (646 of 653 before). Tables of `find_hosts` are decided again from the saved replies. `Rules(deep_unseen=False)` brings back the old share, but the probabilities were not fitted with it.
+- **SALT fits that had not settled.** The model errors depend on the solution. In about one of 200 noisy REAL DES curves the two changed in turns, and version 0.11 kept whichever came last, up to 2.6 errors away. Now they agree with each other. The typical fit moves by 0.4 % of its errors.
+- **The date of maximum of a short curve after a long quiet season.** Starting dates were compared by all points they cover, so that empty nights could outvote the supernova. Now the detections count.
+- **Host masses without red light.** The history prior expects as many stars formed early as late, and no optical band contradicts it at z 1. So masses from u to y alone were too high: by 0.15 dex at z 0.5 to 0.8, 0.24 at 0.8 to 1.1, 0.31 at 1.1 to 1.5. Where no band beyond rest 0.55 to 0.65 µm sees the galaxy, three published priors now stand in: delayed histories, the star-formation rate of the main sequence, and the mean dust of a galaxy of that mass (`hostsed.fit(prior="auto")`, the new default, also in `fit_pz` and the host cards). On REAL COSMOS2020 galaxies that nobody used to choose them the shift is 0.03, 0.01 and −0.01 dex, and the share on the wrong side of log M 10 falls from 0.12 to 0.05 at z 1. Hosts with red light keep their masses to 1e-9. `prior="flat"` gives the old numbers.
+- **A mass from ultraviolet light alone is at best `weak`** (no band beyond rest 0.36 µm: LSST above z 1.7).
+- **`fit_salt_photoz` chooses between two redshifts by their likelihood**, not by chi2 alone, which prefers the redshift where the model is vague. SYNTHETIC LSST curves with an error of 0.04 (1 + z): beyond 4 errors in z 5 % instead of 11 %.
+- **`salt_redshift_scan` loses fewer supernovae**: redshifts where the solution did not settle, and hosts whose redshift error reaches redshifts without any band. Of 1,378 REAL DES supernovae 0.11 lost 6, 0.12 none.
+- **Mass errors with a photometric redshift** in `measure.stellar_mass` and `mass_from_tractor` include the change of the rest-frame colour. At z 0.5 with an error of 0.05 (1 + z) the redshift part goes from 0.11 to 0.23 dex for a red galaxy and to 0.05 for a blue one (SYNTHETIC). Masses do not change.
+- **Redshifts of 99, 999 and 9999 count as missing**, as -9 and -99 did. A supernova with z = 99 lost its host.
+- **`samples.merge_supernovae` and `crossmatch` no longer join rows whose missing position is written (0, 0).**
+- **SNANA tables**: `snana.truth_residuals` finds the true date of maximum under both names (`SIM_PKMJD`, `SIM_PEAKMJD`) and takes a truth of -9, -99, -999 or -9999 as missing. An id read as a float (101.0) joins 101; before, such tables had no rows in common. A supernova without photometry gives an empty table in `SnanaFits` instead of an error.
+
+### Faster
+
+One laptop core, same results unless said above.
+
+| | 0.11 | 0.12 |
+|---|---|---|
+| `fit_salt`, REAL ZTF or DES curve | 0.25 s | 0.02 s |
+| `fit_salt_photoz`, LSST to Roman | 1.5 to 4.3 s | 0.15 to 0.3 s |
+| `salt_redshift_scan`, 18 redshifts | 0.7 to 2.0 s | 0.1 to 0.2 s |
+| `popfit.fit`, 100,000 supernovae | 115 s | 31 s |
+| `popfit.fit`, 5,000 with nine redshifts each | 77 s | 31 s |
+| `popfit.bootstrap`, one draw of 10,000 | 0.8 s | 0.24 s |
+| `fit_tripp(groups=)`, 100,000 supernovae | 9.8 s | 3.6 s |
+| `hostsed.fit`, u to y / GALEX to WISE | 0.37 / 0.71 s | 0.15 / 0.14 s |
+| `hostsed.fit_pz`, 26 redshifts | 6.5 s | 2.7 s |
+| `hosts.decide_many`, 10,000 supernovae to r = 26.6 | 35 s | 18 s |
+| `morph.fit_sersic`, four bands | 0.9 s | 0.3 s |
+| `ztfimg.recover`, one fake supernova | 0.012 s | 0.003 s |
+| `SnanaFits`, 2 million epochs | 0.8 s, 0.65 GB | 0.02 s, 0.26 GB |
+
+### Added
+
+- The band fluxes, exact derivatives, model errors and least squares of a SALT fit are computed in the package. sncosmo still supplies the surfaces, passbands and zero points. Fluxes equal those of sncosmo to 1e-15; whole fits were compared on 1,635 REAL DES and 449 REAL ZTF supernovae and with SNANA (docs/VALIDATION.md).
+- `ztfimg.fit_psf`, `placed` and `inject` accept a PSF stamp on a finer grid than the image (`psf_oversample=`, `psf_has_pixel=`), as Roman images need. SYNTHETIC stars from F062 to F184: flux errors of 0.1 % or less, where a stamp on the image's own pixels is up to 9 % low.
+- `hostsed.fit` results have `flat_share`; `hostsed.mean_av` and `GridSpec(av_scale="mass")` give the dust prior by mass (Garn & Best 2010). `hostparams.sn_position` takes one error per supernova above 20,000 supernovae.
+- `popfit.fit(warm=f)` starts from an earlier fit: variants need half the evaluations. `popfit.bootstrap(n_jobs=)` spreads the draws over processes. `fit(n_jobs=)` gives the same digits for any number of processes. Where the part of a large sample that chooses the start misleads, all starts are tried with the whole sample.
+- `hosts.decide_many` with no rows returns an empty table that `candidate_table` accepts. For a catalogue in H give `depth_r` 1 mag deeper than its H depth.
+- **Photometric redshifts tested on REAL supernovae for the first time** (docs/VALIDATION.md, `tests/des_photoz/`): public DES light curves with the photometric redshifts of their hosts from the Legacy Surveys. The light curve narrows the redshift from a scatter of 0.022 to 0.013, and the errors of `salt_redshift_scan` are right. The host step differs from the one at spectroscopic redshifts by −0.014 ± 0.009 mag and alpha by −0.010 ± 0.003. The split between dust and intrinsic colour does not hold on photometric redshifts.
+
 ## [0.11.2] - 2026-12-25
 
 This release fixes cross-survey matching, host redshifts, nightly photometry and host grouping. Results can change for the cases below.

@@ -195,6 +195,14 @@ class Apertures(unittest.TestCase):
         self.assertGreater(I.aperture_flux(hidden, iv, w)["frac_nodata"], 0.01)
         self.assertTrue(np.isnan(I.aperture_flux(hidden, iv, w)["flux"]))
 
+    def test_ellipse_partly_or_wholly_off_the_image(self):
+        big = I.ellipse_weights((80, 90), 30.4, 41.7, 12.0, 0.4, 1.1)
+        np.testing.assert_array_equal(I.ellipse_weights((40, 50), 5.4, 1.7, 12.0, 0.4, 1.1), big[40:80, 25:75])
+        for x, y, a in ((-30.0, 5.0, 7.0), (5.0, 300.0, 7.0), (np.nan, 5.0, 7.0), (5.0, 5.0, np.nan)):
+            self.assertEqual(I.ellipse_weights((20, 21), x, y, a).tolist(), np.zeros((20, 21)).tolist())
+        self.assertTrue((I.ellipse_weights((20, 21), 5.0, 5.0, 1e4) == 1).all())
+
+
 class PSF(unittest.TestCase):
     def test_colour_of_a_star_after_matching(self):
         """Moffat PSFs: the Gaussian kernel leaves a colour error at 1.5"; the Fourier kernel from the true PSFs removes it."""

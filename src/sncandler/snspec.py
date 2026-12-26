@@ -323,11 +323,14 @@ def _locpoly(x_eval, x_pix, ivar, fwhm_kms, deg=2):
     """Hat matrix of a local quadratic (deg 2) or local constant (deg 0, a Gaussian kernel mean that never overshoots
     across gaps) with Gaussian weights; x in km/s.  Rows without enough pixels are nan."""
     D = (x_pix[None, :] - x_eval[:, None]) / (fwhm_kms / 2.3548200450309493)
-    W = np.exp(-0.5 * D ** 2) * ivar[None, :] * (np.abs(D) <= 4)
+    W = np.exp(-0.5 * D ** 2, where=np.abs(D) <= 4, out=np.zeros(D.shape)) * ivar[None, :]
     if deg == 0:
         s0 = W.sum(1)[:, None]
         return np.where(s0 > 0, W / np.where(s0 > 0, s0, 1), np.nan)
-    S = [np.sum(W * D ** k, 1) for k in range(5)]
+    S, P = [W.sum(1)], W
+    for _ in range(4):                          # moments of D: a product is much faster than a power
+        P = P * D
+        S.append(P.sum(1))
     M = np.stack([np.stack(S[i:i + 3], -1) for i in range(3)], -2)
     H, ok = np.full(D.shape, np.nan), (np.sum(W > 0, 1) >= 4) & (S[0] > 0)
     ok[ok] = np.abs(np.linalg.det(M[ok])) / np.maximum(S[0][ok] ** 3, 1e-300) > 1e-10

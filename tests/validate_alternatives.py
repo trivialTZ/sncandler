@@ -11,7 +11,7 @@ hosts that nobody saw get the prior hosts.unseen_logm.  The SYNTHETIC residual o
 Printed too: the mean log mass of true hosts, named hosts and the average over candidates, and the calibration of the class probability.
 
 Usage: python tests/validate_alternatives.py SURVEY [N=400] [SEED=1] [MODE=spec|photo|none_zu] [OUT.csv]
-MODE with _deep behind it: with Rules.deep_unseen.                                                                          N supernovae per redshift bin
+MODE with _old behind it: with Rules(deep_unseen=False).                                                                    N supernovae per redshift bin
 """
 import dataclasses
 import sys
@@ -33,8 +33,8 @@ def slope(x, low):
 
 def run(survey, n=400, seed=1, mode="spec"):
     rng = np.random.default_rng(seed)
-    mode, _, deep = mode.partition("_deep") if mode.endswith("_deep") else (mode, "", None)
-    rules = dataclasses.replace(V.DEEP if mode == "none_zu" else H.NEARBY, deep_unseen=deep is not None)
+    mode, old = mode.removesuffix("_old"), mode.endswith("_old")
+    rules = dataclasses.replace(V.DEEP if mode == "none_zu" else H.NEARBY, deep_unseen=not old)
     err = {"spec": 0.001, "photo": 0.08, "none_zu": np.nan}[mode]
     F = [V.observe(V.galaxies(*v), survey, rng) for v in V.FIELDS.values()]
     out = []

@@ -191,6 +191,12 @@ class Hosts(unittest.TestCase):
             g = moment_slopes._groups(np.array(["a", None, None, "a", None], object), 5)
         self.assertEqual([list(q) for q in g], [[0, 3]])
 
+    def test_a_missing_position_written_as_zero_joins_nothing(self):
+        t = pd.DataFrame(dict(name=["2024aa", "2024bb", "2024cc", "2024dd"], ra=[0.0, 0.0, 0.0, 0.0], dec=[0.0, 0.0, 0.0, 1e-4], z=[0.05, np.nan, np.nan, 0.05]))
+        out, report = S.merge_supernovae(t)
+        self.assertEqual((out.sn_id.nunique(), report["joined"]["position"]), (4, 0))
+        self.assertEqual(S.crossmatch(t, t)[0].tolist(), [-1, -1, -1, 3])
+
     def test_floats(self):
         for v in ([1.0, None], pd.Series([1, pd.NA], dtype="Int64"), np.ma.masked_array([1, 99], mask=[0, 1]), pd.array([1.0, None], "Float64")):
             np.testing.assert_array_equal(S.floats(v), [1.0, np.nan])

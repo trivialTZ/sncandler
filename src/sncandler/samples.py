@@ -104,10 +104,11 @@ def normal_name(s):
 
 
 def _positions(ra, dec, radius):
-    """Rows with a position on the sky.  RA may be written 0 to 360 or -180 to 180; equal negative values (-9, -9) are a code for none."""
+    """Rows with a position on the sky.  RA may be written 0 to 360 or -180 to 180; (0, 0) and equal negative values (-9, -9)
+    are codes for none."""
     if not 0 <= radius <= 180 * 3600:
         raise ValueError("radius must be in arcsec between 0 and 648000")
-    return np.flatnonzero((ra >= -180) & (ra <= 360) & (np.abs(dec) <= 90) & ~((ra < 0) & (ra == dec)))
+    return np.flatnonzero((ra >= -180) & (ra <= 360) & (np.abs(dec) <= 90) & ~((ra <= 0) & (ra == dec)))
 
 
 def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, dz=0.02, peak=None, dt=35.0, survey=None, z_err=None):
@@ -241,7 +242,8 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
 
 def crossmatch(a, b, radius=1.0, ra="ra", dec="dec"):
     """Nearest row of b for each row of a.  Returns (index into b or -1, separation in arcsec, number of b rows inside radius).
-    A missing or out-of-range position (RA 0 to 360 or -180 to 180, Dec -90 to 90 degrees) matches nothing: -1, nan, 0."""
+    A missing position, also one written (0, 0), or one out of range (RA 0 to 360 or -180 to 180, Dec -90 to 90 degrees) matches
+    nothing: -1, nan, 0."""
     out = np.full(len(a), -1), np.full(len(a), np.nan), np.zeros(len(a), int)
     (ax, ay), (bx, by) = ((floats(t[ra]), floats(t[dec])) for t in (a, b))
     p, q = _positions(ax, ay, radius), _positions(bx, by, radius)

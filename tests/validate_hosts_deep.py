@@ -12,6 +12,7 @@ right: the named source is the one that holds the host.  A host below the depth,
 What this does not test: shredded large galaxies, real deblenders, artefacts, stars, and hosts fainter than 3D-HST.
 
 Usage: python tests/validate_hosts_deep.py SURVEY [N=400] [SEED=1] [OUT.csv]       SURVEY: lsst10, lsst1, legacy or roman; N per redshift bin
+OUT.csv also holds the evidence of every decision (columns f_*), from which 'validate_hosts_planted.py fit' fits p_none.
 """
 import dataclasses
 import sys
@@ -75,6 +76,21 @@ def observe(a, survey, rng):
     return a, H.candidates_from_profiles(t, 31.4, catalog=survey, depth_r=depth), H.SpecZ(pd.DataFrame(dict(ra=s.ra, dec=s.dec, z=s.z, src="DESI", rank=0)))
 
 
+def decide_all(t, cands, spec, rules):
+    """hosts.decide_many with the evidence of each decision in columns f_*."""
+    kept, row = [], H.HostDecision.row
+
+    def keep(self):
+        kept.append({f"f_{k}": v for k, v in self.evidence.items() if k != "z_unknown"})
+        return row(self)
+    H.HostDecision.row = keep
+    try:
+        d = H.decide_many(t, cands, spec, rules=rules)
+    finally:
+        H.HostDecision.row = row
+    return d, pd.DataFrame(kept, index=d.index)
+
+
 def run(survey, n=400, seed=1):
     rng = np.random.default_rng(seed)
     out = []
@@ -89,11 +105,12 @@ def run(survey, n=400, seed=1):
             for k, (a, c, spec) in enumerate(F):
                 s = S[S.field == k]
                 t = pd.DataFrame(dict(ra=s.ra_sn, dec=s.dec_sn, z=z[s.index], z_err=err))
-                d = H.decide_many(t, c, spec, rules=DEEP if mode == "none_zu" else H.NEARBY)
+                d, ev = decide_all(t, c, spec, DEEP if mode == "none_zu" else H.NEARBY)
                 own = a.loc[s.owner]
                 right = s.seen.to_numpy() & (sky.separation(d.host_ra.astype(float), d.host_dec.astype(float), own.ra, own.dec) < 0.05)
-                out.append(pd.DataFrame(dict(mode=mode, zbin=f"{lo}-{hi}", z=s.z, logM=s.logM, seen=s.seen, right=right, named=d.host_ra.notna(), klass=d.host_class,
-                                             p_host=d.p_host, p_none=d.p_none, sep_true=sky.separation(s.ra_sn, s.dec_sn, s.ra, s.dec), re=s.re)))
+                out.append(pd.DataFrame(dict(survey=survey, field=list(FIELDS)[k], mode=mode, zbin=f"{lo}-{hi}", z=s.z, logM=s.logM, seen=s.seen, right=right,
+                                             named=d.host_ra.notna(), klass=d.host_class, p_host=d.p_host, p_none=d.p_none,
+                                             sep_true=sky.separation(s.ra_sn, s.dec_sn, s.ra, s.dec), re=s.re)).join(ev))
     return pd.concat(out, ignore_index=True)
 
 

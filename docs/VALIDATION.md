@@ -5,23 +5,23 @@
 Version 0.9.0 corrected many errors, and most tests of the parts it changed were run again. Where a result differs much from the one for version 0.8.0, both are given. "SYNTHETIC" marks made-up data with a known answer.
 
 > [!NOTE]
-> The numbered sections below were measured with version 0.9.0 or 0.9.2, as each says. The next table lists what was repeated with version 0.11.0.
+> The numbered sections below were measured with version 0.9.0 or 0.9.2, as each says. The next table lists what was repeated with version 0.12.0.
 
-### Repeated with version 0.11.0
+### Repeated with version 0.12.0
 
 Both versions read the same saved replies and files.
 
-| Comparison | Version 0.10.0 | Version 0.11.0 |
-|---|---|---|
-| 779 published hosts: centres that agree | 752 | 752 |
-| Of these graded `firm`: agree / all | 646 / 653 | 646 / 653 |
-| Mass against GSWLC-X2, 446 galaxies (Kroupa scale) | −0.065 dex, NMAD 0.089 | −0.066 dex, NMAD 0.087; 18 galaxies move by more than 0.02 dex |
-| Star-formation rate, the star-forming ones among them | −0.005 dex, NMAD 0.194 | −0.004 dex, NMAD 0.192 |
-| SALT2 against ZTF DR2, 60 supernovae, default settings | Δx1 +0.004 (NMAD 0.053), Δc 0.000 (0.010) | the same; with one model error per night Δx1 +0.014 (0.055), Δc 0.000 (0.008) |
-| Si II λ6355 velocity and strength, 514 ZTF DR2 spectra | | identical in every spectrum |
-| Ultraviolet to infrared totals of M101, M82, NGC 1316, NGC 4526 and NGC 5584 | | same fluxes and masses |
+| Comparison | Version 0.10.0 | Version 0.11.0 | Version 0.12.0 |
+|---|---|---|---|
+| 779 published hosts: centres that agree | 752 | 752 | 752 |
+| Of these graded `firm`: agree / all | 646 / 653 | 646 / 653 | 653 / 660 |
+| Mass against GSWLC-X2, 446 galaxies (Kroupa scale) | −0.065 dex, NMAD 0.089 | −0.066 dex, NMAD 0.087; 18 galaxies move by more than 0.02 dex | the same; one galaxy moves, by −0.36 dex |
+| Star-formation rate, the star-forming ones among them | −0.005 dex, NMAD 0.194 | −0.004 dex, NMAD 0.192 | the same |
+| SALT2 against ZTF DR2, 60 supernovae, default settings | Δx1 +0.004 (NMAD 0.053), Δc 0.000 (0.010) | the same; with one model error per night Δx1 +0.014 (0.055), Δc 0.000 (0.008) | Δx1 +0.004 (0.052), Δc 0.000 (0.009) |
+| Si II λ6355 velocity and strength, 514 ZTF DR2 spectra | | identical in every spectrum | identical |
+| Ultraviolet to infrared totals of M101, M82, NGC 1316, NGC 4526 and NGC 5584 | | same fluxes and masses | the same |
 
-The 18 galaxies all lie at z > 0.2, where the ultraviolet slope of the dust is now free. One of them got clearly worse: its mass fell by 0.59 dex and is now 0.86 dex below the published one, with the grade `weak`. Another came 0.46 dex closer.
+The galaxy that moves in 0.12.0 has no red band, so its mass now rests on the new default prior; it moves away from the published mass, 1.04 dex below instead of 0.68, and carries the flag `no_red_band` and the grade `weak`. The 18 galaxies of 0.11.0 all lie at z > 0.2, where the ultraviolet slope of the dust is now free. One of them got clearly worse: its mass fell by 0.59 dex and is now 0.86 dex below the published one, with the grade `weak`. Another came 0.46 dex closer.
 
 Version 0.9.2 gave 751 hosts and 643 of 650 `firm` ones. The rules for hosts changed the class of 12 of the 779 supernovae. Six became `firm`, all with the published centre. Three with the published centre went from `firm` to `doubtful`, because two spectra of the galaxy disagree. These records were used to write the rules, so this shows that nothing got worse; it does not calibrate them.
 
@@ -106,6 +106,10 @@ One host rule differs from the original on purpose. A redshift from a galaxy cat
 | **SALT3-NIR against SNANA** (`SALT3.P22-NIR`, same photometry, filters, dust and windows; REAL public DES-SN5YR, griz) | 1,551 | $\Delta m_B = 0.000$ (NMAD 0.003), $\Delta x_1 = 0.000$ (0.028), $\Delta c = 0.000$ (0.002). The 300 that plain sncosmo loses agree as well: 0.003, 0.032, 0.002. Errors 2 to 5 % smaller than SNANA's |
 | The same with SALT3 (`SALT3.K21-Frag`) | 1,581 | −0.001 (0.004), −0.001 (0.038), 0.000 (0.004); errors 4 to 6 % smaller |
 | **A SALT3 surface from a folder against SNANA** (`SALT3.DOVEKIE` of the DES-Dovekie release, same setup and data) | 1,466 | $\Delta m_B = 0.000$ (NMAD 0.003), $\Delta x_1 = 0.002$ (0.030), $\Delta c = 0.000$ (0.002), no trend of distance with redshift. Errors 3 to 6 % smaller than SNANA's. |
+| **Own integration and least squares (since 0.12) against sncosmo's**: band fluxes with `salt2`, `salt3`, `salt3-nir`, two dust laws, z 0.03 to 1.1 | 4,000 points | Equal to 1e-15 of the peak flux |
+| The same, whole fits of REAL DES-SN5YR with `salt3`, `salt3-nir` and `SALT3.DOVEKIE` | 1,635 each | Quality the same for 4,901 of 4,905. Parameters differ by 0.004 of their errors (NMAD), errors by 0.03 % in the median. Against SNANA nothing changes: 1,468 with `SALT3.DOVEKIE`, 0.000 (0.002), 0.002 (0.027), 0.000 (0.002) |
+| The same, REAL ZTF DR2 with `salt3`, `salt2` and `salt3-nir` | 449, 225, 225 | Parameters differ by 0.004 of their errors (NMAD). The quality changes for 2 or 3 in each, all with few points or a bad fit |
+| Fits that had not settled | 1,598 `ok` DES fits | 8 with `salt3` move by more than 0.2 of their errors, one by 2.6. In noisy curves the solution and its model errors changed in turns, and version 0.11 kept whichever came last. Now they agree with each other |
 | SALT3 on nearby, well measured supernovae (CSP, CfA and others, most of them used to train the model) | 142 | Median $\chi^2$ per degree of freedom 0.56, largest 2.6; none called `poor_fit` |
 | $\Delta m_{15}(B)$ vs. Krisciunas+17 (CSP) | 58 | $-0.005$ mag (NMAD 0.034) |
 | Peak epoch vs. Krisciunas+17 (CSP) | 58 | $-0.06$ d (NMAD 0.23) |
@@ -260,6 +264,7 @@ With `order=3, psf_err=0` the fluxes are identical to the original code on 253 i
 | One bad pixel on the source (synthetic) | S/N 20–1000 | Largest error that stays `usable`: 33% at S/N 20, 12% at 50, 7–10% from 100 on |
 | Fake-SN injection on blank sky (synthetic) | 2,856 | $0.9993 \pm 0.0004$; with other random seeds $1.0004 \pm 0.0004$ |
 | Fake-SN injection on host light (synthetic) | 3,397 | $1.0000 \pm 0.0004$; true error requires $1.18\times$ scaling |
+| Stars on Roman's 0.11″ pixels, F062 to F184 (synthetic, no noise; `tests/validate_undersampled.py`) | 60 per band | PSF stamp 4 times finer than the image: flux error 0.01 to 0.10 %, scatter 0.01 to 0.04 %. Stamp on the image's pixels: $-9.1$ (scatter 3.8), $-8.3$, $-7.2$, $-4.4$, $-1.4$ and $0.0$ % (0.07) |
 
 Two fixes came from inspecting early runs: masking internal invalid pixels (fixed a $-15\%$ drop on one SN) and expanding baseline estimation from 8 sparse epochs to the 20 nearest epochs (fixed 3.5% and 9% offsets on 2 / 6 SNe). Injections use the PSF of the fit, and DR2 uses the same PSF stamps, so neither tests an error of the PSF model. The aperture-to-PSF ratio (`ap_ratio`) does.
 
@@ -369,7 +374,7 @@ Synthetic SN positions planted inside real spec-$z$ galaxies (630 DESI DR1, 110 
 
 A new draw of 1,151 synthetic positions in 410 other real galaxies gave the right host for 99.5% of the `firm` answers when the host has a spectrum, and 99.3% when it has none. With hidden hosts counted at their expected share it is 99.2%.
 
-On the held-out half, predicted $P(\text{host})$ is on the safe side, with hidden hosts counted at their expected share: bins with mean predicted 0.85, 0.93, 0.97 and 0.996 are right in 0.96, 0.97, 0.996 and 0.997 of cases.
+On the held-out half, predicted $P(\text{host})$ is on the safe side above 0.8, with hidden hosts counted at their expected share: bins with mean predicted 0.71, 0.87, 0.93, 0.97 and 0.997 are right in 0.62 ± 0.06, 0.995, 0.97, 0.999 and 0.998 of cases.
 
 **Two galaxies in the light.** Real hosts at z = 0.03–0.3 were placed side by side (synthetic pairs), and positions were drawn where each holds at least 2% of the light. Since version 0.9.0 `p_host` counts the light of every catalogued galaxy at the supernova, weighted by redshift evidence, whether or not a catalogue named it. Held-out half, 129 fields:
 
@@ -392,8 +397,34 @@ The fitted weight of the others' light is 1.21 ± 0.15; 1 would mean that the su
 | Version 0.9.0, with the search circle below | 751 | 653 / 660 |
 | Version 0.9.0, with the light of every other galaxy in `p_host` | 751 | 643 / 650 |
 | Version 0.10.0, with redshifts taken from the supernova kept apart from those of the galaxy | 752 | 646 / 653 |
+| With the measured share of hidden hosts (next paragraph) | 752 | 653 / 660 |
 
 These records were inspected while the rules were developed. They show that nothing got worse; they are no independent calibration. The published positions may share errors with the catalogues, and agreement in position does not prove that a galaxy is the true host. The third step took the grade `firm` from 27 matches, of which 19 were right; the last step took it from 18 and gave it to 8, and all these 26 agree with the published host.
+
+**The share of hidden hosts.** `p_none` starts from the share of supernovae whose host is fainter than the catalogue. The first version of that share came from a mass function and a fixed mass-to-light ratio. At r = 23.5 and z 0.6–1 it gave 16 %, where REAL galaxies in COSMOS give 61 %. It is now taken from the observed light of REAL galaxies in two other fields (55 %). The terms that weigh the evidence had to be fitted again. In the first fit, hidden hosts were made by taking any galaxy out of the catalogue. Of the galaxies then named, 61 % were satellites or pieces of the one removed, so the fit learned that a galaxy close to the supernova means little. Now only hosts fainter than r = 21, empty sky and two deep fields are used. The third field and half of the planted positions are kept for the test.
+
+28,000 SYNTHETIC positions in REAL deep fields, redshift known to 0.001 or 0.08, new positions:
+
+| Depth | Hidden hosts | Mean `p_none`, before | Now | Log loss of `p_host`, before | Now | `firm`: wrong / all, before | Now |
+|---|---|---|---|---|---|---|---|
+| r = 23.5 | 0.597 | 0.540 | 0.605 | 0.091 | 0.075 | 15 / 2,131 | 16 / 2,228 |
+| r = 25.4 | 0.287 | 0.227 | 0.276 | 0.127 | 0.102 | 14 / 3,594 | 20 / 3,963 |
+| r = 26.6 | 0.128 | 0.091 | 0.103 | 0.137 | 0.125 | 41 / 4,453 | 58 / 4,910 |
+| Roman, H = 26.2 | 0.026 | 0.043 | 0.039 | 0.090 | 0.085 | 37 / 5,357 | 55 / 5,875 |
+
+The Roman row uses 26.2 as if it were a depth in r. With 27.2 (galaxies this faint are 1 mag fainter in r than in H) the mean `p_none` is 0.026.
+
+| Predicted, all depths | 0.35 | 0.66–0.68 | 0.85 | 0.93 | 0.97 | 0.995 |
+|---|---|---|---|---|---|---|
+| `p_host`: right | 0.40 | 0.65 | 0.83 | 0.91 | 0.95 | 0.994 |
+| `p_none`: hidden | 0.45 | 0.74 | 0.89 | 0.92 | 0.95 | 0.993 |
+| `p_none` before: hidden | 0.52 | 0.89 | 0.98 | 0.996 | – | – |
+
+The table holds all three fields. Other positions with another law of offsets, host rates by mass alone and other redshift errors (5,000 for each depth, redshift known), only in the field kept aside: log loss of `p_none` 0.035, 0.056, 0.066 and 0.021 (0.091, 0.120, 0.094 and 0.034 before); `p_host` of 0.67, 0.86, 0.93, 0.97 and 0.997 is right in 0.62, 0.88, 0.92, 0.98 and 0.997. That field did help to choose which terms `p_none` has.
+
+Near and with the Legacy Surveys, the case of most users, little changes. 4,300 other SYNTHETIC positions in and beside 619 REAL DESI galaxies, redshift known, hidden hosts (empty sky and satellites) at their expected share: log loss of `p_host` 0.065, 0.031, 0.057 and 0.092 at z below 0.03, 0.03-0.1, 0.1-0.3 and 0.3-0.6 (0.065, 0.032, 0.059 and 0.093 before). Of the true hosts 90, 94, 93 and 89 % are `firm` (90, 93, 91 and 86 % before), and 0.1, 0.3, 0.7 and 1.4 % of the `firm` ones are wrong (0.3, 0.3, 0.7 and 1.4 %). In a second test of bright galaxies taken out of all catalogues 11.0 % of 2,922 answers are `firm` (8.7 % before); 93 % of these name a piece or satellite within 2.5 half-light radii or 3 arcsec of the lost galaxy.
+
+Both measures are better in each of five redshift bins from 0.1 to 2.5. In the field kept aside, the terms for `p_none` alone give a log loss of 0.049 (0.077 before). On the planted half kept aside, in REAL catalogues, they give 0.047 (0.058 before, if the new share is true) and `p_host` 0.056 (0.057). The price: when a bright galaxy is taken out of all catalogues, a neighbour is `firm` in 9.0 % of the cases (7.4 % before). With hosts fainter than r = 21 it is 1.9 % in both versions, on empty sky 7 of 170 (3 before).
 
 **Search circle and survey gaps.** The image vote used to stop at 30 kpc. Since version 0.9.0 it also takes a galaxy within 5 light radii, inside 60″ (120″ below z = 0.02) and 100 kpc. Where the Legacy Surveys have a gap, Pan-STARRS gives the vote. The limit of 5 light radii was chosen with the planted set and the 40 supernovae; the last three rows are the check on other data.
 
@@ -540,7 +571,34 @@ The SYNTHETIC curves hold SALT3 itself, with one draw of its model error per ban
 | Roman passband per detector | 100 SYNTHETIC curves per redshift | Distance shift 0.004 mag or less with the detector's curve; -0.013 ± 0.005 at z = 0.9 and +0.015 ± 0.008 at z = 1.3 with one curve for all |
 | Rubin reader | 81 public light curves | Same rows and counts as the reader it replaces |
 
-Time per fit on one laptop core: 0.3 s (LSST wide), 0.4 to 0.6 s (LSST deep, up to 3,000 visits), 1.0 s (Roman). `fit_salt_photoz` takes 4 to 6 times as long.
+Time per fit on one laptop core, in seconds, with version 0.11 in brackets: LSST wide 0.015 (0.3), LSST deep with 2,500 visits 0.06 (0.6), Roman 0.02 (0.9). `fit_salt_photoz` takes 0.15 to 0.3 (1.5 to 4.3) and `salt_redshift_scan` with 18 redshifts 0.1 to 0.2 (0.7 to 2.0).
+
+### Photometric redshifts of REAL supernovae
+
+Public DES-SN5YR light curves (griz), `SALT3.DOVEKIE`, and the photometric redshifts of their hosts from the Legacy Surveys DR10 (Zhou et al., from models that had not seen the galaxy's own spectrum; median error 0.022). The answer is the fit at the spectroscopic redshift of the host. 1,378 supernovae of the DES Hubble diagram with a classifier's P(Ia) above 0.5 that pass the cuts at the photometric redshift.
+
+| | Scatter (NMAD) | Pull width | Beyond 3 errors |
+|---|---|---|---|
+| Redshift: host alone | 0.0220 | 0.95 | 1.8 % |
+| Redshift: `salt_redshift_scan` with the host's as prior | 0.0132 | 1.01 | 2.5 % |
+| Redshift: `fit_salt_photoz` | 0.0126 | 1.27 | 7.5 % |
+| Colour: fit at the photometric redshift | 0.039 | 1.36 | 13 % |
+| Colour: scan, averaged over the redshift | 0.025 | 1.00 | 2.8 % |
+| Colour: `fit_salt_photoz` | 0.023 | 1.24 | 8.8 % |
+
+In mB and x1 the scan has pull widths of 0.86 and 0.92. Its mean colour is 0.005 ± 0.001 too red, a fifth of its error. For a population fit take the scan: one redshift with one error hides the second solution of a tenth of the curves (`z_ambiguous`, 112 of 1,378). The test found two faults of the scan, repaired in 0.12: redshifts where the solution did not settle, and hosts whose redshift error reaches redshifts without any band. Version 0.11 lost 6 of these supernovae, 0.12 none.
+
+**From these to the step.** The same 1,832 supernovae at P(Ia) > 0.5 in both routes (`tests/des_photoz/`, 100 paired resamplings), host masses from griz at each redshift, one colour slope. Photometric minus spectroscopic:
+
+| Route | Step (mag) | alpha | beta |
+|---|---|---|---|
+| `salt_redshift_scan` with `popfit.photoz_alternatives` | −0.014 ± 0.009 | −0.010 ± 0.003 | −0.03 ± 0.04 |
+| Redshift error given only as a distance error | +0.027 | −0.009 | −0.04 |
+| 1,938 candidates of any type with P(Ia) and a second kind, first route | −0.010 | −0.006 | −0.03 |
+
+So alpha comes out 6 % low. Two things do not hold on a sample of this size. With dust and intrinsic colour fitted apart, the intrinsic slope is lower by 0.4 at an error of 0.16, while the sum of the parts agrees: do not read that split from photometric redshifts. And cuts on colour and width at the photometric redshift lose 17 % of the good type Ia in low-mass hosts but 5 % in massive ones, because faint galaxies have worse photometric redshifts; `popfit` does not know this loss.
+
+Limits: the classifier had been given the spectroscopic redshift, and three in four of these hosts are bright enough to have had a spectrum in the training set of the photometric redshifts. Hosts of an LSST sample will be fainter.
 
 ### Uncertain hosts in a deep survey
 
@@ -563,7 +621,7 @@ Of 34,047 `firm` hosts in this test 187 are wrong. In `tests/validate_hosts_deep
 
 ### Host masses at z 0.2–2.5 and the footing of a sample
 
-`python tests/validate_hostsed_highz.py`, 2,819 REAL COSMOS2020 galaxies (i < 25), 2,613 where LePhare and EAZY agree on the redshift. Median (NMAD) of log M in dex, default settings:
+`python tests/validate_hostsed_highz.py`, 2,819 REAL COSMOS2020 galaxies (i < 25), 2,613 where LePhare and EAZY agree on the redshift. Median (NMAD) of log M in dex, `prior="flat"` (the default up to version 0.11):
 
 | z | all bands - LePhare | u to y - all | + J | + J, H | share above 10: u to y / all |
 |---|---|---|---|---|---|
@@ -578,7 +636,46 @@ The shares come from 2,498 of the galaxies. P(log M > 10), mean against the shar
 
 `same_footing`, table from one half of the galaxies, tried on the other half with u to y: share above 10 called / expected / with all bands 0.25/0.21/0.20, 0.37/0.28/0.30, 0.45/0.33/0.29, 0.55/0.37/0.45, 0.78/0.38/0.35 at z 0.5-0.8 ... 2-2.5; part of a step left, expected / real 0.81/0.79, 0.77/0.80, 0.71/0.65, 0.68/0.81, 0.48/0.44. On 91 REAL Euclid Q1 galaxies, griz against griz + VIS Y J H: -0.01, 0.04, 0.13 dex at z 0.2, 0.4, 0.6 (50, 31, 8 galaxies), expected 0.01, 0.04, 0.13.
 
-SYNTHETIC hosts with histories, dust slopes and dust amounts that do not follow the fit's prior (3,000, z 0.3-2.5, i at 10 sigma): median bias at z 0.3-0.6, 0.6-0.9, 0.9-1.3, 1.3-1.8, 1.8-2.5: LSST +0.04, +0.06, +0.13, +0.20, +0.23; LSST + Roman F062 to F158 +0.02, +0.02, +0.03, +0.05, +0.13; LSST + Euclid +0.02, +0.01, +0.02, +0.04, +0.11. Statistical 68 / 95 % intervals cover 0.71-0.76 / 0.94-0.98, 0.67-0.77 / 0.92-0.99 and 0.68-0.76 / 0.94-0.98. Mean P(log M > 10) minus truth +0.047, +0.014, +0.014.
+**`prior="optical"`: masses without near-infrared bands.** Chosen on 436 of these galaxies, tested on 1,308 others; nothing was fitted to either. In this table `optical` replaces the history prior (`flat`) wherever no band beyond rest 0.6 micron sees the galaxy. u to y minus `flat` with all bands, median (NMAD) of log M in dex; class = the side of log M 10; step kept = the part of a mass step at 10 that is left:
+
+| z | n | `flat` | `optical` | wrong class: `flat`, `optical` | share above 10: `flat`, `optical`, all bands | step kept: `flat`, `optical` |
+|---|---|---|---|---|---|---|
+| 0.2-0.5 | 178 | +0.03 (0.04) | the same fits | 0.00, 0.00 | 0.14, 0.14, 0.14 | 1.00, 1.00 |
+| 0.5-0.8 | 300 | +0.15 (0.09) | +0.01 | 0.04, 0.00 | 0.28, 0.24, 0.23 | 0.84, 0.99 |
+| 0.8-1.1 | 358 | +0.24 (0.14) | +0.00 (0.11) | 0.11, 0.04 | 0.38, 0.27, 0.28 | 0.72, 0.92 |
+| 1.1-1.5 | 185 | +0.31 (0.13) | -0.02 (0.13) | 0.18, 0.06 | 0.49, 0.31, 0.30 | 0.62, 0.86 |
+| 1.5-2.0 | 175 | +0.27 (0.19) | -0.00 (0.17) | 0.17, 0.06 | 0.58, 0.39, 0.41 | 0.70, 0.88 |
+| 2.0-2.5 | 112 | +0.44 (0.27) | +0.07 (0.21) | 0.46, 0.21 | 0.79, 0.40, 0.34 | 0.43, 0.55 |
+
+By mass (all bands) at z 0.5-1.1, galaxies without red light: +0.06, +0.01, -0.04, -0.04, -0.04 dex below 9, at 9-9.5, 9.5-10, 10-10.5 and above (`flat` +0.27, +0.25, +0.21, +0.16, +0.09). Passive galaxies +0.00 (`flat` +0.13), star-forming ones -0.01 (+0.25). Against LePhare, whose masses use the near infrared: +0.04, +0.01, -0.05, -0.05, +0.03 from z 0.5 on. Mean P(log M > 10) up to z 2: 0.269 for a true share of 0.269 (`flat` 0.375), Brier score 0.026 (0.065).
+
+Where the shift comes from (327 galaxies of the first set, z 0.8-1.1 and 1.1-1.5): `flat` +0.25, +0.32; dust prior by mass alone +0.15, +0.24; star-formation prior alone +0.22, +0.25; delayed histories alone +0.06, +0.03; a continuity prior centred on the cosmic star-formation history (Madau & Dickinson 2014) +0.21, +0.26. SYNTHETIC galaxies at z 0.8 and 1.2, u to y at signal-to-noise 20, 40 each: with delayed histories `flat` is off by +0.25, +0.26 and `optical` by -0.03, -0.01; with histories from the continuity prior +0.04, +0.01 and -0.11, -0.21. Not for galaxies with red light: on 217 REAL SDSS galaxies (z 0.01-0.30) against GSWLC-X2 the three priors give -0.15 dex, `flat` -0.07. With J and H added to u to y, 132 galaxies at z 1.6-2 and 2-2.5: `flat` 0.00, +0.19, `optical` -0.11, 0.00; class at 10 wrong for 0.11 and 0.10.
+
+**`prior="auto"`, the default.** A switch between the two priors moves a mass by their whole difference: 0.16 dex at rest 0.6 micron (68 galaxies, u to y), and 0.2 to 0.3 dex when J passes 3 sigma at z 0.8 to 1.5, because a band at 3 to 12 sigma does not yet show the old stars. So `auto` mixes draws of both. The share of `flat` rises from 0 to 1 between rest 0.55 and 0.65 micron and between 3 and 15 sigma of all light redward together; from z 1.6 on the wavelengths are 0.05 micron shorter, from the 132 galaxies above. Tried on 446 other REAL COSMOS2020 galaxies (i < 25, z 0.2-2.5) and on the REAL SDSS galaxies with GSWLC-X2 masses. Minus `flat` with all bands, median (NMAD) in dex:
+
+| Bands | z | n | `flat` | `auto` | wrong class at 10: `flat`, `auto` | Brier score of P(log M > 10): `flat`, `auto` |
+|---|---|---|---|---|---|---|
+| u to y | 0.2-0.5 | 66 | +0.04 (0.05) | +0.04 (0.05) | 0.02, 0.02 | 0.008, 0.008 |
+| u to y | 0.5-0.8 | 110 | +0.15 (0.11) | +0.03 (0.07) | 0.06, 0.01 | 0.027, 0.013 |
+| u to y | 0.8-1.1 | 111 | +0.24 (0.17) | +0.01 (0.12) | 0.12, 0.05 | 0.076, 0.032 |
+| u to y | 1.1-1.5 | 89 | +0.31 (0.12) | -0.01 (0.12) | 0.18, 0.03 | 0.117, 0.031 |
+| u to y | 1.5-2.0 | 50 | +0.24 (0.16) | -0.02 (0.14) | 0.12, 0.08 | 0.086, 0.058 |
+| u to y | 2.0-2.5 | 20 | +0.46 (0.41) | +0.03 (0.35) | 0.40, 0.20 | 0.267, 0.164 |
+| u to y, J, H | 1.5-2.0 | 50 | +0.02 (0.09) | -0.01 (0.08) | 0.02, 0.02 | 0.034, 0.032 |
+| u to y, J, H | 2.0-2.5 | 20 | +0.11 (0.19) | -0.04 (0.15) | 0.15, 0.05 | 0.106, 0.045 |
+| u g r i | 0.2-0.5 | 66 | +0.08 (0.13) | -0.02 (0.12) | 0.03, 0.03 | 0.015, 0.017 |
+| u g r i | 0.5-0.8 | 110 | +0.21 (0.14) | -0.07 (0.16) | 0.04, 0.05 | 0.031, 0.028 |
+| g r i | 0.2-0.5 | 66 | +0.13 (0.11) | +0.02 (0.10) | 0.02, 0.02 | 0.010, 0.008 |
+| u g r | 0.2-0.5 | 66 | +0.24 (0.18) | -0.03 (0.16) | 0.02, 0.03 | 0.018, 0.025 |
+| g r z at 4 to 6 sigma | 0.2-0.5 | 66 | +0.16 (0.26) | -0.07 (0.26) | 0.03, 0.02 | 0.024, 0.023 |
+| u g r, SDSS galaxies | 0.01-0.3 | 438 | +0.09 (0.06) | +0.03 (0.06) | 0.03, 0.03 | 0.025, 0.025 |
+| GALEX NUV, g r, SDSS galaxies | 0.01-0.3 | 326 | +0.06 (0.05) | +0.01 (0.07) | 0.05, 0.04 | 0.031, 0.035 |
+
+Against GSWLC-X2 itself u g r give +0.02 with `flat` and -0.03 with `auto`, NUV g r -0.01 and -0.07; all bands together lie 0.07 below that catalogue, so `auto` agrees better with the package's own masses and `flat` with GSWLC-X2. With J at 3, 6, 12 and 25 sigma added to u to y (58 galaxies, z 0.8-1.1): `flat` +0.20, +0.13, +0.06, +0.02, `auto` -0.02, +0.03, +0.03, +0.02. Between redshifts 0.03 apart log M of one galaxy changes by at most 0.05 dex (median of 12 galaxies, z 0.53-0.80), with a switch at 0.6 micron by 0.13, with `flat` by 0.08. `fit_pz` with u to y and an error of 0.03 (1 + z), 37 galaxies at z 0.5-0.8: +0.14 (0.06) with `flat`, +0.01 (0.04) with `auto`; the mean P(log M > 10) is off by 0.074 and 0.008. SYNTHETIC galaxies at z 0.8 and 1 in which most stars are old, u to y: `flat` +0.01, `optical` -0.17; with Dn4000 and H-delta +0.01 and -0.14.
+
+Time per host on one laptop core, before and after the version that sums only models that can matter (same numbers to 1e-9): `fit` with u to y 0.37 and 0.15 s, 28 SDSS galaxies from GALEX to WISE 0.71 and 0.14 s, `fit_pz` with 26 redshifts 6.5 and 2.7 s.
+
+SYNTHETIC hosts with histories, dust slopes and dust amounts that do not follow the fit's prior (`prior="flat"`, 3,000, z 0.3-2.5, i at 10 sigma): median bias at z 0.3-0.6, 0.6-0.9, 0.9-1.3, 1.3-1.8, 1.8-2.5: LSST +0.04, +0.06, +0.13, +0.20, +0.23; LSST + Roman F062 to F158 +0.02, +0.02, +0.03, +0.05, +0.13; LSST + Euclid +0.02, +0.01, +0.02, +0.04, +0.11. Statistical 68 / 95 % intervals cover 0.71-0.76 / 0.94-0.98, 0.67-0.77 / 0.92-0.99 and 0.68-0.76 / 0.94-0.98. Mean P(log M > 10) minus truth +0.047, +0.014, +0.014.
 
 `fit_pz` with catalogue p(z): 1,144 SYNTHETIC hosts, z 0.3-1.6, sigma_z 0.03 (1 + z), 5 % outliers. Coverage 68 / 95 %: LSST 0.62/0.91 at the point redshift, 0.66/0.96 with the table, 0.68/0.96 from percentiles, 0.70/0.97 at the true redshift; LSST + Euclid 0.63/0.91, 0.71/0.97, 0.69/0.96 (point, table, true).
 
@@ -611,6 +708,17 @@ What a wrong assumption costs the grey step, in units of 0.001 mag, for dust tha
 | A bent width slope | +6 / +6 |
 | Drifts with redshift in x1, colour, dust, M or the step; selection that also follows redshift or colour | +1 or less |
 | Heavy tails of the scatter; a 10 mmag colour calibration error that swings with redshift | −2 / −1 and +2 / +2 |
+
+**Time (December 2026).** A large sample now needs about 30 evaluations of the likelihood with all rows instead of 70 to 120, and each takes two thirds of the time. One core, the same SYNTHETIC samples with the code before and after:
+
+| Sample | Before | After | Largest change of a parameter, of an error |
+|---|---|---|---|
+| 20,000 supernovae, near | 26 s | 8 s | 0.0003 errors, 0.02 % |
+| 100,000 supernovae, near | 115 s | 31 s | 0.0017 errors, 0.02 % |
+| 5,000 with nine redshifts each | 77 s | 31 s | 0.0002 errors, 0.06 % |
+| 9,000 with almost no dust | 50 s | 12 s | 0.0003 errors, 0.5 % |
+
+Twenty other samples (limits per supernova or fitted, two surveys, candidate hosts, a slope that changes with redshift, bends, templates, a second kind with and without a classifier, dust of shape 2) agree to 0.001 errors in the parameters and 0.5 % in the errors. A bootstrap draw takes a third of the time.
 
 ### Photometric redshifts, uncertain hosts and limits per supernova (`popfit`)
 
@@ -719,7 +827,7 @@ Fit minus truth ± error of the mean:
 
 The last two lines hardly differ, because the hosts of this world have two separate peaks in mass and few lie near the limit. With one broad mass function they differ by 0.017 (table above). Against the fit at the true redshifts of the same supernovae the scan is off by +0.003 ± 0.001 and `photoz_alternatives` by +0.005 ± 0.001, a third and half of the error of one sample (0.010).
 
-`salt_redshift_scan` on 240 of these curves: the true redshift lies inside the 68 % interval for 0.66 and inside the 95 % interval for 0.93 of them. `z_lc` of `salt_z_response` in low-mass hosts, whose redshift is uncertain by 0.04 (1 + z): 1.5 to 2.5 times its error, with 3 to 28 % beyond 4 errors. `fit_salt_photoz` there: right below z = 0.4, 1.8 times its error above, with a tenth beyond 4 errors.
+`salt_redshift_scan` on 240 of these curves: the true redshift lies inside the 68 % interval for 0.66 and inside the 95 % interval for 0.93 of them. `z_lc` of `salt_z_response` in low-mass hosts, whose redshift is uncertain by 0.04 (1 + z): 1.5 to 2.5 times its error, with 3 to 28 % beyond 4 errors. `fit_salt_photoz` there, when it still chose between two redshifts by chi2 alone: right below z = 0.4, 1.8 times its error above, with a tenth beyond 4 errors. It now compares likelihoods, with ln det of the covariance. On other SYNTHETIC curves of the LSST wide survey at z = 0.42 to 0.75, with the same error of 0.04 (1 + z), the share beyond 4 errors fell from 35 of 321 to 19 of 349 and the scatter from 2.9 to 1.9 errors; that of the colour fell from 2.0 to 1.3. On 270 REAL DES curves with a made-up error of 0.05 (1 + z), 28 instead of 39 are beyond 4 errors of the spectroscopic redshift.
 
 ### From Hosts to w0 and wa (`hostbias`, forecasts in `cosmoshift`)
 

@@ -8,7 +8,7 @@
 **Give it a supernova's name. Get its host galaxy, spectra and ZTF light curve, with errors and sources.**
 
 [![CI](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml/badge.svg)](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.11.2-D97706)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.12.0-D97706)](CHANGELOG.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-2563EB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0D9488)](LICENSE)
 
@@ -86,14 +86,15 @@ Each picture is made by a script in [`examples/`](examples/README.md), from publ
 
 ## Tested against published data
 
-Hosts, masses, light-curve fits and line velocities were run again with version 0.11.0. The other two rows are from 0.9.0; the [validation record](docs/VALIDATION.md) says what was repeated.
+Hosts, masses, light-curve fits and line velocities were run again with version 0.12.0. The rows on large galaxies and on ZTF images are from 0.9.0; the [validation record](docs/VALIDATION.md) says what was repeated.
 
 | Question | Test | Result |
 |---|---|---|
-| Is it the published galaxy? | 779 supernovae from five samples | 752 agree; of 653 graded `firm`, 646 |
+| Is it the published galaxy? | 779 supernovae from five samples | 752 agree; of 660 graded `firm`, 653 |
 | Is the stellar mass right? | 446 SDSS galaxies against GSWLC-X2 | −0.07 dex, scatter 0.09 |
 | Also for large nearby galaxies? | 60 galaxies against z0MGS | −0.05 dex, scatter 0.10 (catalogue photometry: −0.34, 0.50) |
 | Are light-curve fits right? | 60 SALT2 fits against ZTF DR2 | x1 +0.004, scatter 0.05; c 0.000, scatter 0.010 |
+| And with a photometric redshift? | 1,378 DES supernovae with the redshifts of the Legacy Surveys | redshift scatter 0.022 → 0.013 with the light curve, its errors right (pull width 1.01) |
 | Is photometry on ZTF images right? | 105 epochs of 6 supernovae against ZTF DR2 | flux ratio 1.000; with its own baseline 0.995–1.005 per supernova |
 | Are line velocities right? | 476 spectra against Burgaz et al. 2025 | −96 km/s, scatter 233 |
 

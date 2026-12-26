@@ -476,6 +476,32 @@ class Simulation(unittest.TestCase):
         with self.assertRaises(ValueError):
             S.truth_residuals(fr.assign(CID=["a", "b", None]), truth.assign(CID=[None, "b", "a"]))
 
+    def test_ids_read_as_floats(self):
+        # pandas turns an integer CID column with an empty cell into floats: 101.0 is the CID 101 for SNANA and for a join
+        a = pd.DataFrame(dict(CID=[101, 102, 103], IDSURVEY=[1, 1, 2], x1=[.1, .2, .3], x1ERR=.1, SIM_x1=0.))
+        b = a.assign(CID=a.CID.astype(float), IDSURVEY=a.IDSURVEY.astype(float))
+        self.assertEqual(S.compare_fitres(a, b, on=("CID", "IDSURVEY"))[0]["n_common"], 3)
+        self.assertEqual(S.compare_fitres(a.astype({"CID": str}), b)[0]["n_common"], 3)
+        self.assertEqual(S.truth_residuals(a, b)[1]["x1"]["n"], 3)
+        self.assertEqual(S.split_ids(b.CID, 1), [["101", "102", "103"]])
+        self.assertEqual(S.split_ids(["2004ef", "007", " 12 "], 1), [["2004ef", "007", "12"]])
+        with self.assertRaises(ValueError):
+            S.split_ids([1.2345678901234567e18], 1)
+
+    def test_peak_date_under_both_names_and_codes_for_no_truth(self):
+        # SYNTHETIC. snlc_fit writes SIM_PKMJD, the HEAD file SIM_PEAKMJD; a core-collapse event has -9 for x1.
+        fr = pd.DataFrame({"CID": list("abcd"), "x1": [1., 2., 3., 0.], "x1ERR": .1, "PKMJD": [11., 21., 31., 41.], "PKMJDERR": .5,
+                           "SIM_x1": [.9, 2.1, 3.1, -9.], "SIM_PKMJD": [10., 20., 30., 40.]})
+        head = fr.rename(columns={"SIM_x1": "SIM_SALT2x1", "SIM_PKMJD": "SIM_PEAKMJD"})[["CID", "SIM_SALT2x1", "SIM_PEAKMJD"]]
+        for args in ((fr,), (fr.drop(columns=["SIM_x1", "SIM_PKMJD"]), head), (fr, None, (("x1", "SIM_x1"), ("PKMJD", "SIM_PEAKMJD")))):
+            rows, result = S.truth_residuals(*args)
+            self.assertEqual(rows.d_PKMJD.tolist(), [1.] * 4)
+            self.assertNotIn("PKMJD", rows.attrs["pairs_skipped"])
+            self.assertTrue(np.isnan(rows.d_x1[3]))
+            self.assertEqual((rows.attrs["n_placeholder"], result["x1"]["n"], result["x1"]["n_pull"]), ({"x1": 1}, 3, 3))
+            self.assertLess(result["x1"]["pull_sd"], 2)
+            self.assertAlmostEqual(result["x1"]["pull_nmad"], 0, places=6)
+
     def test_sim_input(self):
         env = {"SNDATA_ROOT": "/x"}
         self.assertEqual(S.check_sim_input(SIM, env=env), [])

@@ -20,6 +20,14 @@ def tractor_rows(rows):
 
 
 class Prior(unittest.TestCase):
+    def test_evidence_without_the_choice_of_prior_takes_the_default_one(self):
+        # MODEL was fitted with unseen_share: evidence written by hand or read from a table with a gap must not fall back to the older prior.
+        ev = dict(score=6, d_dlr=0.8, d_other=9.0, rivals=0.0, spec="none", phot="none", z=0.9, depth_r=23.5, n_fam=1, p_chance=0.005, catalog="LS", profile=True)
+        new, old = (H.probability(dict(ev, deep_unseen=k)) for k in (True, False))
+        self.assertGreater(new[1], 2 * old[1])
+        self.assertEqual(H.probability(ev), new)
+        self.assertEqual(H.probability(dict(ev, deep_unseen=np.nan)), new)
+
     def test_unseen_prior_grows_with_redshift_and_shrinks_with_depth(self):
         p = [H.unseen_prior(z, 23.5) for z in (0.02, 0.1, 0.3, 0.6, 1.0)]
         self.assertTrue(np.all(np.diff(p) > 0))
@@ -40,6 +48,24 @@ class Prior(unittest.TestCase):
         far = dict(base, d_dlr=4.0, d_other=4.4)
         self.assertGreater(H.probability(base)[0], H.probability(far)[0])
         self.assertGreater(H.probability(far)[1], H.probability(base)[1])
+
+    def test_a_galaxy_next_to_the_transient_is_no_accident_even_where_most_hosts_are_hidden(self):
+        """65 % of hosts are hidden at z .9 and r 23.5.  A galaxy within a light radius is then still the host; one 4 radii out is not.
+        Planted in REAL deep fields, 1 of 100 galaxies named for a hidden host lies within one radius, and half lie beyond 3.5."""
+        near = dict(score=6, d_dlr=0.8, d_other=9.0, rivals=0.0, spec="none", phot="none", z=0.9, depth_r=23.5, n_fam=1, p_chance=0.005, catalog="LS", profile=True, deep_unseen=True)
+        far = dict(near, d_dlr=4.0, p_chance=0.15)
+        self.assertLess(H.probability(near)[1], 0.02)
+        self.assertGreater(H.probability(near)[0], 0.95)
+        self.assertGreater(H.probability(far)[1], 0.8)
+        fits, not_fits = (H.probability(dict(far, d_dlr=2.0, p_chance=0.02, phot=k))[1] for k in ("ok", "no"))
+        self.assertLess(3 * fits, not_fits)          # a photo-z that excludes the transient's redshift makes a hidden host likelier
+
+    def test_an_empty_field_at_high_redshift(self):
+        c = H.candidates_from_tractor(tractor_rows([dict(ra=150.0 + 40 * A, dec=0.0, flux_r=30.0)]))
+        c["depth_r"] = 23.5
+        for z, low, high in ((0.1, 0.2, 0.5), (0.5, 0.8, 0.95), (0.9, 0.97, 1.0)):       # with the prior of version 0.11: .30, .77, .85
+            d = H.decide(150.0, 0.0, z, [], [c], rules=H.NEARBY)
+            self.assertTrue(low < d.p_none < high, (z, d.p_none))
 
     def test_an_empty_answer_says_how_likely_a_hidden_host_is(self):
         d = H.decide(150.0, 0.0, 0.3, [], [], tried={"DLR", "CAT"}, rules=H.NEARBY)

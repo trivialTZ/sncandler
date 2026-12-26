@@ -171,6 +171,8 @@ def anchor(mjd, flux, err, snr=5.0):
 def peak(mjd, flux, err, z_hel=0.0, t_ref=None, deltas=(15.0,), window=(-20.0, 50.0), ell_bounds=ELL, zp=None, n_draws=500, seed=0, *, flux_cov=None):
     """Time and flux of maximum and Delta m over rest-frame `deltas` days (15 -> dm15; -10 -> rise) for one band.
 
+    With many visits per night (Rubin's deep fields) give nightly means, lightcurves.nightly: the time grows as the cube of the number of points.
+    SYNTHETIC, 40 visits in each of 23 nights: 0.7 s, from the means 0.02 s, and dm15 agrees to 0.0004 mag.
     For correlated noise, flux_cov is the full measurement covariance in the order and squared units of flux. Its
     diagonal replaces err and its submatrix within the rest-frame window is used in the GP.
     Returns a dict: t_max_mjd, t_max_err (observer days), peak_flux, peak_mag (if zp), dm<d> and dm<d>_err, peak_snr,

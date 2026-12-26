@@ -1033,7 +1033,7 @@ def find_host(ra, dec, z=np.nan, z_err=np.nan, extra_votes=(), photo_z=True, ver
     """One call from a position to an identified host, using public archives.
 
     Returns (HostDecision, problems, tables).  problems lists the archives that did not answer.
-    z: heliocentric; negative for the nearest galaxies.  nan, None or a sentinel such as -9 or -99 is no redshift.
+    z: heliocentric; negative for the nearest galaxies.  nan, None or a sentinel such as -9, -99 or 99 is no redshift.
     z_cmb: optional redshift for physical separation and mass proxy. Both use z as an approximation if omitted.
     refresh=True asks for fresh catalogue replies, including from the parallel position queries.
     nearby: below hosts.NEARBY.near_zmax (z = .03) also ask HyperLEDA, GLADE+ and 2MRS for catalogued galaxies with D25 sizes and
@@ -1079,7 +1079,7 @@ def _num(x):
     return x if np.isfinite(x) else np.nan
 
 
-RULES_REVISION = 7       # raise it with every change of the host rules or of what is fetched: rows saved under another number are decided again
+RULES_REVISION = 8       # raise it with every change of the host rules or of what is fetched: rows saved under another number are decided again
 
 
 def _batch_signature(options):

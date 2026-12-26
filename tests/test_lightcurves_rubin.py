@@ -303,6 +303,10 @@ class Salt(unittest.TestCase):
         self.assertLess(abs(s["z_best"] - full["z"]), 0.3 * full["z_err"])
         self.assertLess(abs((s["z_high"] - s["z_low"]) / 2 / full["z_err"] - 1), 0.25)
         self.assertLess(abs(s["z_best"] - Z), 4 * full["z_err"])
+        wide = L.salt_redshift_scan(t, zp, 1.0, 0.0, model="salt2")                 # the photometric redshift of a faint host: no band is left at z = 4
+        self.assertTrue(wide["ok"], wide["reason"])
+        self.assertGreater(len(wide["bands"]), 1)
+        self.assertLess(wide["z"].max(), 2)
         self.assertIn("points", L.salt_redshift_scan(t.iloc[:3], zp, e, 0.0, model="salt2")["reason"])
         for bad in ((zp, 0.0), (np.nan, e), (-0.1, e)):
             with self.assertRaises(ValueError):

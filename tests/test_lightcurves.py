@@ -1,6 +1,6 @@
 """Offline tests of lightcurves: SALT fits, forced-photometry cleaning, readers.  Every light curve and file here is SYNTHETIC.
 Run: python -m pytest -q tests/test_lightcurves.py"""
-import gzip, importlib.util, json, sys, tempfile, unittest, unittest.mock
+import gzip, importlib.util, json, pickle, sys, tempfile, unittest, unittest.mock
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np, pandas as pd
@@ -217,15 +217,15 @@ class FitSalt(unittest.TestCase):
 
     def test_bad_fit_covariance_does_not_become_a_measurement(self):
         from unittest.mock import patch
-        import sncosmo
-        fit = sncosmo.fit_lc
+        from sncandler import _saltcore
+        fit = _saltcore.fit
 
         def broken_fit(*args, **kwargs):
-            result, fitted = fit(*args, **kwargs)
-            result.covariance[1, 1] = -1.e-12
-            return result, fitted
+            result = fit(*args, **kwargs)
+            result.cov[1, 1] = -1.e-12
+            return result
 
-        with patch("sncosmo.fit_lc", broken_fit):
+        with patch.object(_saltcore, "fit", broken_fit):
             r = self.fit(self.curve(), t0=T0)
         self.assertFalse(r["converged"])
         self.assertIn("covariance", r["reason"])
@@ -282,23 +282,23 @@ class FitSalt(unittest.TestCase):
         self.assertLess(np.max(error), 5.e-3)
 
     def test_salt_uses_shared_baseline_once_per_group(self):
-        """Check sncosmo's input, including its ordering after phase cuts and removal of the baseline epochs."""
+        """Check what the fit is given, including its ordering after phase cuts and removal of the baseline epochs."""
         from unittest.mock import patch
-        import sncosmo
+        from sncandler import _saltcore
         t = self.curve().sample(frac=1, random_state=4).reset_index(drop=True)
         t = t.assign(group=t.band, baseline_err=30., flux_err_independent=t.flux_err,
                      flux_err=np.hypot(t.flux_err, 30.), is_baseline=False)
         t.loc[0, "is_baseline"] = True
         t.loc[1, "mjd"] = T0 - 100
-        with patch.object(sncosmo, "fit_lc", wraps=sncosmo.fit_lc) as fit:
+        with patch.object(_saltcore, "fit", wraps=_saltcore.fit) as fit:
             r = self.fit(t, t0=T0)
         self.assertTrue(r["converged"], r["reason"])
         self.assertEqual(r["rows_dropped"], {"baseline": 1})
         k = t.iloc[2:]
-        tab = fit.call_args_list[0].args[0]
-        np.testing.assert_allclose(tab["time"], k.mjd)
+        _, _, y, noise, *_ = fit.call_args_list[0].args
+        np.testing.assert_allclose(y, k.flux)
         want = np.diag(k.flux_err_independent ** 2) + 30. ** 2 * np.equal.outer(k.band.to_numpy(), k.band.to_numpy())
-        np.testing.assert_allclose(tab["fluxcov"], want)
+        np.testing.assert_allclose(noise, want)
 
     def test_a_parameter_at_its_limit_is_named_and_has_no_error(self):
         r = self.fit(self.curve(c=2.6))
@@ -713,6 +713,34 @@ class Tables(unittest.TestCase):
                 s.head["PTROBS_MAX"][1] = 7
                 with self.assertRaisesRegex(ValueError, "PTROBS"):
                     s.lightcurve(1)
+
+    def test_snana_fits_converts_a_column_when_it_is_used(self):
+        """Padded text, unsigned integers and logicals (which FITS stores shifted or as letters), and a supernova without photometry."""
+        try:
+            from astropy.io import fits
+        except ImportError as e:
+            self.skipTest(str(e))
+        n = 6
+        data = np.zeros(n, [("MJD", "f8"), ("BAND", "S4"), ("FLUXCAL", "f4"), ("FLUXCALERR", "f4"), ("PHOTFLAG", "u4"), ("GOOD", "?"), ("XPIX", "f4")])
+        data["MJD"], data["BAND"], data["FLUXCAL"], data["FLUXCALERR"] = 59000 + np.arange(n), [b"g ", b"r", b"i  ", b"z", b"g", b"-"], np.arange(n) - 2.5, 1
+        data["PHOTFLAG"], data["GOOD"] = [0, 1, 4096, 2 ** 31, 5, 0], [True, False, True, True, False, True]
+        head = np.array([(b"11 ", 1, 3), (b"12", -9, -9), (b"13", 4, 6)], [("SNID", "S6"), ("PTROBS_MIN", "i4"), ("PTROBS_MAX", "i4")])
+        with tempfile.TemporaryDirectory() as tmp:
+            for tag, x in (("HEAD", head), ("PHOT", data)):
+                fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(x)]).writeto(Path(tmp, f"A_{tag}.FITS"))
+            s = L.SnanaFits(Path(tmp, "A_HEAD.FITS"))
+            self.assertEqual((set(s.phot), s.head["SNID"].tolist(), s.index(13)), (set(data.dtype.names), ["11", "12", "13"], 2))
+            a, none, b = (s.lightcurve(i) for i in range(3))
+            self.assertEqual((a.band.tolist(), a.flux.tolist(), a.flag.tolist()), (["g", "r", "i"], [-2.5, -1.5, -0.5], [0, 1, 4096]))
+            self.assertEqual((b.band.tolist(), b.flag.tolist(), len(none)), (["z", "g"], [2 ** 31, 5], 0))
+            self.assertEqual(s.phot._made, {})                                      # no column of the whole file was converted
+            self.assertEqual((s.phot["GOOD"].tolist(), s.phot["BAND"].tolist()), (data["GOOD"].tolist(), ["g", "r", "i", "z", "g", "-"]))
+            pd.testing.assert_frame_equal(s.lightcurve(0), a)
+            s = L.SnanaFits(Path(tmp, "A_HEAD.FITS"))                              # the columns behave as the dict they were
+            t = pd.DataFrame(s.phot)
+            self.assertEqual((t.shape, list(t), t.BAND.tolist()), ((n, 7), list(data.dtype.names), ["g", "r", "i", "z", "g", "-"]))
+            self.assertEqual((len(s.phot.copy()), len(s.phot | {"new": 1}), len({"new": 1} | s.phot), dict(s.phot)["BAND"][0]), (7, 8, 8, "g"))
+            pd.testing.assert_frame_equal(pickle.loads(pickle.dumps(s)).lightcurve(0), a)
 
     def test_snana_header_and_cutflow(self):
         with tempfile.TemporaryDirectory() as tmp:

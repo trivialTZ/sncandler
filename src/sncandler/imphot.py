@@ -194,17 +194,19 @@ def sdss_variance(img_nmgy, calib_row, sky_counts, gain, dark_variance):
 # ------------------------------------------------------------------ apertures
 def ellipse_weights(shape, x0, y0, a, q=1.0, theta=0.0, sub=5):
     """Fraction of each pixel inside an ellipse (semi-major a pixels, axis ratio q, major axis at theta from +x), sub x sub sampling."""
-    if a <= 0:
+    if not a > 0 or not np.isfinite([x0, y0]).all():
         return np.zeros(shape)
     off = (np.arange(sub) + 0.5) / sub - 0.5
-    yy, xx = np.mgrid[0:shape[0], 0:shape[1]]
     c, s, q = np.cos(theta), np.sin(theta), float(np.clip(q, 0.05, 1.0))
-    w = np.zeros(shape)
+    full = np.zeros(shape)
+    box = tuple(slice(int(np.clip(m - a - 1, 0, n)), int(np.clip(m + a + 2, 0, n))) for m, n in ((y0, shape[0]), (x0, shape[1])))
+    yy, xx = np.mgrid[box]                     # no pixel beyond a circle of radius a can hold light of the ellipse
+    w = full[box]
     for dy in off:
         for dx in off:
             u, v = (xx + dx - x0) * c + (yy + dy - y0) * s, -(xx + dx - x0) * s + (yy + dy - y0) * c
             w += np.hypot(u, v / q) <= a       # same boundary arithmetic as curve_of_growth
-    return w / sub ** 2
+    return full / sub ** 2
 
 
 def sky_angle(pa_rad, wcs):

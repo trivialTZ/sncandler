@@ -537,5 +537,60 @@ class LightCurve(unittest.TestCase):
             self.assertAlmostEqual(g.baseline_err.iloc[0] / (c.baseline_err.iloc[0] / max(c.err_scale.iloc[0], 1)) / g.err_scale.iloc[0], 1.0, delta=0.15)
 
 
+class FineStamps(unittest.TestCase):
+    """SYNTHETIC stars narrower than two pixels, integrated over the pixels analytically: the stamps are not interpolated to make them."""
+
+    @staticmethod
+    def cells(centre, n, step, s):
+        edge = (np.arange(n + 1) - n / 2) * step - centre
+        return np.diff(erf(edge / s / np.sqrt(2)) / 2)
+
+    def star(self, x, y, n=41, s=0.5):
+        return np.outer(self.cells(y, n, 1.0, s), self.cells(x, n, 1.0, s))
+
+    def test_flux_of_undersampled_stars(self):
+        rng, s, h = np.random.default_rng(5), 0.5, 8
+        own = self.star(0, 0, 2 * h + 1)
+        stamps = [(k, False, np.outer(*[self.cells(0, (2 * h + 1) * k, 1 / k, s)] * 2)) for k in (4, 5)]        # an even and an odd array
+        g = (np.arange((2 * h + 1) * 5) - ((2 * h + 1) * 5 - 1) / 2) / 5
+        line = (erf((g + 0.5) / s / np.sqrt(2)) - erf((g - 0.5) / s / np.sqrt(2))) / 2                          # light in a whole pixel at each fine offset
+        stamps.append((5, True, np.outer(line, line)))
+        old, new = [], {i: [] for i in range(3)}
+        for x, y in rng.uniform(-0.5, 0.5, (12, 2)):
+            image, at = 1000 * self.star(x, y), (20 + x, 20 + y)
+            old.append(Z.fit_psf(image, own, at, sigma=1.0, poisson=False)["amp"][0] / 1000 - 1)
+            for i, (k, has, p) in enumerate(stamps):
+                f = Z.fit_psf(image, p, at, sigma=1.0, poisson=False, psf_oversample=k, psf_has_pixel=has)
+                new[i].append(f["amp"][0] / 1000 - 1)
+                np.testing.assert_allclose(Z.inject(np.zeros((41, 41)), p, *at, 1000.0, psf_oversample=k, psf_has_pixel=has), image, atol=2.0)
+        self.assertLess(np.mean(old), -0.02)                      # what a stamp on the image's own pixels gives
+        for i in new:
+            self.assertLess(np.abs(new[i]).max(), 2e-3)
+
+    def test_two_stars_and_refusals(self):
+        p = np.outer(*[self.cells(0, 68, 0.25, 0.5)] * 2)
+        image = 500 * self.star(0.3, 0.1) + 200 * self.star(3.4, -1.2)
+        f = Z.fit_psf(image, p, (20.3, 20.1), [(23.4, 18.8)], sigma=1.0, poisson=False, psf_oversample=4, psf_has_pixel=False)
+        np.testing.assert_allclose(f["amp"], [500, 200], rtol=3e-3)
+        self.assertIsNone(Z.placed(p, 3.0, 20.0, (41, 41), psf_oversample=4))
+        for bad in (0, 2.5):
+            with self.assertRaises(ValueError):
+                Z.placed(p, 20.0, 20.0, (41, 41), psf_oversample=bad)
+
+
+class OneWcsPerImage(unittest.TestCase):
+    def test_same_numbers_and_one_wcs(self):
+        from unittest import mock
+        from astropy.wcs import WCS
+        H, P = header(), stamp()
+        D = np.random.default_rng(3).normal(0, 5, (41, 41)) + 3000 * gpix((41, 41), 20.2, 19.9, 1.1)
+        a, b = Z.psf_flux(D, H, P, RA0, DEC0), Z.psf_flux(D, H, P, RA0, DEC0, wcs=WCS(H))
+        self.assertEqual({k: a[k] for k in ("flux", "flux_err", "x", "y")}, {k: b[k] for k in ("flux", "flux_err", "x", "y")})
+        sites = pd.DataFrame(dict(ra=[RA0, RA0 + 1e-4], dec=[DEC0, DEC0]))
+        with mock.patch("astropy.wcs.WCS", wraps=WCS) as made:
+            r = Z.recover([dict(data=D, header=H, psf=P)], sites, [500.0, 1000.0], rng=np.random.default_rng(1), zp=26.0)
+        self.assertEqual((len(r), made.call_count), (4, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

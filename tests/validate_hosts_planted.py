@@ -32,7 +32,9 @@ Usage (from the package folder; OUT defaults to ./planted_hosts):
   python tests/validate_hosts_planted.py score  [OUT] [RULES]   decide every version offline -> OUT/decisions_<RULES>.csv
   python tests/validate_hosts_planted.py pairs  [OUT] [RULES] [WORKERS] [SPREAD]  plant in pairs, from the same replies, and decide
                                               -> OUT/pairs_<RULES>.csv; SPREAD 2 doubles how far the light may differ from the catalogue
-  python tests/validate_hosts_planted.py fit    [OUT] [RULES]   fit hosts.MODEL on the 'choose' half; reliability on 'quote'
+  python tests/validate_hosts_planted.py fit    [OUT] [RULES] DEEP.csv ...  fit hosts.MODEL on the 'choose' half and on two of the three deep fields
+                                              (the files of validate_hosts_deep.py); reliability on 'quote' and in COSMOS.
+                                              Without the stage 'pairs' the terms host and rivals stay as they are in hosts.MODEL
   python tests/validate_hosts_planted.py report [OUT] [RULES]   tables by class, redshift, mass, distance, version
 """
 import json, sys, time, warnings
@@ -449,13 +451,16 @@ def cells(D, p, by):
 # chosen by two-fold validation inside the choose half (log loss; more terms did no better: the catalogued host is
 # missed at few places, so few terms can be fitted)
 HOST_TERMS = ["1", "log_d_dlr", "spec_yes", "log_p_chance", "not_ls"]    # not_ls: low latitude taught it (log loss .111 -> .096)
-NONE_TERMS = ["1", "log_d_dlr", "log_ratio", "spec_yes", "no_z", "log_p_chance"]
-EMPTY_TERMS = ["1", "log_z"]
+# p_none: photo-z terms help where photo-z are good (COSMOS, log loss .054 -> .049) and do no harm here; log_ratio, no_z, log_z and far add nothing
+NONE_TERMS = ["1", "log_d_dlr", "spec_yes", "log_p_chance", "phot_ok", "phot_no"]
+EMPTY_TERMS = ["1"]
+R_HIDDEN = 21.0            # a host brighter than this is in every catalogue.  Taken away, it leaves its own pieces and satellites: they were 61 % of
+                           # the galaxies then named, so close to the position that p_none learned to ignore the distance
+HELD_OUT = "COSMOS"        # deep field kept for the test: hosts.unseen_share does not use it either
 
 
 def terms_frame(D):
-    ev = [{k[2:]: v for k, v in r.items() if k.startswith("f_")} for r in D.to_dict("records")]
-    return pd.DataFrame([H._terms(e) for e in ev], index=D.index)
+    return pd.DataFrame([H._terms(e) for e in evidence(D)], index=D.index)
 
 
 def logistic(X, y, offset=None, w=None, ridge=0.1):
@@ -502,7 +507,7 @@ def _given_z(A):
 def _prior(A):
     zg = _given_z(A)
     dp = A.f_depth_r.to_numpy(float) if "f_depth_r" in A else np.full(len(A), np.nan)
-    return np.array([H.unseen_prior(z, d) for z, d in zip(zg, dp)])
+    return np.array([H.unseen_share(z, d) for z, d in zip(zg, dp)])
 
 
 def load_pairs(out, rules_name):
@@ -513,58 +518,85 @@ def load_pairs(out, rules_name):
     return D[D.named_ra.notna() & D.p_host.notna()].reset_index(drop=True)
 
 
+def own_odds(hidden, by):
+    """Log odds of a hidden host in each cell of a test: how often it hides one, not how often the sky does."""
+    r = hidden.astype(float).groupby(by).transform("mean").clip(0.005, 0.995)
+    return np.log(r / (1 - r))
+
+
+def load_deep(files):
+    """The deep-field decisions with evidence, one third of the weight for each redshift mode of a position."""
+    D = pd.concat([pd.read_csv(f, low_memory=False) for f in files], ignore_index=True)
+    D = D[(D["mode"] != "none_zu") & ~(D.named & D.p_host.isna())].reset_index(drop=True)          # none_zu: the evidence of none
+    return D.assign(truth=np.where(D.seen, "catalogued", "unseen"), off=own_odds(~D.seen, [D.field, D.survey, D.zbin]), w=1 / 3)
+
+
 def load_fit_sample(out, rules_name):
-    """Clean decisions with z bins and the test's own share of hidden hosts per bin (choose half: the fit's offset and the weights)."""
+    """Clean decisions, hidden hosts fainter than R_HIDDEN only, with z bins and each half's own share of hidden hosts per bin (the fit's offset
+    and the weights)."""
     A = pd.read_csv(out / f"decisions_{rules_name}.csv", low_memory=False)
-    A = A[(A.version != "error") & (A.truth_flag.fillna("") == "")].copy()          # clean hosts only
+    A = A[(A.version != "error") & (A.truth_flag.fillna("") == "") & ((A.version != "unseen") | (A.rmag > R_HIDDEN))].copy()
     A["zbin"] = pd.cut(A.z.fillna(0.1), [0, 0.03, 0.1, 0.3, 0.6, 1.1], labels=False)
-    un = (A.truth == "unseen").astype(float)
-    r_all = un[A.half == "choose"].groupby(A.zbin[A.half == "choose"]).mean().clip(0.01, 0.99)
-    A["off"] = np.log(r_all / (1 - r_all)).reindex(A.zbin).to_numpy()
+    A["off"] = own_odds(A.truth == "unseen", [A.half, A.zbin])
     A["prior"] = _prior(A)
     A["w"] = np.where(A.truth == "catalogued", 1.0, A.prior / (1 - A.prior) / np.exp(A.off))   # hidden-host cases weighted to the prior share
     return A
 
 
-def stage_fit(out, rules_name):
-    """Fit MODEL on the choose half.  host and rivals: P(right | named, host catalogued), from single positions and pairs.  none and no_host: log likelihood ratios of a hidden host,
-    fitted with the test's own odds as offset, so that in use the prior odds (unseen_prior) take the offset's place."""
-    A = load_fit_sample(out, rules_name)
-    ch, named = A.half == "choose", A.named_ra.notna()
-    D = A[named]
-    X = terms_frame(D)
-    model = {}
-    m = (D.half == "choose") & (D.truth == "catalogued") & D.p_host.notna()       # answers under review carry no probability
-    B = load_pairs(out, rules_name)
-    B = B[B.half == "choose"]
-    F = pd.concat([D[m].assign(w=1.0), B.assign(w=W_PAIR)], ignore_index=True)
-    c, k, e, ek = with_rivals(terms_frame(F)[HOST_TERMS], F.f_rivals.fillna(0), F.right, F.w)
-    model["host"], model["rivals"] = {k: round(float(v), 3) for k, v in zip(HOST_TERMS, c)}, round(k, 3)
-    print("host:", "  ".join(f"{k} {v:+.2f}+-{s:.2f}" for k, v, s in zip(HOST_TERMS, c, e)), f" rivals {k:.2f}+-{ek:.2f}")
-    m = D.half == "choose"
-    c2, e2 = logistic(X.loc[m, NONE_TERMS], (D.truth[m] == "unseen").astype(float), offset=D.off[m])
-    model["none"] = {k: round(float(v), 3) for k, v in zip(NONE_TERMS, c2)}
-    print("none:", "  ".join(f"{k} {v:+.2f}+-{s:.2f}" for k, v, s in zip(NONE_TERMS, c2, e2)))
-    E = A[ch & ~named]
-    XE = pd.DataFrame([H._terms({"z": z}) for z in _given_z(E)], index=E.index)
-    c3, e3 = logistic(XE[EMPTY_TERMS], (E.truth == "unseen").astype(float), offset=E.off)
-    model["no_host"] = {k: round(float(v), 3) for k, v in zip(EMPTY_TERMS, c3)}
-    print("no_host:", "  ".join(f"{k} {v:+.2f}+-{s:.2f}" for k, v, s in zip(EMPTY_TERMS, c3, e3)))
+def stage_fit(out, rules_name, deep_files):
+    """Fit MODEL.  host and rivals: P(right | named, host catalogued), from single positions and pairs of the choose half.  none and no_host: log
+    likelihood ratios of a hidden host, from the choose half and the deep fields but HELD_OUT, fitted with each test's own odds as offset, so that
+    in use the prior odds (unseen_share) take the offset's place."""
+    if not deep_files:
+        raise SystemExit("give the files of validate_hosts_deep.py: the planted set alone holds too few realistic hidden hosts")
+    A, G = load_fit_sample(out, rules_name), load_deep(deep_files)
+    model = {k: H.MODEL[k] for k in ("host", "rivals")}
+    pairs = (out / f"pairs_{rules_name}.csv").exists()
+    if pairs:
+        m = (A.half == "choose") & A.named_ra.notna() & (A.truth == "catalogued") & A.p_host.notna()       # answers under review carry no probability
+        B = load_pairs(out, rules_name)
+        F = pd.concat([A[m].assign(w=1.0), B[B.half == "choose"].assign(w=W_PAIR)], ignore_index=True)
+        c, k, e, ek = with_rivals(terms_frame(F)[HOST_TERMS], F.f_rivals.fillna(0), F.right, F.w)
+        model["host"], model["rivals"] = {k: round(float(v), 3) for k, v in zip(HOST_TERMS, c)}, round(k, 3)
+        print("host:", "  ".join(f"{k} {v:+.2f}+-{s:.2f}" for k, v, s in zip(HOST_TERMS, c, e)), f" rivals {k:.2f}+-{ek:.2f}")
+    C = A[(A.half == "choose") & ~(A.named_ra.notna() & A.p_host.isna())].assign(named=lambda d: d.named_ra.notna())
+    C["w"] = 1 / C.groupby(["case", "truth"]).case.transform("size")
+    T = pd.concat([C, G[G.field != HELD_OUT]], ignore_index=True)
+    for name, terms, D in (("none", NONE_TERMS, T[T.named]), ("no_host", EMPTY_TERMS, T[~T.named])):
+        c, e = logistic(terms_frame(D)[terms], (D.truth == "unseen").astype(float), offset=D.off, w=D.w)
+        model[name] = {k: round(float(v), 3) for k, v in zip(terms, c)}
+        print(f"{name} ({(D.truth == 'unseen').sum()} hidden, {(D.truth != 'unseen').sum()} seen):", "  ".join(f"{k} {v:+.2f}+-{s:.2f}" for k, v, s in zip(terms, c, e)))
     print("MODEL =", json.dumps(model))
     (out / f"model_{rules_name}.json").write_text(json.dumps(model, indent=1))
     reliability(A, model)
-    B = load_pairs(out, rules_name)
-    B = B[B.half == "quote"]
-    ev = [{k[2:]: v for k, v in r.items() if k.startswith("f_")} for r in B.to_dict("records")]
-    print("\npairs, quote half: p_host against right by the light share of the other galaxies")
-    print(cells(B, np.array([H.probability(e, model)[0] for e in ev]), ["version", "same", "zmode", "others"]).to_string())
+    deep_reliability(G[G.field == HELD_OUT], model)
+    if pairs:
+        B = B[B.half == "quote"]
+        print("\npairs, quote half: p_host against right by the light share of the other galaxies")
+        print(cells(B, np.array([H.probability(e, model)[0] for e in evidence(B)]), ["version", "same", "zmode", "others"]).to_string())
+
+
+def evidence(D):
+    """The evidence dicts of a table of decisions, from its columns f_*."""
+    return [{k[2:]: v for k, v in r.items() if k.startswith("f_")} for r in D.to_dict("records")]
+
+
+def deep_reliability(G, model):
+    """p_host and p_none in the held-out deep field, each hidden host counted as often as it occurs there."""
+    G = G[G["mode"] != "none"]
+    P = np.array([H.probability(e, model) for e in evidence(G)])
+    for s in [*G.survey.unique(), None]:
+        m = (G.survey == s).to_numpy() if s else np.ones(len(G), bool)
+        n = m & G.named.to_numpy(bool)
+        print(f"\n{HELD_OUT}, {s or 'all surveys'}: p_host of answers naming a galaxy, then p_none of all")
+        print(pd.concat([_rel(P[n, 0], G.right[n]), _rel(P[m, 1], ~G.seen[m])], axis=1).to_string())
 
 
 def reliability(A, model, half="quote"):
     """Predicted against observed on the half not used for the fit; hidden-host cases weighted so that their share is the prior."""
     q, named = A.half == half, A.named_ra.notna()
     D = A[q & named & A.p_host.notna()]
-    ev = [{k[2:]: v for k, v in r.items() if k.startswith("f_")} for r in D.to_dict("records")]
+    ev = evidence(D)
     for e, zg in zip(ev, _given_z(D)):
         e["z"] = zg
     P = np.array([H.probability(e, model) for e in ev])
@@ -659,6 +691,6 @@ if __name__ == "__main__":
     elif stage == "pairs":
         stage_pairs(out, sys.argv[3] if len(sys.argv) > 3 else "NEARBY", int(sys.argv[4]) if len(sys.argv) > 4 else 4, float(sys.argv[5]) if len(sys.argv) > 5 else 1.0)
     elif stage == "fit":
-        stage_fit(out, sys.argv[3] if len(sys.argv) > 3 else "NEARBY")
+        stage_fit(out, sys.argv[3] if len(sys.argv) > 3 else "NEARBY", sys.argv[4:])
     elif stage == "report":
         stage_report(out, sys.argv[3] if len(sys.argv) > 3 else "NEARBY", sys.argv[4] if len(sys.argv) > 4 else "quote")

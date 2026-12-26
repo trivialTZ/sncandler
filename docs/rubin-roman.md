@@ -17,7 +17,7 @@ The true step is 0.040 mag in every row. All supernovae are SYNTHETIC; the [vali
 | Other types among the supernovae: 2 % and 6 % in the two kinds of host | **0.001** | `popfit.fit(p_ia=)`, or `other=True` | 0.039 ± 0.001 |
 | A classifier only used as a cut at P(Ia) = 0.5 | 0.028 | `p_ia=` for all | 0.039 ± 0.001 |
 | Dust that costs 3.9 and 2.8 mag per mag of colour, and no grey step at all | **0.062 instead of 0** in a Tripp fit | `popfit.fit` | 0.000 ± 0.002 |
-| Host masses from u to y alone, z 0.8 to 1.5 | 0.026 to 0.032, as if it faded | One near-infrared band to z 1.1, two beyond; `hostsed.same_footing` says when | masses right to 0.04 dex |
+| Host masses from u to y alone with `prior="flat"` (the default up to version 0.11), z 0.8 to 1.5 | 0.026 to 0.032, as if it faded | One near-infrared band to z 1.1, two beyond; without them the default `prior="auto"` | masses right to 0.04 dex |
 | Light-curve errors stated 1.2 times too small | 0.031 | `fit_errors="all"` | 0.038 ± 0.001 |
 | The most likely galaxy taken as the host | 0.032 to 0.035 | `hosts.alternatives` | 0.038 to 0.041 |
 | A distance scale that drifts by 0.015 mag per 0.2 in redshift | 0.047 | `popfit.distance_templates` | 0.040 ± 0.001 |
@@ -57,12 +57,12 @@ fit = lightcurves.fit_salt(flux, z_hel, ebv, model="salt3-nir")
 fit = lightcurves.fit_salt_photoz(flux, z_phot, z_phot_err, ebv)          # redshift free, held by a Gaussian prior
 fit["cov_z"]                                                              # covariance of (z, mB, x1, c)
 
-scan = lightcurves.salt_redshift_scan(flux, z_phot, z_phot_err, ebv)      # for a population fit: one fit per redshift, 0.7 s
+scan = lightcurves.salt_redshift_scan(flux, z_phot, z_phot_err, ebv)      # for a population fit: one fit per redshift, 0.1 to 0.2 s
 scan["z"], scan["lnl"], scan["y"]                                         # how likely the curve is at each redshift, and (mB, x1, c) there
 scan["fit"]                                                               # the fit at z_phot: cut the sample on this one
 ```
 
-The light curve narrows the redshift by a factor of 2 to 4. It does not do so as a normal law: with an error of 0.04 (1 + z) it often fits at a second redshift too. The scan keeps both.
+The light curve narrows the redshift by a factor of 2 to 4. It does not do so as a normal law: with an error of 0.04 (1 + z) it often fits at a second redshift too. The scan keeps both. On REAL DES supernovae with real photometric redshifts its errors are right (pull width 1.01), those of `fit_salt_photoz` too small (1.27, and 7 % beyond 3 errors): use the scan for samples.
 
 ## 2. Host galaxies
 
@@ -107,7 +107,7 @@ check = hostsed.same_footing(fits)                                # do the masse
 check["ok"], check["notes"], check["table"]
 ```
 
-- **Masses drift with redshift when no band sees the old stars.** With u to y alone log M comes out 0.24 dex too high at z 0.95 (2,613 real COSMOS2020 galaxies). Then 41 % of the hosts at z 0.8–1.1 seem to lie above 10^10 suns instead of 30 %, and only 0.7 of a mass step is left. That looks like a step that fades with time. One band at 1.25 µm repairs it up to z 1.1, two (1.25 and 1.65 µm) up to z 2.
+- **Masses drift with redshift when no band sees the old stars.** With u to y alone and the history prior (`prior="flat"`, the default up to version 0.11) log M comes out 0.24 dex too high at z 0.95 (2,613 real COSMOS2020 galaxies). Then 41 % of the hosts at z 0.8–1.1 seem to lie above 10^10 suns instead of 30 %, and only 0.7 of a mass step is left. That looks like a step that fades with time. One band at 1.25 µm repairs it up to z 1.1, two (1.25 and 1.65 µm) up to z 2. Without such bands the default `prior="auto"` of `fit` and `fit_pz` helps: hosts seen well beyond rest 0.65 µm keep the history prior, those without light beyond 0.55 µm get priors that suit galaxies of their mass and redshift, and the others a mixture, so that log M does not jump with redshift. On 446 other galaxies of the same field the shift at z 0.8–1.1 is then 0.01 dex, 5 % instead of 12 % fall on the wrong side of 10^10 suns, and 0.89 of a step is left (0.75 before). Above z 2 it helps less.
 - **Local stops being local.** `measure.local_dilution` gives the share of a true local contrast that the blurred image still shows. For a 1.5 kpc aperture on a typical disc it falls below one half at z 0.07 in the Legacy Surveys, 0.12 with Rubin and 0.20 in Euclid's near-infrared bands. Roman and Euclid VIS keep more than half at every redshift.
 
 ## 4. The population fit
@@ -137,7 +137,7 @@ Apply the cuts to the fits at `z_phot`, and give the same cuts to `selection`. E
 - **Calibration errors** go in as `templates`, the change of (mB, x1, c) per unit of each zero point, with their covariance as `template_prior`. The errors of all parameters then contain them.
 - **Uncertain hosts:** the `alt` of `hosts.alternatives` above goes into the same argument. If every candidate has a redshift of its own: `popfit.merge_alternatives(dict(weight=w), [popfit.photoz_alternatives(z[:, i], z_err[:, i], logm[:, i], prior="volume") for i in range(w.shape[1])])`.
 - **Step, line or bend?** `popfit.compare_shapes(data)` fits all three. `host_basis=("with_z", 0.4)` asks whether the change with the host itself changes with redshift.
-- **Size.** 100,000 supernovae with exact redshifts take 80 s on 8 cores. With photometric redshifts, host masses, types and an error scale, 10,000 take 20 to 45 minutes on one core and 100,000 take 25 minutes on 46. In a script put the call under `if __name__ == "__main__":`.
+- **Size.** 100,000 supernovae with exact redshifts take 30 s on one core. With photometric redshifts, 20,000 take 90 s on one core and 100,000 take 2 minutes with `n_jobs=3`. With host masses, types and an error scale as well, 10,000 take 90 s on one core. `n_jobs=` spreads one fit over processes, or the draws of `popfit.bootstrap`. To see how a result depends on a choice (`dust_shape=2`, another limit), fit again with `warm=fit`: that takes less than half the time. In a script put the call under `if __name__ == "__main__":`.
 
 **What the numbers allow.** 10,000 supernovae with spectra: the grey step to 0.005 mag. 10,000 with photometric redshifts and types: to 0.008 to 0.010 mag, so a step of 0.04 is seen, but not its change with redshift. With 100,000 the statistical error is 0.003 mag. The fit itself is then off by 0.003 to 0.007 mag in the hardest SYNTHETIC samples, so more supernovae do not help until the errors of the redshifts and of the light curves are better known.
 
@@ -183,4 +183,4 @@ For 10^5 supernovae pass `cosmoshift.SNSample(z, z_hel, err=..., modes=...)`: in
 - No real Roman light curve existed in December 2026. The Roman numbers come from public simulations.
 - Crowded Rubin images: shredded and blended galaxies are not in the host tests.
 - The whole chain, from images to w0 and wa, on one simulated survey. From light curves with photometric redshifts to the step it has been run, on SYNTHETIC LSST curves (`tests/validate_chain.py`).
-- The scores of a real classifier, and photometric redshifts of real supernova hosts.
+- The scores of a classifier that does not know the spectroscopic redshift. Real photometric redshifts were tested on 1,832 REAL DES supernovae ([results](VALIDATION.md#photometric-redshifts-of-real-supernovae)): the step agrees with the spectroscopic one to 0.014 ± 0.009 mag, alpha is 6 % low, and the split between dust and intrinsic colour cannot be trusted.

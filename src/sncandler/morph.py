@@ -230,12 +230,18 @@ class Band:
                 g += ak * np.exp(t * sk * sk)
         return g
 
-    def render(self, x0, y0, re, n, q, theta):
-        """Unit-flux Sersic convolved with the PSF, centred at (x0, y0) image pixels, R_e in image pixels, on the image grid."""
+    def phase(self, x0, y0):
+        """Transform of a shift to (x0, y0)."""
+        return np.exp(-2j * np.pi * (self.vx * x0 + self.vy * y0))
+
+    def render(self, x0, y0, re, n, q, theta, part=None):
+        """Unit-flux Sersic convolved with the PSF, centred at (x0, y0) image pixels, R_e in image pixels, on the image grid.
+        part(method name, band, arguments): where to get profile_ft and phase from (_Problem keeps them)."""
         k = self.k
         if self.sampling == "point":
             return self._render_point(x0, y0, re, n, q, theta)
-        F = self.profile_ft(re, n, q, theta) * np.exp(-2j * np.pi * (self.vx * x0 + self.vy * y0)) * self.Pf
+        part = part or (lambda what, b, *a: getattr(b, what)(*a))
+        F = part("profile_ft", self, re, n, q, theta) * part("phase", self, x0, y0) * self.Pf
         if self.box is not None:
             F = F * self.box
         im = sfft.irfft2(F, s=self.N)
@@ -275,6 +281,7 @@ class _Problem:
         self.fit_sky, self.re_fixed, self.q_fixed = fit_sky, re_fixed, q_fixed          # q_fixed = (q, theta) or None
         self.sky = np.zeros(len(bands)) if sky is None else np.broadcast_to(np.asarray(sky, float), (len(bands),))
         self.ys = [((b.data - (0.0 if fit_sky else s)) * b.sw).ravel() for b, s in zip(bands, self.sky)]
+        self._kept, self._room = {}, 8 * len({(b.N, b.k) for b in bands})      # 5 shapes and 3 centres of one Jacobian
 
     def unpack(self, p):
         x0, y0 = p[0], p[1]
@@ -302,11 +309,21 @@ class _Problem:
             p.append(np.log((nn - lo) / (hi - nn)))
         return np.array(p + ([] if self.q_fixed is not None else list(_unsoft(*qtheta_to_e(q, th)))), float)
 
+    def _part(self, what, b, *args):
+        """profile_ft or phase, most of the cost of a model, kept for the last few arguments: bands on one grid share both, and a step of
+        the centre leaves the profile as it is, a step of the shape the phase."""
+        key = (what, b.N, b.k, *args)
+        if key not in self._kept:
+            if len(self._kept) >= self._room:
+                del self._kept[next(iter(self._kept))]
+            self._kept[key] = getattr(b, what)(*args)
+        return self._kept[key]
+
     def linear(self, p):
         x0, y0, re, n, q, th, g = self.unpack(p)
         res, fl, sk, mods = [], [], [], []
         for b, y in zip(self.bands, self.ys):
-            m = b.render(x0, y0, re, n, q, th).ravel()
+            m = b.render(x0, y0, re, n, q, th, self._part).ravel()
             w = b.sw.ravel()
             A = (np.column_stack([m, np.ones(m.size)]) if self.fit_sky else m[:, None]) * w[:, None]
             c = _lsq(A, y)

@@ -126,7 +126,13 @@ class Alternatives(unittest.TestCase):
         far = dict(ls=tractor(dict(at(1.6), flux_r=0.9, flux_g=0.4)))
         a, b = (Q.decide_tables(RA, DEC, 0.9, far, 0.001, rules=dataclasses.replace(H.NEARBY, deep_unseen=k)) for k in (False, True))
         self.assertGreater(b.p_none, 2 * a.p_none)
-        self.assertEqual(Q.decide_tables(RA, DEC, 0.9, far, 0.001).p_none, a.p_none)          # not the default
+        self.assertEqual(Q.decide_tables(RA, DEC, 0.9, far, 0.001).p_none, b.p_none)          # the default
+
+    def test_many_hidden_hosts_at_once(self):
+        z, depth = np.array([0.01, 0.22, 0.5, 0.9, 2.26, 4.0, -9.0, np.nan]), np.array([23.5, 21.8, 23.5, 25.4, np.nan, 26.6, 23.5, 23.5])
+        np.testing.assert_allclose(H._unseen_logm(z, depth), [H.unseen_logm(*q) for q in zip(z, depth)], rtol=1e-13)
+        np.testing.assert_allclose(H.unseen_logm(0.5, 23.5), (8.87517477585542, 1.06522204528286), rtol=1e-12)      # as version 0.11.2
+        self.assertTrue(np.isnan(H._unseen_logm(z, depth)[-2:]).all())
 
     def test_a_firm_host_gives_the_plain_answer(self):
         c = H.candidate_table(Q.decide_tables(RA, DEC, 0.3, dict(ls=LONELY), 0.001)).assign(logm=9.3)

@@ -421,5 +421,24 @@ class Legacy(unittest.TestCase):
             imphot.legacy_cutout, imphot.legacy_psf, M.psf_from_stars = keep
 
 
+class SharedParts(unittest.TestCase):
+    def test_bands_and_steps_share_profile_and_phase(self):
+        from unittest import mock
+        P = M.moffat_psf(3.0, half=10)
+        im = np.random.default_rng(2).normal(0, 1, (41, 41)) + 1
+        bands = [M.Band(im, np.ones_like(im), P), M.Band(2 * im, np.ones_like(im), P), M.Band(im[:31, :31], np.ones((31, 31)), P)]
+        prob = M._Problem(bands)
+        p = prob.pack(20.0, 20.0, 4.0, 2.0, 0.7, 0.3)
+        with mock.patch.object(M.Band, "profile_ft", autospec=True, side_effect=M.Band.profile_ft) as profile, \
+                mock.patch.object(M.Band, "phase", autospec=True, side_effect=M.Band.phase) as phase:
+            for _ in range(3):                                                # three Jacobians
+                p = p + 0.01
+                got = [prob.linear(p + d)[0] for d in [np.zeros(6), *np.eye(6) * 1e-3]]
+        self.assertEqual((profile.call_count, phase.call_count), (3 * 5 * 2, 3 * 3 * 2))          # two grids, three bands
+        for d, r in zip([np.zeros(6), *np.eye(6) * 1e-3], got):
+            np.testing.assert_array_equal(r, M._Problem(bands).linear(p + d)[0])
+        self.assertLessEqual(len(prob._kept), 16)
+
+
 if __name__ == "__main__":
     unittest.main()
