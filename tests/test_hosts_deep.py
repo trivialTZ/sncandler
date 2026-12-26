@@ -167,6 +167,27 @@ class LocalCatalogue(unittest.TestCase):
             self.assertAlmostEqual(d.p_host, m.p_host[i], places=9)
             self.assertEqual(d.host.ra if d.host is not None else None, m.host_ra[i] if d.host is not None else None)
 
+    def test_redshifts_reach_named_and_unseen_hosts(self):
+        # SYNTHETIC.  The second transient has catalogue coverage but no nearby host.
+        t = pd.DataFrame(dict(ra=[10., 20., 30.], dec=2., z=[0.5, 0.8, -99.], z_cmb=[0.51, 0.81, 0.91]), index=[9, 3, 9])
+        cat = pd.DataFrame(dict(ra=t.ra + np.array([0.2, 35., 0.2]) / 3600, dec=t.dec,
+                                a_arcsec=1., q=1., pa_deg=0., flux=2., zphot=[0.45, 0.75, 0.54]))
+        d = H.decide_many(t, H.candidates_from_profiles(cat, 22.5, catalog="SYNTHETIC"))
+        c = H.candidate_table(d)
+        self.assertEqual(c.kind.tolist(), ["named", "unseen", "unseen", "named", "unseen"])
+        np.testing.assert_allclose(c.z, [0.5, 0.5, 0.8, 0.54, np.nan])
+        self.assertEqual(c.z_source.tolist(), ["transient"] * 3 + ["host_zphot", "missing"])
+        alt = H.alternatives(c.assign(logm=10.), "logm", unseen="mass")
+        self.assertGreater(d.p_none.iloc[1], 0.5)
+        np.testing.assert_allclose(alt["weight"][:2, -1], d.p_none.iloc[:2])
+        np.testing.assert_allclose(H.candidate_table(d, z=[-9., 0.9, -0.001]).z, [0.45, np.nan, 0.9, -0.001, -0.001])
+
+    def test_invalid_catalogue_redshift_is_no_fallback(self):
+        d = H.decide_many(pd.DataFrame([at(0)]), H.candidates_from_tractor(tractor(at(0.3))))
+        c = H.candidate_table(d.assign(host_zspec=-99., host_zphot=0.4))
+        np.testing.assert_allclose(c.z, [0.4, np.nan])
+        self.assertTrue(H.candidate_table(d.assign(host_zphot=-9.)).z.isna().all())
+
 
 class LongIds(unittest.TestCase):
     ids = np.array([170028512345678901 + k for k in range(6)], dtype=np.int64)       # SYNTHETIC, consecutive

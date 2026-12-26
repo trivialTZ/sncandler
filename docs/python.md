@@ -107,6 +107,8 @@ Use the release's `mwebv` and `mwr_v` when comparing the DR2 fits. The [ZTF publ
 
 Keep each epoch's native `zp` and `zpsys` (alias `magsys`). With no declaration the fallback is AB. Check SNANA FLUXCAL conventions first. Use `band_map={"g": "ztfg", "unusable": None}` to rename one band and explicitly exclude another. Keep negative fluxes. For forced photometry retain `group`, `baseline_err`, `flux_err_independent` and `is_baseline` so the common baseline uncertainty survives binning and fitting.
 
+Pass individual visits to `fit_salt` when available. Both `nightly` and the fit start each night at the first visit in a physical filter. Visits within the next 0.5 days share a night by default, even across detectors. Flux averages keep separate calibrations and baseline groups. The fit can retain extra visits near a night boundary to keep the model errors of successive nights separate. Pre-averaged data cannot recover that timing or the within-night scatter.
+
 For Rubin and Roman photometry, photometric redshifts and their passbands see [Rubin and Roman](rubin-roman.md#1-light-curves).
 
 ## A supernova spectrum
@@ -125,6 +127,8 @@ print(si["v"], si["v_err_rec"], si["pew"], si["flags"], si["reason"])
 The *step* is the standardised magnitude in low-mass hosts minus that in massive hosts. A positive sign means fainter in low-mass hosts. Keep fitted magnitudes, distance moduli and any published corrections in separate columns. Supply the full covariance in the order `mB, x1, c`.
 
 When combining surveys, use `table, report = samples.merge_supernovae(table, survey="survey", peak="t_max_mjd")` and review `report["conflicts"]` and `report["refused_pairs"]`. Preserve the original IDs. Use a common set of host IDs. Linking records keeps them in the same fold, but repeated rows still receive extra weight in a likelihood. Resolve duplicates using a rule fixed before examining residuals, or model their covariance.
+
+For photometric redshifts, pass the uncertainty column as `z_err="z_err"`. Inspect `report["refused_details"]` to see which neighbours stayed apart. The columns `i` and `j` are row positions in the returned table. `sep_arcsec`, `delta_z` and `delta_days` give their separation and absolute differences. `z_limit` is the threshold for that pair. A reason such as `group redshift` means the two rows could match each other, but a different member of their groups rules out the merge. A shared name still joins the rows even when the redshifts disagree. Check those groups in `report["conflicts"]` before making folds.
 
 ```python
 from sncandler import compare, measure, samples, standardize as st

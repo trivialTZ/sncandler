@@ -64,7 +64,7 @@ import pandas as pd
 from scipy import optimize, stats
 
 from . import eiv
-from .samples import floats, host_folds, host_key, row_labels
+from .samples import _grouped_host_key, floats, host_folds, host_key, row_labels
 from .standardize import FACTOR, _finite, _normalized, _scaled_lstsq, se as _se
 
 
@@ -454,7 +454,7 @@ def leave_one_group_out(y, base, a, b, groups, host, n_folds=5, fold_seed=0, n_b
     y, = _finite(y=y)
     n = len(y)
     B, A, Bn = _models(base, a, b, n)
-    g, host = row_labels(groups, n, "survey").astype(str), host_key(host, n)
+    g, host = row_labels(groups, n, "survey").astype(str), _grouped_host_key(host, n)
     if n_folds < 2:
         raise ValueError("cross-validation needs at least two folds")
     W = np.vstack([np.ones(n), host_weights(host, n_boot, seed, g)])

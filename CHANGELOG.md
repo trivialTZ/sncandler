@@ -2,6 +2,15 @@
 
 All notable changes to **`sncandler`** (formerly `sniakit`) are documented in this file.
 
+## [0.11.2] - 2026-12-25
+
+This release fixes cross-survey matching, host redshifts, nightly photometry and host grouping. Results can change for the cases below.
+
+- `samples.merge_supernovae` checks uncertain redshifts across both groups before joining them by position. An imprecise row could link two incompatible photometric redshifts. Shared names still join, with disagreements flagged for review. See `report["refused_details"]` for the separation, redshift and date differences and the reason for each rejected match. Recheck the matches before constructing validation groups.
+- `hosts.decide_many` carries the transient's heliocentric `z` into `candidate_table`. Previously a galaxy's photometric redshift could replace it, and an unseen host could lose its weight. For old tables supply `z=` in the same row order and recompute candidate masses and weights. Invalid redshift codes no longer hide a valid fallback. The new `z_source` column identifies the input used for each candidate.
+- `nightly` and SALT fits now set night boundaries per filter before separating detectors, zero points, magnitude systems and baseline groups. This keeps the model covariance, residuals and degrees of freedom consistent for closely spaced nights. Refit affected light curves from the original visits. Nightly means now use batched weighted sums.
+- Survey splits in `standardize` and `compare.leave_one_group_out` preserve a genuine host ID 0 across folds and bootstrap draws. Reinterpreting it as missing in a subset could underestimate errors. `bootstrap_tripp` groups rows once instead of scanning the sample for every host.
+
 ## [0.11.1] - 2026-12-25
 
 SALT3 surfaces from a folder, and a repair that keeps working when sncosmo changes. Results of 0.11.0 with sncosmo up to 2.13.3 do not change.

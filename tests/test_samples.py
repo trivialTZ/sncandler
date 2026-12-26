@@ -14,11 +14,47 @@ def table(name, ra, dec=None, z=.05, **k):
 
 
 class Merge(unittest.TestCase):
+    def test_uncertain_redshift_cannot_bridge_incompatible_photometric_rows(self):
+        t = table(list("abc"), 10 + np.array([0., .25, .7]) * A, z=[.15, .20, .60], ez=[.03, .20, .03])
+        o, r = S.merge_supernovae(t, z_err="ez")
+        self.assertEqual(list(o.sn_id), [0, 0, 1])
+        self.assertEqual(r["refused_pairs"], [(0, 2), (1, 2)])
+        self.assertEqual(list(r["conflicts"].sn_id), [0, 1])  # even the singleton needs review
+        details = r["refused_details"]
+        self.assertEqual(list(details.reason), ["redshift", "group redshift"])
+        np.testing.assert_allclose(details.sep_arcsec, [.7, .45], atol=1e-7)
+        np.testing.assert_allclose(details.delta_z, [.45, .40])
+        np.testing.assert_allclose(details.z_limit, 3 * np.hypot([.03, .20], .03))
+        self.assertTrue(details.delta_days.isna().all())
+        # Two names can link rows before either end of a conflicting pair is considered on the sky.
+        t = table(["a", "a", "b", "b"], [np.nan, 10., 10. + .3 * A, np.nan],
+                  z=[.15, .20, np.nan, .60], ez=[.03, .20, .1, .03])
+        o, r = S.merge_supernovae(t, z_err="ez")
+        self.assertEqual(list(o.sn_id), [0, 0, 1, 1])
+        self.assertEqual(r["refused_pairs"], [(1, 2)])
+
+    def test_same_name_keeps_photometric_conflict_for_review(self):
+        t = table(["a", "a", "b", "b"], [10., 10., 20., 20.], z=[.15, .60, .15, .21], ez=.03)
+        o, r = S.merge_supernovae(t, z_err="ez")
+        self.assertEqual(list(o.sn_id), [0, 0, 1, 1])
+        self.assertEqual(list(r["conflicts"].reason), ["redshift"])
+        self.assertAlmostEqual(r["conflicts"].dz.iloc[0], .45)
+        self.assertTrue(r["refused_details"].empty)
+
+    def test_invalid_uncertainty_cannot_erase_a_disagreement(self):
+        t = table(["a", "b"], [10., 10.], z=[.15, .60], ez=[np.inf, .03], pk=[60000., 60100.])
+        o, r = S.merge_supernovae(t, z_err="ez")
+        self.assertEqual(list(o.sn_id), [0, 1])
+        _, r = S.merge_supernovae(t, z_err="ez", peak="pk")
+        self.assertEqual(list(r["refused_details"].reason), ["redshift, date"])
+        self.assertEqual(list(r["refused_details"].delta_days), [100.])
+
     def test_undated_row_does_not_join_two_supernovae(self):
         t = table(["a", "x", "b"], [10, 10 + .3 * A, 10 + .7 * A], pk=[58200.0, np.nan, 59400.0])
         o, r = S.merge_supernovae(t, peak="pk")
         self.assertEqual(list(o.sn_id), [0, 0, 1])                       # with the nearer one
         self.assertEqual(r["refused_pairs"], [(0, 2), (1, 2)])
+        self.assertEqual(list(r["refused_details"].reason), ["date", "group date"])
         self.assertEqual([list(q) for q in r["conflicts"].rows], [[0, 1], [2]])
         self.assertTrue(r["conflicts"].reason.str.contains("another supernova").all())
         o, r = S.merge_supernovae(t.drop(columns="pk").assign(z=[.05, np.nan, .09]))       # the same with redshifts

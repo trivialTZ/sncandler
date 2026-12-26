@@ -59,7 +59,10 @@ class Candidates(unittest.TestCase):
         d = Q.decide_tables(RA, DEC, np.nan, dict(ls=ls, desi=pd.DataFrame([dict(at(-1.2), z=0.28, spectype="GALAXY")])))
         c = H.candidate_table(d)
         self.assertEqual(sorted(c.z.dropna()), [0.28, 0.31])
-        self.assertEqual(set(H.candidate_table(d, z=[0.5]).z), {0.5})
+        self.assertEqual(c.sort_values("z").z_source.tolist(), ["host_zspec", "host_zphot", "missing"])
+        override = H.candidate_table(d, z=[0.5])
+        self.assertEqual(set(override.z), {0.5})
+        self.assertEqual(set(override.z_source), {"transient"})
 
     def test_withheld_probabilities(self):
         d = Q.decide_tables(RA, DEC, 0.3, dict(ls=tractor(dict(at(0.4)), at(-1.5)), desi=pd.DataFrame([dict(at(0.4), z=0.31, spectype="GALAXY"), dict(at(0.4), z=0.42, spectype="GALAXY")])), 0.001)

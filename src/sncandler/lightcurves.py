@@ -802,29 +802,65 @@ def night_labels(mjd, gap=0.5):
     return out
 
 
+def _night_groups(t, gap, keys, *, for_fit):
+    """One night clock per filter, shared by all its detectors, calibrations and baseline groups."""
+    time, label = t.mjd.to_numpy(float), np.empty(len(t), int)
+    for rows in t.groupby(t.band.map(_filter_of), observed=True, sort=False).indices.values():
+        i = rows[np.argsort(time[rows], kind="stable")] if for_fit else rows
+        dates = time[i]
+        night = night_labels(dates, gap)
+        if for_fit:
+            # SALT assigns model errors from the dates it receives. If the last visit of a night is close
+            # to the next night, keep its first visit separate so the weighted date cannot join the nights.
+            starts = np.r_[0, np.flatnonzero(np.diff(night)) + 1]
+            close = dates[starts[1:]] - dates[starts[1:] - 1] <= gap
+            first = starts[:-1][close]
+            night[first] = -1 - night[first]
+        label[i] = night
+    return t.groupby(["band", "zp", "zpsys", *keys, label], observed=True).ngroup().to_numpy(int)
+
+
+def _night_weights(t, keys):
+    """Use independent errors for averaging and scatter. A common baseline error does not average down."""
+    error = t.get("flux_err_independent", t.flux_err) if keys else t.flux_err
+    return 1 / error.to_numpy(float) ** 2
+
+
+def _night_means(t, group, keys, scatter):
+    """Reduce visits in batches. Compute scatter about the mean to avoid cancellation."""
+    _, first = np.unique(group, return_index=True)
+    w = _night_weights(t, keys)
+    n, weight = np.bincount(group), np.bincount(group, w)
+
+    def mean(x):
+        return np.bincount(group, w * x) / weight
+
+    flux, time = t.flux.to_numpy(float), t.mjd.to_numpy(float)
+    m = mean(flux)
+    chi = np.bincount(group, w * (flux - m[group]) ** 2) / np.maximum(n - 1, 1) if scatter else 1.
+    e = np.sqrt(np.maximum(chi, 1.) / weight)
+    base = mean(t.baseline_err.to_numpy(float)) if keys else 0.
+    date = time[first] + mean(time - time[first[group]])
+    out = pd.DataFrame(dict(mjd=date, band=t.band.to_numpy()[first], flux=m, flux_err=np.hypot(e, base),
+                            zp=t.zp.to_numpy()[first], n=n, zpsys=t.zpsys.to_numpy()[first]))
+    if keys:
+        for key in keys:
+            out[key] = t[key].to_numpy()[first]
+        out["flux_err_independent"], out["baseline_err"] = e, base
+    return out.sort_values("mjd").reset_index(drop=True)
+
+
 def nightly(t, gap=0.5, scatter=True):
-    """Inverse-variance means of the visits of one night (night_labels), per band, zero point and magnitude system.  The error is the larger of formal
-    and scatter-based, for pairs too: where the errors of the visits are right that is 1.2 times too large (rms) for 2 or 3 visits.
+    """Inverse-variance means of visits. Define nights (night_labels) per filter, then keep each detector, zero point and magnitude
+    system separate. The error is the larger of formal and scatter-based, even for pairs. Where the errors of the visits are
+    right that is 1.2 times too large (rms) for 2 or 3 visits.
     scatter=False gives the formal error.
     Baseline epochs and rows good_rows drops are counted in .attrs['rows_dropped']. When a shared baseline error is
     given, keep groups separate, weight by independent errors and propagate the common term once per group."""
     t, lost, keys = _fit_rows(t)
     has_system = "zpsys" in t or "magsys" in t
     t["zpsys"] = magnitude_systems(t)
-    out = []
-    for (b, zp, system, *group), x in t.groupby(["band", "zp", "zpsys", *keys], observed=True):
-        x = x.sort_values("mjd")
-        for _, v in x.groupby(night_labels(x.mjd, gap)):
-            w = 1 / (v.flux_err_independent if keys else v.flux_err) ** 2
-            m = (w * v.flux).sum() / w.sum()
-            chi = ((v.flux - m) ** 2 * w).sum() / max(len(v) - 1, 1)
-            e = np.sqrt((max(chi, 1.0) if scatter else 1.0) / w.sum())
-            base = (w * v.baseline_err).sum() / w.sum() if keys else 0.
-            out.append(((w * v.mjd).sum() / w.sum(), b, m, np.hypot(e, base), zp, len(v), system, *group, e, base))
-    columns = ["mjd", "band", "flux", "flux_err", "zp", "n", "zpsys", *keys, "flux_err_independent", "baseline_err"]
-    o = pd.DataFrame(out, columns=columns).sort_values("mjd").reset_index(drop=True)
-    if not keys:
-        o = o.drop(columns=["flux_err_independent", "baseline_err"])
+    o = _night_means(t, _night_groups(t, gap, keys, for_fit=False), keys, scatter)
     if not has_system:
         del o["zpsys"]
     o.attrs["rows_dropped"] = lost
@@ -1047,7 +1083,7 @@ def _salt_from(d, m, z, t0, phase, min_points, amplitude=None):
             return dict(reason=f"{len(k)} points in the phase window" + (f" on {nights} nights and bands" if nights < len(k) else ""), n=len(k), n_nights=nights, bands=bands)
         if k.band.map(_filter_of).nunique() < 2:
             return dict(reason=f"one band ({bands[0]}): colour, and with it mB, cannot be measured", n=len(k), n_nights=nights, bands=bands)
-        x = _by_night(k, m.night)
+        x = _by_night(k, m.night) if nights < len(k) else k
         tab = Table({"time": x.mjd.to_numpy(float), "band": x.band.to_numpy(str), "flux": x.flux.to_numpy(float), "fluxerr": x.flux_err.to_numpy(float),
                      "zp": x.zp.to_numpy(float), "zpsys": x.zpsys.to_numpy(str)})
         cov = flux_covariance(x)
@@ -1105,11 +1141,12 @@ def _salt_from(d, m, z, t0, phase, min_points, amplitude=None):
 
 
 def _by_night(k, night):
-    """The visits of a night in one passband as one row, their weighted mean flux and date.  Nothing is lost for a fit: they share the model
-    error, and a light curve is straight over a night.  Table k itself when no night has two visits."""
-    if not night or not k.groupby("band", observed=True).mjd.transform(night_labels, gap=night).groupby(k.band, observed=True).value_counts().gt(1).any():
+    """Combine like visits of a night for the fit, keeping nearby nights distinct for the model covariance."""
+    if not night:
         return k
-    return nightly(k.drop(columns="_sncandler_row", errors="ignore"), night, scatter=False)
+    keys = _baseline_keys(k)
+    group = _night_groups(k, night, keys, for_fit=True)
+    return k if len(np.unique(group)) == len(k) else _night_means(k, group, keys, scatter=False)
 
 
 def _within_nights(k, model, night):
@@ -1117,11 +1154,12 @@ def _within_nights(k, model, night):
     The model error is the same for all visits of a night and drops out."""
     if not night:
         return 0.0, 0
-    w = 1 / k.get("flux_err_independent", k.flux_err) ** 2
-    key = [k[q] for q in ("band", "zp", "zpsys", *_baseline_keys(k))] + [k.groupby("band", observed=True).mjd.transform(night_labels, gap=night)]
-    r = k.flux - model.bandflux(k.band.to_numpy(str), k.mjd.to_numpy(float), k.zp.to_numpy(float), k.zpsys.to_numpy(str))
-    mean = (w * r).groupby(key, observed=True).transform("sum") / w.groupby(key, observed=True).transform("sum")
-    return float((w * (r - mean) ** 2).sum()), len(k) - w.groupby(key, observed=True).ngroups
+    keys = _baseline_keys(k)
+    group = _night_groups(k, night, keys, for_fit=True)
+    w = _night_weights(k, keys)
+    r = k.flux.to_numpy(float) - model.bandflux(k.band.to_numpy(str), k.mjd.to_numpy(float), k.zp.to_numpy(float), k.zpsys.to_numpy(str))
+    mean = np.bincount(group, w * r) / np.bincount(group, w)
+    return float((w * (r - mean[group]) ** 2).sum()), len(k) - len(mean)
 
 
 def _salt_rows(t, band_map, magsys):

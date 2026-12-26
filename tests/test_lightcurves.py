@@ -633,6 +633,31 @@ class Tables(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "magsys"):
             L.nightly(t.assign(magsys=["ab", None, "ab"]))
 
+    def test_night_boundaries_precede_calibration_and_detector_groups(self):
+        # SYNTHETIC: the last two visits are close, but on opposite sides of the first visit + 0.5 d.
+        t = pd.DataFrame(dict(mjd=[59000.0, 59000.4, 59000.6], band="ztfr", flux=[0., 1., 11.], flux_err=1., zp=25., zpsys="ab"))
+        for v in (t.assign(zp=[27., 25., 25.]), t.assign(group=["a", "b", "b"], baseline_err=0.2),
+                  t.assign(band=["roman::f158::sca02", "roman::f158::sca01", "roman::f158::sca01"])):
+            v = v.iloc[[2, 0, 1]]
+            np.testing.assert_array_equal(L.nightly(v).flux, [0., 1., 11.])
+            x = L._by_night(v, 0.5)
+            model = unittest.mock.Mock()
+            model.bandflux.return_value = np.zeros(len(v))
+            chi, dof = L._within_nights(v, model, 0.5)
+            self.assertEqual((len(x), chi, dof), (3, 0., 0))
+
+    def test_salt_night_means_keep_distinct_model_errors_and_chi2(self):
+        # SYNTHETIC: replacing the first two visits by their mean would put both nights within 0.5 d.
+        t = pd.DataFrame(dict(mjd=[59000.6, 59000.4, 59000.0, 59000.66], band="ztfr", flux=[4., 2., -3., 8.],
+                              flux_err=[2., 1., 1., 1.], zp=25., zpsys="ab"))
+        x = L._by_night(t, 0.5)
+        self.assertEqual(L._band_nights(x, 0.5), 2)
+        model = unittest.mock.Mock()
+        model.bandflux.return_value = np.zeros(len(t))
+        chi, dof = L._within_nights(t, model, 0.5)
+        self.assertEqual(len(x) + dof, len(t))
+        self.assertAlmostEqual(chi + ((x.flux / x.flux_err) ** 2).sum(), ((t.flux / t.flux_err) ** 2).sum())
+
     def test_good_rows_counts_missing_band_and_nullable_values(self):
         t = pd.DataFrame(dict(mjd=1., flux=pd.array([-3., 2., 1., None], dtype="Float64"), flux_err=1., zp=25., band=["g", "", None, "r"]))
         kept, lost = L.good_rows(t)

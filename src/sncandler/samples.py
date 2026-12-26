@@ -88,6 +88,14 @@ def host_key(host, n=None, *, zero_is_missing=None):
     return h
 
 
+def _grouped_host_key(host, n):
+    """Decide whether zero is missing once, before splitting a catalogue into subsets."""
+    h = host_key(host, n)
+    # A real host 0 can look like a missing ID in one survey alone. Prefix every
+    # key together so a later host_key call keeps the original bootstrap ordering.
+    return np.char.add("host ", h) if "0" in h or "0.0" in h else h
+
+
 def normal_name(s):
     """'SN 2011fe', 'sn2011fe', 'AT  2011fe' -> '2011fe'; '1234.0' -> '1234'.  Purely a string rule; survey ids pass through in
     lower case."""
@@ -110,12 +118,13 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
     valid degrees (RA 0 to 360 or -180 to 180, Dec -90 to 90) within radius arcsec, nearest pairs first, provided the
     redshifts agree to dz and, if a peak date column is given, the dates to dt days: one galaxy can host two supernovae.  The
     two whole groups must agree, so a row without a date cannot link two supernovae whose dates differ.
-    z_err names a column of redshift errors, for samples with photometric redshifts: two rows then agree within dz or 3 times their
-    joint error, and a redshift with 3 z_err above dz is compared row by row but does not count in the spread of a group.  Give peak
-    too: without dates, two supernovae of one distant galaxy lie within the radius and become one.
-    Returns (table with sn_id, report).  report['refused_pairs'] are neighbours kept apart.  report['conflicts'] lists the
-    groups to read by hand, with the reason: members that disagree in position (5 arcsec), redshift (0.01) or date (dt),
-    and rows without redshift or date that match two different supernovae.
+    z_err names a column of redshift errors. Ignore nonpositive and nonfinite errors. For redshifts with 3 z_err above dz,
+    compare every pair across the two groups within max(dz, 3 times the joint error). The more precise redshifts also
+    have to agree as a group within dz. Give peak too: two supernovae of one distant galaxy can lie within the radius.
+    Returns (table with sn_id, report). report['refused_pairs'] are neighbours kept apart. report['refused_details'] gives
+    their zero-based row numbers, separation, absolute differences, pairwise redshift limit and reason. A 'group' reason
+    means another member prevented the join. report['conflicts'] lists groups to review for position (5 arcsec), redshift
+    (0.01 for precise redshifts or a failed pairwise test for uncertain ones), date (dt) or an ambiguous match.
     """
     if "sn_id" in t:
         raise ValueError("rename the original sn_id column before assigning merged sn_id values")
@@ -126,12 +135,16 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
     par, members = list(range(n)), {i: [i] for i in range(n)}
     nan = np.full(n, np.nan)
     zz, tt = floats(t[z]) if z in t else nan, floats(t[peak]) if peak else nan
-    ez = np.where(floats(t[z_err]) > 0, floats(t[z_err]), 0.0) if z_err else np.zeros(n)      # -9 and nan: not given
-    exact = np.where(3 * ez > dz, np.nan, zz)
+    ez = floats(t[z_err]) if z_err else np.zeros(n)
+    ez = np.where(np.isfinite(ez) & (ez > 0), ez, 0.0)
+    uncertain = 3 * ez > dz
+    exact = np.where(uncertain, np.nan, zz)
+    photo = uncertain.any()
     alpha, delta = floats(t[ra]), floats(t[dec])
 
     def span(v, rows):
-        v = v[rows][np.isfinite(v[rows])]
+        v = v[rows]
+        v = v[np.isfinite(v)]
         return float(np.ptp(v)) if len(v) else 0.0
 
     def find(i):
@@ -147,12 +160,26 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
             members[a] += members.pop(b)
         return a != b
 
-    def differ(i, j):
-        return abs(zz[i] - zz[j]) > max(dz, 3 * np.hypot(ez[i], ez[j])) or abs(tt[i] - tt[j]) > dt
+    def z_limit(i, j):
+        return max(dz, 3 * np.hypot(ez[i], ez[j])) if uncertain[i] or uncertain[j] else dz
 
-    def disagree(i, j):          # an unknown value refuses nothing; a spread that one group already has is not held against the other
-        a, b = members[find(i)], members[find(j)]
-        return differ(i, j) or any(span(v, a + b) > max(tol, span(v, a), span(v, b)) for v, tol in ((exact, dz), (tt, dt)))
+    def photo_conflict(i, j):
+        return (uncertain[i] or uncertain[j]) and abs(zz[i] - zz[j]) > z_limit(i, j)
+
+    def grows(v, a, b, tol):
+        # A spread already present in a named group is flagged for review separately.
+        return span(v, a + b) > max(tol, span(v, a), span(v, b))
+
+    def refusal(i, j, a, b):
+        bad_z = abs(zz[i] - zz[j]) > z_limit(i, j)
+        bad_date = abs(tt[i] - tt[j]) > dt
+        if bad_z or bad_date or len(a) == len(b) == 1:
+            return bad_z, bad_date, False
+        # A very uncertain match can otherwise join two incompatible photometric redshifts.
+        bad_z = grows(exact, a, b, dz) or (photo and any(photo_conflict(p, q) for p in a for q in b))
+        bad_date = peak and grows(tt, a, b, dt)
+        return bad_z, bad_date, True
+
     seen, by = {}, {"name": 0, "position": 0}
     sv = t[survey] if survey else None
     for col in ((names,) if isinstance(names, str) else names):
@@ -169,29 +196,46 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
             else:
                 seen[k] = i
     ok = _positions(alpha, delta, radius)
-    refused, xyz = [], np.full((n, 3), np.nan)
+    refused, ambiguous, xyz = {}, set(), np.full((n, 3), np.nan)
     if len(ok):
         xyz[ok] = unit_vectors(alpha[ok], delta[ok])
-        near = cKDTree(xyz[ok]).query_pairs(chord(radius))
-        for _, i, j in sorted((float(np.linalg.norm(xyz[ok[a]] - xyz[ok[b]])), int(ok[a]), int(ok[b])) for a, b in near):
-            if find(i) != find(j) and disagree(i, j):
-                refused.append((i, j))
+        pairs = ok[cKDTree(xyz[ok]).query_pairs(chord(radius), output_type="ndarray")]
+        left, right = pairs.T
+        dist = np.linalg.norm(xyz[left] - xyz[right], axis=1)
+        for k in np.lexsort((right, left, dist)):
+            i, j = int(left[k]), int(right[k])
+            a, b = find(i), find(j)
+            if a == b:
+                continue
+            bad_z, bad_date, group = refusal(i, j, members[a], members[b])
+            if bad_z or bad_date:
+                if group:
+                    ambiguous.update((i, j))
+                prefix = "group " if group else ""
+                why = ", ".join(prefix + key for key, hit in (("redshift", bad_z), ("date", bad_date)) if hit)
+                refused[i, j] = (float(chord_to_arcsec(dist[k])), abs(zz[i] - zz[j]), z_limit(i, j), abs(tt[i] - tt[j]), why)
             else:
-                by["position"] += join(i, j)
+                by["position"] += join(a, b)
     root = np.array([find(i) for i in range(n)])
     t["sn_id"] = pd.factorize(root, sort=True)[0]
-    # refused only because of the rest of the two groups: one of the two rows has no redshift or date and could belong to either
-    torn = {find(k) for i, j in refused if not differ(i, j) for k in (i, j)}
+    torn = {find(k) for k in ambiguous}
+    refused_pairs = sorted(refused)
+    details = pd.DataFrame([(i, j, *refused[i, j]) for i, j in refused_pairs],
+                           columns=["i", "j", "sep_arcsec", "delta_z", "z_limit", "delta_days", "reason"])
     bad = []
-    for r, m in sorted(members.items()):
-        x = xyz[m][np.isfinite(xyz[m][:, 0])]
+    for r, m in members.items():   # roots retain their original row order
+        if len(m) == 1 and r not in torn:
+            continue
+        x = xyz[m]
+        x = x[np.isfinite(x[:, 0])]
         s = max((float(chord_to_arcsec(np.linalg.norm(x - q, axis=1).max())) for q in x), default=0.0)
         w, d = span(exact, m), span(tt, m)
-        why = [k for k, hit in (("position", s > 5), ("redshift", w > 0.01), ("date", d > dt),
+        mismatch = max((abs(zz[i] - zz[j]) for i in m for j in m if i < j and photo_conflict(i, j)), default=0.) if photo else 0.
+        why = [k for k, hit in (("position", s > 5), ("redshift", w > 0.01 or mismatch > 0), ("date", d > dt),
                                 ("a row also matches another supernova", r in torn)) if hit]
         if why:
-            bad.append(dict(sn_id=int(t.sn_id[r]), rows=sorted(m), max_sep=s, dz=w, dt=d, reason=", ".join(why)))
-    return t, dict(rows=n, supernovae=int(t.sn_id.nunique()), joined=by, refused_pairs=sorted(refused),
+            bad.append(dict(sn_id=int(t.sn_id[r]), rows=sorted(m), max_sep=s, dz=max(w, mismatch), dt=d, reason=", ".join(why)))
+    return t, dict(rows=n, supernovae=int(t.sn_id.nunique()), joined=by, refused_pairs=refused_pairs, refused_details=details,
                    conflicts=pd.DataFrame(bad, columns=["sn_id", "rows", "max_sep", "dz", "dt", "reason"]))
 
 

@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from . import eiv
-from .samples import floats, host_key, row_labels
+from .samples import _grouped_host_key, floats, host_key, row_labels
 
 FACTOR = 1.10
 
@@ -310,7 +310,7 @@ def effect(y, x, nuisance, cluster=None, n_boot=500, seed=0):
 
 def _rows(y, x, groups, z, width, cluster, width_err):
     y, x = _finite(y=y, x=x)
-    cl = np.arange(len(y)) if cluster is None else host_key(cluster, len(y))
+    cl = np.arange(len(y)) if cluster is None else _grouped_host_key(cluster, len(y))
     g = row_labels(groups, len(y), "survey").astype(str)
     if width is not None:
         _noisy_width(width, width_err, 3)                          # once, for all surveys
@@ -436,13 +436,22 @@ def bootstrap_tripp(fit, cluster, n_boot=100, seed=0):
     hosts, gi = np.unique(host_key(cluster, D.n), return_inverse=True)
     if n_boot and len(hosts) < 2:
         raise ValueError("a cluster bootstrap requires at least two different hosts")
-    mem = [np.flatnonzero(gi == k) for k in range(gi.max() + 1)]
     names = {"alpha": "alpha", "beta": "beta", "step": "gamma", "delta_x": "delta_x", "delta_c": "delta_c"}
     dead = {a for a in names if not np.isfinite(fit["err_" + a])}
     out, lost = {a: [] for a in names}, 0
     n_draws = n_boot if len(dead) < len(names) else 0
+    if n_draws:
+        # Group once, preserving the input order within a host. Scanning all
+        # rows for each host takes quadratic time when most hosts occur once.
+        order = np.argsort(gi, kind="stable")
+        counts = np.bincount(gi)
+        starts = np.cumsum(counts) - counts
     for _ in range(n_draws):
-        idx = np.concatenate([mem[k] for k in rng.integers(0, len(mem), len(mem))])
+        draw = rng.integers(0, len(hosts), len(hosts))
+        sizes = counts[draw]
+        # Shift each block of output positions to its host's block in order.
+        offsets = starts[draw] - (np.cumsum(sizes) - sizes)
+        idx = order[np.arange(sizes.sum()) + np.repeat(offsets, sizes)]
         r = eiv.fit(D.subset(idx), starts=[fit["_theta"]])
         bad = eiv._fit_issue(r) or any(names[a] in r["cannot"] for a in names if a not in dead)
         lost += bool(bad)
@@ -483,7 +492,7 @@ def tripp_by_group(mB, x1, c, cov, mu, p_low, groups, cluster=None, sigma_mu=0.0
     alpha, beta, delta_x, delta_c with se_*, sigma_int, n_lost, reason.  A survey below min_n rows is a line of nan."""
     D = _tripp_data(mB, x1, c, cov, mu, p_low, sigma_mu, c_window, None, x1_window)
     g = row_labels(groups, D.n, "survey").astype(str)
-    cl, rows = np.arange(D.n) if cluster is None else host_key(cluster, D.n), []
+    cl, rows = np.arange(D.n) if cluster is None else _grouped_host_key(cluster, D.n), []
     for u in sorted(set(g)):
         k = g == u
         few = dict(value=np.nan, se=np.nan, n=int(k.sum()), reason=f"fewer than {min_n} rows")
@@ -495,7 +504,7 @@ def tripp_leave_one_out(mB, x1, c, cov, mu, p_low, groups, cluster=None, sigma_m
     """The pooled step of fit_tripp(groups=...), one zero point and one mean x1 and c per survey, with each survey removed in turn.  First line: all.
     Columns as tripp_by_group.  One survey carrying the answer shows here."""
     D = _tripp_data(mB, x1, c, cov, mu, p_low, sigma_mu, c_window, groups, x1_window)
-    g, cl = np.array(D.surveys)[D.sv], np.arange(D.n) if cluster is None else host_key(cluster, D.n)
+    g, cl = np.array(D.surveys)[D.sv], np.arange(D.n) if cluster is None else _grouped_host_key(cluster, D.n)
     left = [u for u in ("(none)",) + D.surveys if (g != u).any()]
     return pd.DataFrame([dict(left_out=u, **_tripp_row(D, cl, n_boot, seed, g != u)) for u in left])
 

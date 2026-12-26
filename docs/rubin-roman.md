@@ -83,12 +83,15 @@ import numpy as np
 from sncandler import hostcard
 
 c = hosts.candidate_table(D)                                      # one row per galaxy that may be the host
+print(c.groupby(["kind", "z_source"]).size())                     # which redshift will set each candidate's mass?
 c = hostcard.candidate_masses(c, "masses", workers=2)             # the same route for the named galaxy and the others
 alt = hosts.alternatives(c, "logm", "logm_err", unseen="mass", zero=10)
 keep = np.nansum(alt["weight"], 1) > 0
 ```
 
-`unseen="mass"` stands for the hosts that no catalogue holds: the mean and scatter of log mass of galaxies below the depth at that redshift.
+`z_source` records the first usable input in order of precedence. A `transient` value comes from the heliocentric redshift supplied for the supernova, which may itself be photometric. Otherwise a candidate galaxy can supply `host_zspec` or `host_zphot`. An unseen host has no such fallback. Its source is `missing` without a transient redshift.
+
+`unseen="mass"` uses the mean and scatter of log mass below the catalogue depth at that redshift. An unseen host without a redshift loses its weight in this calculation. For a saved `decide_many` table from 0.11.1 or earlier, use `hosts.candidate_table(D, z=sne["z"])` with the original heliocentric redshifts in the same row order. Recompute candidate masses and weights.
 
 ## 3. Host properties
 

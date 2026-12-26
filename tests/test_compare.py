@@ -246,6 +246,20 @@ class Gain(unittest.TestCase):
 
 
 class Transfer(unittest.TestCase):
+    def test_held_out_survey_does_not_split_host_zero_between_folds(self):
+        # SYNTHETIC. Host 0 is as frequent as host 31 in the whole sample.
+        g = np.repeat(["A", "B"], 40)
+        h = np.r_[np.zeros(10, int), np.arange(1, 31), np.full(10, 31), np.arange(32, 62)]
+        x = h % 2
+        y = .05 * x + .2 * (h == 0) + .03 * np.sin(np.arange(len(x)))
+        def run(host):
+            return C.leave_one_group_out(y, np.ones(len(y)), None, x, g, host, n_boot=0)
+        # The same host IDs with a common prefix have the same order and must give the same folds.
+        ref = run(np.char.add("g", h.astype(str)))
+        got = run(h)
+        np.testing.assert_allclose(got.rmse_a, ref.rmse_a)
+        np.testing.assert_allclose(got.gain_inside, ref.gain_inside)
+
     def test_surveys_with_too_few_test_hosts_are_reported(self):
         i = np.arange(24)
         g = np.repeat(["A", "B", "tiny"], [11, 11, 2])

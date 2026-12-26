@@ -1809,7 +1809,7 @@ def dlr_vote(ra, dec, cands, z=np.nan, voter="DLR", rules=RULES, max_blend=None,
 
 def decide_many(table, candidates, specz=None, *, rules=NEARBY):
     """Hosts of many transients from one catalogue on disk.  Nothing is sent to an archive.  Returns HostDecision.row() per transient,
-    in the order and with the index of `table`.
+    in the order and with the index of `table`, plus its heliocentric z when supplied, for candidate_table.
 
     table       ra, dec (degrees); optional z, z_err (heliocentric) and z_cmb per row.  z_err may be that of a photometric redshift.
     candidates  one table in the common schema (candidates_from_tractor, candidates_from_profiles) that reaches 60" beyond every transient
@@ -1828,6 +1828,8 @@ def decide_many(table, candidates, specz=None, *, rules=NEARBY):
     if tree is not None and good.any():
         near = np.empty(n, object)
         near[good] = tree.query_ball_point(sky.unit_vectors(ra[good], dec[good]), sky.chord(60.0), return_sorted=True)
+    if specz is None:                      # share one empty spectrum table across the batch
+        specz = SpecZ()
     rows = []
     for i in range(n):
         if not good[i] or not len(near[i]):
@@ -1840,6 +1842,8 @@ def decide_many(table, candidates, specz=None, *, rules=NEARBY):
         d.image_catalog = str(t.catalog.iloc[0])
         rows.append(d.row())
     out = pd.DataFrame(rows, index=table.index)
+    if "z" in table:
+        out["z"] = np.where(np.isfinite(z) & (z > Z_MIN), z, np.nan)
     for k in ("host_source_id", "alt_source_id"):       # exact: a missing host must not turn 64-bit ids into floats
         if k in out:
             out[k] = pd.array([r[k] if r[k] is not None else pd.NA for r in rows], dtype="Int64")
@@ -1852,13 +1856,15 @@ def candidate_table(decisions, n_other=2, *, z=None, p_review=None):
 
     decisions  a HostDecision, a list of them, or the table of query.find_hosts or decide_many (also read back from its csv)
     n_other    at most this many galaxies besides the named one, those with most light at the transient, redshifts considered
-    z          redshift of each transient; default the column z of the table, which decide_many does not write
+    z          heliocentric redshift of each transient; overrides the column z of the table.  Pass it for older decide_many tables.
     p_review   where a review flag withheld the probabilities: the one to give to the named galaxy, the rest goes to the others.  None: they
                stay nan and alternatives() leaves the transient out.  Of 27 flagged hosts of REAL supernovae with a published host 20 were right.
 
     Columns: sn (0, 1 ... number of the transient), name, slot (0 the named galaxy, 1 ... the others, n_other + 1 unseen), kind ('named', 'other',
     'unseen'), p, ra, dec, catalog, source_id (text), type, r_half, flux_g, flux_r, flux_z, zspec, zphot, z (the transient's redshift, else that
-    galaxy's spectrum, else its photometric redshift: the one to measure the galaxy at) and depth_r.
+    galaxy's spectrum, else its photometric redshift: the one to measure the galaxy at), depth_r and z_source. This last
+    column records which input supplied z ('transient', 'host_zspec', 'host_zphot' or 'missing'). The transient's own
+    redshift may itself be photometric.
     Every transient has one row 'unseen', for a host in no catalogue asked (p_none).  p_other is shared in proportion to `light`.
     The probabilities come from position and redshift alone, never from the light of the supernova.
     """
@@ -1908,8 +1914,11 @@ def candidate_table(decisions, n_other=2, *, z=None, p_review=None):
     c["source_id"] = c.source_id.astype("string")
     if val["name"] and all(missing(v) for v in val["name"]):
         c["name"] = c.sn.astype(str)
-    for k in ("zspec", "zphot"):
-        c["z"] = c.z.where(np.isfinite(c.z), c[k])
+    # Apply the same limits as known_z to each source before taking the first available redshift.
+    values = [c[k].to_numpy(float) for k in ("z", "zspec", "zphot")]
+    valid = [np.isfinite(v) & (v > Z_MIN) for v in values]
+    c["z"] = np.select(valid, values, default=np.nan)
+    c["z_source"] = np.select(valid, ["transient", "host_zspec", "host_zphot"], default="missing")
     return c
 
 

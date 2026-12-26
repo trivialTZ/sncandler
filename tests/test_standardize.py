@@ -49,6 +49,19 @@ class Diagnostics(unittest.TestCase):
 
 
 class LeastSquares(unittest.TestCase):
+    def test_survey_subset_keeps_a_real_host_zero_together(self):
+        # SYNTHETIC: two equally large hosts in different surveys. In A alone,
+        # host 0 would look like the catalogue code for a missing host.
+        g = np.repeat(["A", "B"], 40)
+        h = np.r_[np.zeros(10), np.arange(1, 31), np.full(10, 31), np.arange(32, 62)]
+        x = (h % 2 == 0).astype(float)
+        y = .1 * x + np.random.default_rng(17).normal(0, .05, len(x)) + .18 * (h == 0)
+        for func, key, which in ((S.by_group, "group", "A"), (S.leave_one_out, "left_out", "B")):
+            ref = func(y, x, g, cluster=h + 1, n_boot=0).set_index(key).loc[which]
+            got = func(y, x, g, cluster=h, n_boot=0).set_index(key).loc[which]
+            self.assertEqual(got.hosts_1, 16)
+            self.assertAlmostEqual(got.se, ref.se)
+
     def test_nuisance_age_units_do_not_change_a_step_or_its_draws(self):
         x, t = np.tile([0., 1.], 50), np.linspace(1, 12, 100)
         y = .3 + .05*x + .002*t + .01*np.random.default_rng(1).normal(size=100)
@@ -168,6 +181,30 @@ class LeastSquares(unittest.TestCase):
 
 
 class Tripp(unittest.TestCase):
+    def test_survey_bootstrap_keeps_a_real_host_zero_together(self):
+        g = np.repeat(["A", "B"], 40)
+        h = np.r_[np.zeros(10), np.arange(1, 31), np.full(10, 31), np.arange(32, 62)]
+        d = sample(80, seed=17)
+        with patch.object(S, "bootstrap_tripp", wraps=S.bootstrap_tripp) as boot:
+            S.tripp_by_group(**d, groups=g, cluster=h, n_boot=0)
+        counts = [len(np.unique(S.host_key(c.args[1]))) for c in boot.call_args_list]
+        self.assertEqual(counts, [31, 31])
+
+    def test_bootstrap_draws_keep_host_members_and_row_order(self):
+        fit = S.fit_tripp(**sample(80, seed=17))
+        h = np.arange(80) % 31
+        u, gi = np.unique(S.host_key(h), return_inverse=True)
+        rng = np.random.default_rng(23)
+        result = dict(failed=False, stuck=[], converged=True, cannot={},
+                      params=dict.fromkeys(("alpha", "beta", "gamma", "delta_x", "delta_c"), 0.))
+        with patch.object(S.eiv, "fit", return_value=result) as refit:
+            S.bootstrap_tripp(fit, h, n_boot=3, seed=23)
+        self.assertEqual(refit.call_count, 3)
+        for call in refit.call_args_list:
+            draw = rng.integers(0, len(u), len(u))
+            idx = np.concatenate([np.flatnonzero(gi == j) for j in draw])
+            np.testing.assert_array_equal(call.args[0].y, fit["_data"].y[idx])
+
     def test_one_host_is_not_a_bootstrap_population(self):
         d = sample(150, seed=17)
         fit = S.fit_tripp(**d)
