@@ -54,11 +54,20 @@ class PixelScales(unittest.TestCase):
         """SYNTHETIC: a PSF without the detector pixel (psf_has_pixel=False) must be integrated over the pixel, also when it is not
         oversampled; reference: the independent real-space renderer."""
         P = M.moffat_psf(2.6, 3.5, half=20)
-        ref = M.render((61, 61), 30.3, 29.8, 2.0, 1.0, 1.0, 0.0, 1.0, P, psf_has_pixel=False)
-        d = {h: np.abs(M.Band(ref, np.ones(ref.shape), P, psf_has_pixel=h).render(30.3, 29.8, 2.0, 1.0, 1.0, 0.0) - ref).max() / ref.max()
-             for h in (False, True)}
-        self.assertLess(d[False], 0.01)
-        self.assertGreater(d[True], 0.03)
+        # Independent integral at the brightest pixel (30, 30). Convolve an
+        # exponential disc with the continuous unit-flux Moffat in polar
+        # coordinates (110 Gauss-Legendre radii over [0,36], 160 azimuths).
+        # Compare an 8x8 Gauss-Legendre pixel integral to a point sample.
+        # At R_e=2 the exact penalty for missing this pixel is 2.578%.
+        for re, integrated, point in [(2., .03273882, .03358268), (1., .05772080, .06009242)]:
+            with self.subTest(re=re):
+                args = (30.3, 29.8, re, 1.0, 1.0, 0.0)
+                ref = M.render((61, 61), *args, 1.0, P, psf_has_pixel=False)
+                self.assertAlmostEqual(ref.max() / integrated, 1., delta=.001)
+                d = {h: np.abs(M.Band(ref, np.ones(ref.shape), P, psf_has_pixel=h).render(*args) - ref).max() / ref.max()
+                     for h in (False, True)}
+                self.assertLess(d[False], .001)
+                self.assertAlmostEqual(d[True], point / integrated - 1., delta=.0002)
 
 
 class Fit(unittest.TestCase):

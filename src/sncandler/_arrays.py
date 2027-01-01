@@ -2,6 +2,34 @@
 import numpy as np
 
 
+def id_limit(dtype):
+    """First integer whose successor may round to the same float, in the original precision."""
+    dtype = getattr(dtype, "numpy_dtype", dtype)
+    return 2.**(np.finfo(dtype).nmant + 1) if getattr(dtype, "kind", "") == "f" else np.inf
+
+
+def unsafe_float_id(value, limit=np.inf):
+    """A scalar in an object column can have its own, lower precision."""
+    return isinstance(value, (float, np.floating)) and abs(value) >= min(limit, id_limit(np.dtype(type(value))))
+
+
+def check_float_ids(values, name):
+    """Check before Series iteration, object conversion or a text cast can hide the source precision."""
+    dtype = getattr(values, "dtype", None)
+    kind = getattr(dtype, "kind", None)
+    if kind == "f":
+        unsafe = np.any(np.abs(floats(values)) >= id_limit(dtype))
+    elif kind in ("i", "u", "S", "U", "b"):
+        return
+    else:
+        raw = np.asarray(values, dtype=object)
+        if np.ma.isMaskedArray(values):
+            raw = np.where(np.ma.getmask(values), None, raw)
+        unsafe = any(unsafe_float_id(x) for x in raw.flat)
+    if unsafe:
+        raise ValueError(f"Unsafe floating-point {name}: too large to be exact. Read ids as strings or integers.")
+
+
 def floats(v):
     """Return floats with nan for masked, pd.NA and None entries, including Astropy masks."""
     if hasattr(v, "to_numpy"):  # pandas nullable series, index, data frame or extension array

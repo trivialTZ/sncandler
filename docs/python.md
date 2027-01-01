@@ -63,7 +63,10 @@ fit = hostsed.fit_pz(table, z, pz, same_fluxes=True)       # True: this p(z) was
 print(fit["logm_p50"], fit["logm_p16"], fit["logm_p84"], fit["p_logm_above"][10.0], fit["z_p50"])
 ```
 
-Use `same_fluxes=False` when p(z) comes from something else, for example the supernova. The fit then also weighs the redshifts. Roman fluxes go in as `roman_f062` to `roman_f213` in µJy. `hostsed.add_band` registers any other filter.
+Use `same_fluxes=False` when p(z) is independent of these fluxes, for example from the supernova.
+The fit then weighs all positive prior cells by the galaxy evidence. Check band coverage and
+[redshift support](local-hosts.md) before using a mass. Roman fluxes go in as `roman_f062` to
+`roman_f213` in µJy. `hostsed.add_band` registers any other filter.
 
 ## Every public spectrum of a galaxy
 

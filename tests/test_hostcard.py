@@ -66,6 +66,105 @@ class Env(unittest.TestCase):
 
 
 class Body(Env):
+    def test_adopted_mass_inputs_are_available_in_a_flat_row(self):
+        d, _ = self.body(phot(), fit(), sn=None)
+        v = d.row()
+        self.assertEqual(v["host_logm_z_hel"], .03)
+        self.assertEqual(v["host_logm_dl_mpc"], v["host_distance_mpc"])
+        self.assertEqual(v["host_logm_distance_kind"], "hubble")
+        self.assertEqual(v["host_logm_photometry"], "catalogues")
+        self.assertEqual(v["host_logm_photometry_hash"], hostsed.photometry_hash(phot()))
+        rejected, _ = self.body(phot(), fit(grades=("bad", "ok", "ok")), sn=None)
+        self.assertNotIn("host_logm_z_hel", rejected.values)
+        self.assertNotIn("host_logm_photometry_hash", rejected.values)
+        self.assertNotIn("host_logm_dl_mpc", rejected.values)
+
+    def test_mass_step_keeps_the_posterior_separate_from_the_tail_model(self):
+        from sncandler import measure
+        draws = pd.DataFrame({"logm": [8.5, 10.01, 10.02, 10.03]})
+        for grade in ("ok", "weak", "bad"):
+            o = fit(logm=10.015, grades=(grade, "ok", "ok"))
+            o["logm_sys"] = .15
+            with mock.patch.object(hostsed, "assemble", return_value=phot()), \
+                    mock.patch.object(hostsed, "fit", return_value=(o, draws.copy())) as fitted, \
+                    mock.patch.object(hostsed, "sfr_uv_ir", return_value={}):
+                d = D.Dossier("SYNTHETIC")
+                HC.body(d, HC.given_host(10., 20.), None, None, .03, .031, .3)
+            self.assertEqual(fitted.call_args.kwargs["thresholds"], (10.,))
+            self.assertTrue(fitted.call_args.kwargs["return_draws"])
+            if grade == "bad":
+                self.assertFalse(any(k.startswith("host_p_logm_above_10") for k in d.values))
+                continue
+            sigma = d.extra["host_fit"]["dist_dex_in_mass"]
+            self.assertGreater(sigma, 0.)
+            raw = measure.posterior_above(draws.logm, 10., extra_logsd=sigma)
+            total = measure.posterior_above(draws.logm, 10., extra_logsd=np.hypot(sigma, .15))
+            self.assertAlmostEqual(d.get("host_p_logm_above_10_sed"), raw)
+            self.assertAlmostEqual(d.row()["host_p_logm_above_10_sed_sys"], total)
+            self.assertAlmostEqual(d.get("host_p_logm_above_10"), measure.prob_above(10.015, d.err("host_logm")))
+            self.assertNotAlmostEqual(raw, total)
+            self.assertNotAlmostEqual(raw, .75)
+
+    def test_catalogue_card_records_the_flow_distance_of_the_mass(self):
+        from sncandler import sky
+        d, _ = self.body(phot(), fit(), z=.03)
+        self.assertAlmostEqual(d.get("host_distance_mpc"), sky.COSMO.luminosity_mpc(.031, .03))
+        self.assertGreater(d.err("host_distance_mpc"), 0.)
+
+    def test_nearby_blueshift_requires_an_independent_distance(self):
+        g = dict(name="SYNTHETIC", ra=10., dec=20., a25_arcsec=120., q=.5, pa_deg=30.,
+                 size_source="SYNTHETIC", r50_r_arcsec=25., r50_r_err=2.,
+                 distance=dict(mpc=8.,err_mpc=.2,mu_err=.054,source="SYNTHETIC ladder",kind="ladder"))
+        d, ass = self.body(phot("bigphot", host=g), fit(), z=-.001)
+        self.assertEqual(ass.call_args.args[2], -.001)
+        self.assertEqual(d.get("host_logm_grade"),"ok")
+        self.assertAlmostEqual(d.get("host_re_kpc"), 25. * 8000. * np.radians(1/3600.) / .999**2)
+        d, _ = self.body(phot(), fit(), z=-.001)
+        self.assertNotIn("host_logm", d.values)
+
+    def test_a_position_with_no_survey_id_can_still_be_measured(self):
+        hd = found_host()
+        hd["decision"].host.source_id = pd.NA
+        d, ass = self.body(phot(), fit(), hd=hd)
+        self.assertIsNone(ass.call_args.kwargs.get("ls_id"))
+        self.assertEqual(d.get("host_logm_grade"), "ok")
+
+    def test_host_card_keeps_the_selected_tractor_object(self):
+        """SYNTHETIC. The confirmed galaxy projects onto a brighter, unrelated one."""
+        from sncandler import bigphot
+        chosen = dict(TRACTOR, ls_id=9907736875173635, sep=0.0, ebv=.02)
+        neighbour = dict(chosen, ls_id=chosen["ls_id"] + 1, flux_r=2000., ra=10.001, sep=3.38)
+        hd = found_host()
+        hd["decision"].host.source_id = chosen["ls_id"]
+        hd["decision"].host.zspec_state = "consistent"
+        hd["tables"]["ls"] = pd.DataFrame([chosen, neighbour])
+        d = D.Dossier("SYNTHETIC")
+        down = Q.SourceDown("SYNTHETIC")
+        with mock.patch.object(bigphot, "galaxy", return_value=None), mock.patch.object(hostsed, "_ls_rows", return_value=hd["tables"]["ls"]), \
+                mock.patch.object(hostsed, "galex_catalog", side_effect=down), mock.patch.object(hostsed, "sdss_photometry", side_effect=down), \
+                mock.patch.object(hostsed, "ps1_kron", side_effect=down), mock.patch.object(Q, "vizier", side_effect=down), \
+                mock.patch.object(hostsed, "fit", return_value=fit()):
+            p, _ = HC.body(d, hd, 10.0001, 20., .03, .031, .3)
+        self.assertEqual(p.host["ls_id"], chosen["ls_id"])
+        self.assertEqual(p.host["ra"], chosen["ra"])
+        self.assertNotIn("folded_from_sep_arcsec", p.checks)
+
+    def test_mismatched_tractor_photometry_is_not_a_colour_fallback(self):
+        """SYNTHETIC. Only the neighbour survives the second lookup."""
+        from sncandler import bigphot
+        d = D.Dossier("SYNTHETIC")
+        other = pd.DataFrame([dict(TRACTOR, ls_id=8, ra=10.0001, sep=.34)])
+        down = Q.SourceDown("SYNTHETIC")
+        with mock.patch.object(bigphot, "galaxy", return_value=None), mock.patch.object(hostsed, "_ls_rows", return_value=other), \
+                mock.patch.object(hostsed, "galex_catalog", side_effect=down), mock.patch.object(hostsed, "sdss_photometry", side_effect=down), \
+                mock.patch.object(hostsed, "ps1_kron", side_effect=down), mock.patch.object(Q, "vizier", side_effect=down), \
+                mock.patch.object(hostsed, "fit", return_value=fit()) as sed:
+            HC.body(d, found_host(), 10.0001, 20., .03, .031, .3)
+        sed.assert_not_called()
+        self.assertNotIn("host_logm", d.values)
+        self.assertEqual(d.get("host_logm_grade"), "bad")
+        self.assertIn("ls_id", d.values["host_logm_grade"]["note"])
+
     def test_missing_templates_leave_independent_measurements(self):
         from sncandler import measure
         for have_sed in (False, True):
@@ -208,6 +307,13 @@ class Body(Env):
         self.assertNotIn("host_logm", d.row())                           # a table read by key cannot pick the number up
         self.assertIn("host_logm_rejected", d.row())
 
+    def test_sparse_wise_reason_on_card(self):
+        f = [dict(code="sparse_wise", level="check", text="only one band besides W1 and W2")]
+        d, _ = self.body(phot(), fit(grades=("weak", "ok", "ok"), flags=f))
+        self.assertEqual(d.get("host_logm_grade"), "weak")
+        self.assertIn("W1 and W2", d.values["host_logm"]["note"])
+        self.assertNotIn("wider than", d.values["host_logm"]["note"])
+
     def test_weak_grade_keeps_the_value_and_says_why(self):
         f = [dict(code="sfr_prior", text="the star-formation rate is mostly the prior's", level="check")]
         d, _ = self.body(phot(), fit(grades=("ok", "weak", "ok"), flags=f))
@@ -282,10 +388,15 @@ class Body(Env):
             HC.body(d, HC.given_host(10.0, 20.0), 10.005, 20.0, 0.0045, 0.0050, 0.3)
         self.assertEqual(bf.call_args[0][2]["kind"], "ladder")           # fitted at the measured distance
         self.assertAlmostEqual(d.get("host_distance_mpc"), 20.0)
+        self.assertAlmostEqual(d.get("host_logm_z_hel"), .0045)
+        self.assertAlmostEqual(d.get("host_logm_dl_mpc"), 20.)
+        self.assertEqual(d.get("host_logm_distance_kind"), "ladder")
+        self.assertEqual(d.get("host_logm_photometry"), "images")
+        self.assertEqual(d.get("host_logm_photometry_hash"), hostsed.photometry_hash(d.extra["host_phot"]))
         self.assertAlmostEqual(d.err("host_re_kpc") / d.get("host_re_kpc"), np.hypot(2 / 40, 1 / 20), 2)           # kpc carry the distance error
         self.assertAlmostEqual(d.get("host_re_arcsec"), 40.0)
-        self.assertAlmostEqual(d.get("host_re_kpc"), 40.0 * 20.0e3 / 206265 / (1 + 0.0045) ** 2, delta=0.15)       # kpc at the distance, not at z
-        self.assertAlmostEqual(d.get("host_sep_kpc"), 18.0 * 20.0e3 / 206265 / (1 + 0.0045) ** 2, delta=0.03)      # one card, one distance
+        self.assertAlmostEqual(d.get("host_re_kpc"), 40.0 * 20.0e3 * np.radians(1/3600.) / (1 + 0.0045) ** 2)
+        self.assertAlmostEqual(d.get("host_sep_kpc"), 18.0 * 20.0e3 * np.radians(1/3600.) / (1 + 0.0045) ** 2)
         self.assertEqual(d.get("host_size_source"), "images")
         self.assertIn("sn_d_dlr", d.values)
 
@@ -298,6 +409,14 @@ class Body(Env):
         self.assertIn("Taylor+11", d.values["host_logm"]["note"])
         self.assertEqual(d.row()["host_logm_scale"], "taylor11")         # 0.16 dex from the other: a table that mixes them must show it
         self.assertAlmostEqual(d.get("host_re_arcsec"), 4.0)             # size from the catalogue row all the same
+        self.assertEqual(d.get("host_logm_z_hel"), .03)
+        self.assertAlmostEqual(d.get("host_logm_dl_mpc"), HC.sky.COSMO.luminosity_mpc(.031, .03))
+        self.assertEqual(d.get("host_logm_distance_kind"), "hubble")
+        self.assertEqual(d.get("host_logm_photometry"), "colour")
+        from sncandler.measure import tractor_photometry_hash
+        self.assertEqual(d.get("host_logm_photometry_hash"), tractor_photometry_hash(TRACTOR))
+        self.assertEqual(d.get("host_ls_id"), "7")
+        self.assertEqual(d.get("host_phot_ra"), TRACTOR["ra"])
 
     @requires_colour_grid
     def test_quick_mode_asks_no_photometry_archive(self):

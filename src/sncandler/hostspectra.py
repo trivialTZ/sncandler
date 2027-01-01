@@ -68,6 +68,7 @@ import pandas as pd
 
 from . import hostspec as H
 from . import _env, query, sky
+from ._arrays import floats
 from ._redshifts import Z_MIN, positive_flag
 from .query import SourceDown
 
@@ -152,7 +153,7 @@ def _json_list(b):
 
 
 def _sql(cmd, first):
-    b = query.fetch(SKYSERVER, {"format": "csv", "cmd": cmd}, lambda x: "" if x[:6] == b"#Table" else "not a table: " + x[:100].decode("utf-8", "replace"), suffix="csv", timeout=180)
+    b = query.fetch(SKYSERVER, {"format": "csv", "cmd": cmd}, query._skyserver_check(first), suffix="csv", timeout=180)
     t = pd.read_csv(io.BytesIO(b), comment="#")
     if first not in t.columns:
         raise SourceDown(f"SkyServer reply missing column {first}")
@@ -168,10 +169,30 @@ def _votable(b):
 
 
 def _vot_ok(b):
-    h = b[:3000].decode("utf-8", "replace")
-    if "<VOTABLE" not in h:
-        return "not a VOTable: " + " ".join(h.split())[:120]
-    return "query failed: " + re.search(r'QUERY_STATUS" value="ERROR"[^>]*>([^<]*)', h).group(1)[:150] if 'QUERY_STATUS" value="ERROR"' in h else ""
+    """The final status after TABLEDATA can supersede an earlier OK. Validate without building a tree."""
+    from xml.parsers import expat
+
+    root = None
+    failure = ""
+
+    def start(tag, attrs):
+        nonlocal root, failure
+        tag = tag.rsplit("}", 1)[-1].upper()
+        if root is None:
+            root = tag
+        if tag in ("INFO", "PARAM"):
+            a = {k.lower(): v.strip().upper() for k, v in attrs.items()}
+            names = {a.get("name"), a.get("id")}
+            if "ERROR" in names or ("QUERY_STATUS" in names and a.get("value") in ("ERROR", "OVERFLOW")):
+                failure = "VOTable query failed or overflowed"
+
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.StartElementHandler = start
+    try:
+        parser.Parse(b, True)
+    except expat.ExpatError as e:
+        return f"incomplete or invalid VOTable: {e}"
+    return failure if root == "VOTABLE" else "not a VOTable"
 
 
 def _rows(t, **const):
@@ -306,7 +327,7 @@ def _muse(ra, dec, radius, sn=None):
     adql = ("SELECT dp_id, obs_id, access_url, access_estsize, s_ra, s_dec, s_fov, em_min, em_max, em_res_power, t_exptime, s_resolution, obs_release_date, "
             f"instrument_name, obstech, abmaglim FROM ivoa.ObsCore WHERE obs_collection = 'MUSE' AND dataproduct_type = 'cube' AND ({cond})")
     b = query.fetch(ESO_TAP, {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql},
-                    lambda x: "" if x[:5] == b"dp_id" else "not a table: " + x[:120].decode("utf-8", "replace"), suffix="csv", timeout=90)
+                    query._csv_check("dp_id", "s_ra", "s_dec", "access_url"), suffix="csv", timeout=90)
     t = pd.read_csv(io.BytesIO(b))
     if not len(t):
         return pd.DataFrame(columns=COLUMNS)
@@ -530,8 +551,42 @@ def _gauss_model(lam, lines, z_lines=("Hbeta",)):
 
 def _indices(lam, f, var, good):
     r = {k: H.lick(lam, f, var, k, good, return_gradient=True) for k in ("HdA", "Hb", "Mgb", "Fe5270", "Fe5335")}
-    r["Dn4000"] = H.dn4000(lam, f, var, good)
+    r["Dn4000"] = H.dn4000(lam, f, var, good, return_gradient=True)
     return r
+
+
+def _hdelta_measurement(indices, var, lines, cov, balmer):
+    """HdA, its error, covariance with Dn4000 and optional emission correction.
+    The Hbeta flux also enters the Balmer decrement. Differentiate the whole
+    correction before adding the independent line and index-region variances.
+    Hold the fitted stellar continuum model and emission detection fixed.
+    """
+    h = indices["HdA"]
+    if "grad" not in h:
+        return h["value"], h["err"], np.nan, None
+    value, grad = h["value"], h["grad"]
+    line_var, infill = 0., None
+    if (lines.at["Hbeta", "det"] and 0 < lines.at["Hbeta", "flux"] < np.inf
+            and 0 < h["cont"] < np.inf):
+        beta, ebv = lines.at["Hbeta", "flux"], balmer["ebv"]
+        infill = H.hdelta_infill(beta, ebv if np.isfinite(ebv) else 0., h["cont"])
+        value += infill
+        grad = grad - infill / h["cont"] * h["cont_grad"]
+        # At the clipped or missing decrement keep the dust correction fixed at zero.
+        if np.isfinite(ebv) and ebv > 0.:
+            dk = H.k_lambda(H.LAM["Hdelta"]) - H.k_lambda(H.LAM["Hbeta"])
+            derivative = (-.4 * np.log(10.) * dk * infill) * balmer["grad"]
+            derivative.at["Hbeta"] += infill / beta
+            d = derivative[derivative != 0]
+            line_var = float(d @ cov.loc[d.index, d.index] @ d)
+        else:
+            line_var = (infill / beta)**2 * cov.at["Hbeta", "Hbeta"]
+    active = grad != 0
+    weighted = grad[active] * np.asarray(var, float)[active]
+    err = float(np.sqrt(weighted @ grad[active] + line_var))
+    dn = indices["Dn4000"].get("grad")
+    shared = float(weighted @ dn[active]) if dn is not None else np.nan
+    return value, err, shared, infill
 
 
 def _sigma0(lam_t, T, w, sigma_kms, fwhm_extra_A):
@@ -605,7 +660,11 @@ def measure(spectra, z=None, z_cmb=None, ebv_mw="auto", templates_file="emiles",
     'local' (straight continuum with fixed Balmer troughs: biased Balmer decrement, flagged).  populations: stellar ages and
     [Z/H] (starpop.population with pPXF, n_draws noise draws; or the built-in fit).  host = (ra, dec) of the galaxy centre and
     sn = (ra, dec) decide what the spectrum represents; light_fraction = share of the galaxy's r light inside the aperture.
-    Every quantity carries q_err and q_flag; flags lists dict(what, code, text, level)."""
+    Every quantity carries q_err and q_flag. flags lists dict(what, code, text, level).
+    dn4000_hda_raw_cov gives the pixel covariance in A at native resolution after any
+    Hdelta infill. hda_infill_status records corrected, no_detection, unreliable or
+    unconstrained. The latter two retain the measurement for inspection and exclude
+    HdA from the automatic hostcard fibre age fit."""
     if method not in ("auto", "ppxf", "nnls", "local"):
         raise ValueError("method must be 'auto', 'ppxf', 'nnls' or 'local'")
     if isinstance(spectra, pd.DataFrame):
@@ -774,16 +833,33 @@ def _measure_one(name, t, z, z_cmb, ebv_mw, tpl, method, populations, n_draws, h
     out["dn4000_raw"], out["dn4000_raw_err"] = R["Dn4000"]["value"], R["Dn4000"]["err"]
     if not calib:
         F.append(flag("dn4000", "relative_flux", "relative flux: Dn4000 depends on the unknown response across 4000 A", "check"))
-    hda, hda_e = R["HdA"]["value"], R["HdA"]["err"]
-    if L.at["Hbeta", "det"] and np.isfinite(R["HdA"]["cont"]):
-        inf = H.hdelta_infill(L.at["Hbeta", "flux"], be["ebv"] if np.isfinite(be["ebv"]) else 0.0, R["HdA"]["cont"])
-        hda, hda_e = hda + inf, float(np.hypot(hda_e, inf * L.at["Hbeta", "err"] / max(L.at["Hbeta", "flux"], 1e-30)))
+    hda, hda_e, out["dn4000_hda_raw_cov"], inf = _hdelta_measurement(R, var, L, C, be)
+    if inf is not None:
         F.append(flag("hda", "infill_added", f"Hdelta emission from Hbeta (Case B, Balmer dust) added: {inf:+.2f} A", "note"))
+        uncertain = (not np.isfinite(be["ebv"]) or any(f["what"] == "ebv_balmer" and
+                     (f["level"] == "bad" or f["code"] == "line_profile") for f in F))
+        state = "unreliable" if uncertain else "corrected"
+    elif L.at["Halpha", "det"] or L.at["Hbeta", "det"] or not np.isfinite(L.at["Hbeta", "flux"]):
+        state = "unconstrained"
+    else:
+        state = "no_detection"
+    out["hda_infill_status"] = state
+    if state in ("unconstrained", "unreliable") and np.isfinite(hda):
+        for key in ("hda", "hda_raw"):
+            F.append(flag(key, "uncertain_infill", f"Hdelta emission correction {state}. Omitted from the automatic fibre age fit.", "check"))
     hb, hb_e = R["Hb"]["value"], R["Hb"]["err"]
     if L.at["Hbeta", "det"] and np.isfinite(R["Hb"]["cont"]):
         hb_e = float(np.hypot(hb_e, L.at["Hbeta", "err"] / R["Hb"]["cont"]))
         F.append(flag("hbeta_abs", "emission_removed", f"fitted Hbeta emission removed ({L.at['Hbeta', 'flux'] / R['Hb']['cont']:.2f} A)", "note"))
-    mg, mg_e = H.mgfe_from_indices(R, var)
+    metal = H.mgfe_interval(R, var)
+    mg, mg_e = metal["value"], metal["err"]
+    out.update(mgb_raw=metal["mgb"], mgb_raw_err=metal["mgb_err"], fe_weighted_raw=metal["fe"], fe_weighted_raw_err=metal["fe_err"],
+               mgb_fe_raw_cov=metal["cov"], mgfe_raw_product_debiased=metal["product_debiased"],
+               mgfe_raw_lower95=metal["lower"], mgfe_raw_upper95=metal["upper"], mgfe_raw_status=metal["status"])
+    if metal["status"] == "upper_limit":
+        F.append(flag("mgfe_raw", "metal_limit", "[MgFe]' absorption is consistent with zero. Inspect the projected 95% upper limit.", "check"))
+    elif metal["status"] == "incompatible":
+        F.append(flag("mgfe_raw", "metal_negative", "The joint 95% ellipse misses nonnegative Mg and Fe absorption.", "bad"))
     out.update(hda_raw=hda, hda_raw_err=hda_e, hbeta_abs_raw=hb, hbeta_abs_raw_err=hb_e, mgfe_raw=mg, mgfe_raw_err=mg_e)
     # stellar populations
     pop = None
@@ -920,6 +996,8 @@ def _independent(g, ok, names, levels, v, e):
 def combine(measured, quantities=QUANTITIES, floor=None, contradiction=3.0):
     """One value per quantity and per region kind ('centre', 'whole galaxy', 'supernova site', ...) from several spectra of a
     galaxy (measure output).  Rows whose quantity is flagged bad, or that lack an error, are left out (and named).
+    For MgFe measurements with an interval classification, use only two-sided
+    native absorption detections. An upper limit is retained in the input row.
     Within each group a survey ID, an archived file under several names or a combined spectrum and its known epochs
     count once. Use the epochs if their coadd has no usable measurement. Anonymous spectra are assumed independent.
     Explicitly requested line fluxes (e.g. f_Halpha) use calibrated spectra only, by aperture, in units of 1e-17 erg/s/cm2
@@ -954,6 +1032,10 @@ def combine(measured, quantities=QUANTITIES, floor=None, contradiction=3.0):
         v, e = g[q].to_numpy(float), g.get(q + "_err", pd.Series(np.nan, g.index)).to_numpy(float)
         levels = g.get(q + "_flag", pd.Series("", g.index)).astype(str).to_numpy()
         bad = levels == "bad"
+        metal_state = None
+        if q in ("mgfe", "mgfe_raw") and "mgfe_raw_status" in g:
+            metal_state = g["mgfe_raw_status"].fillna("two_sided").astype(str).to_numpy()
+            bad |= metal_state != "two_sided"
         if q in LINE_FLUXES:
             unit = pd.to_numeric(g.get("flux_unit", pd.Series(np.nan, g.index)), errors="coerce").to_numpy(float)
             calibrated = np.isfinite(unit) & (unit > 0)
@@ -967,6 +1049,8 @@ def combine(measured, quantities=QUANTITIES, floor=None, contradiction=3.0):
         idx, left = _independent(g, ok, names, levels, v, e)
         for i in np.flatnonzero(~ok & (np.isfinite(v) | bad)):
             reason = "flagged bad" if bad[i] else "no value or error"
+            if metal_state is not None and metal_state[i] != "two_sided":
+                reason = f"native MgFe {metal_state[i]}"
             if q in LINE_FLUXES and not calibrated[i]:
                 reason = "relative flux or missing unit"
             left.append(f"{names[i]} ({reason})")
@@ -1005,12 +1089,14 @@ def combine(measured, quantities=QUANTITIES, floor=None, contradiction=3.0):
 PSF_FWHM = {"MaNGA": 2.5, "CALIFA": 2.5, "MUSE": 0.8}                  # arcsec, typical; MaNGA rows carry their own (note)
 
 
-def site(cube, sn_ra, sn_dec, z, host=None, radius_kpc=1.0, radius_arcsec=None, register=True, max_mb=0.0, psf_fwhm=None, **measure_kw):
+def site(cube, sn_ra, sn_dec, z, host=None, radius_kpc=1.0, radius_arcsec=None, register=True, max_mb=0.0, psf_fwhm=None,
+         covariance="approx", **measure_kw):
     """Spectrum of an IFU cube at the supernova, measured like any other (represents 'supernova site'), and at the host centre.
 
     cube: a search() row of kind 'ifu' (downloaded when size_mb <= max_mb), or a hostspec.read_cube dict.  The aperture is a
     circle of radius_arcsec, or radius_kpc at z_cmb (default z; flat LCDM 70 / 0.3; a non-positive distance redshift
     requires radius_arcsec), but never smaller than half the PSF FWHM. The heliocentric z still sets the wavelength scale.
+    Set covariance="drp" for MaNGA DRP spatial correlation matrices. The default uses the Law+16 approximation.
     Each region's coverage flags apply only to its own measurements.  register=True aligns the cube
     with the Legacy Surveys r image first (starpop.register_cube; archive MUSE WCS was off by 0.4-2.9").  Returns dict(site,
     centre: measure rows or None, registration, radius_arcsec, coverage, flags)."""
@@ -1037,14 +1123,17 @@ def site(cube, sn_ra, sn_dec, z, host=None, radius_kpc=1.0, radius_arcsec=None, 
     if register:
         try:
             c = imphot.legacy_cutout(sn_ra, sn_dec, size_arcsec=60.0, bands="r")
-            reg = SP.register_cube(cube, (c["image"][0], c["wcs"]))
+            image, iv = floats(c["image"][0]), floats(c["ivar"][0])
+            ref = np.where(np.isfinite(iv) & (iv > 0.), image, np.nan)
+            reg = SP.register_cube(cube, (ref, c["wcs"]))
         except Exception as e:                                       # noqa: BLE001  registration is a check, not a gate
             reg = dict(status=f"not done: {type(e).__name__}: {str(e)[:80]}")
         if reg.get("status") != "ok":
             F.append(flag("site", "not_registered", f"registration {reg.get('status')}: archive WCS used", "check"))
         elif reg.get("shift_as", 0) > psf / 2:
             F.append(flag("site", "registration_shift", f"cube moved by {reg['shift_as']:.2f}\" to match the image", "note"))
-    s = SP.site_spectrum(cube, sn_ra, sn_dec, rad, registration=reg if reg is not None else dict(status="not attempted"), centre=host)
+    s = SP.site_spectrum(cube, sn_ra, sn_dec, rad, registration=reg if reg is not None else dict(status="not attempted"),
+                         centre=host, covariance=covariance)
     out = dict(registration=reg, radius_arcsec=rad, radius_kpc=rad * scale, coverage=s["site"].attrs.get("coverage"), flags=F.copy())
     for k in ("site", "centre"):
         t = s.get(k)
@@ -1053,6 +1142,11 @@ def site(cube, sn_ra, sn_dec, z, host=None, radius_kpc=1.0, radius_arcsec=None, 
             continue
         coverage, comp = t.attrs.get("coverage", 0), t["completeness"].to_numpy(float)
         issues = []
+        if "covariance_supported" in t:
+            unsupported = ~t["covariance_supported"].to_numpy(bool) & (comp >= H.MIN_COMPLETENESS)
+            if unsupported.any():
+                issues.append(flag(k, "spatial_covariance_missing",
+                                   f"{unsupported.sum()} wavelengths masked for missing DRP correlation support", "check"))
         if not coverage >= 0.99:
             issues.append(flag(k, "partial_coverage", f"only {coverage:.0%} of the aperture is inside the cube", "bad"))
         masked = ~(comp >= H.MIN_COMPLETENESS)
@@ -1065,6 +1159,10 @@ def site(cube, sn_ra, sn_dec, z, host=None, radius_kpc=1.0, radius_arcsec=None, 
                        represents="supernova site" if k == "site" else "centre", ra=s["ra_used"] if k == "site" else (host[0] if host else None),
                        dec=s["dec_used"] if k == "site" else (host[1] if host else None))
         m = measure([t], z=z, host=host, sn=(sn_ra, sn_dec), **measure_kw)
+        m["spatial_covariance"] = t.attrs.get("spatial_covariance")
+        if "covariance_supported" in t:
+            m["n_missing_spatial_covariance"] = int(unsupported.sum())
+            m["n_edge_spatial_covariance"] = int(t["covariance_edge"].sum())
         m.at[0, "flags"] = list(m.at[0, "flags"]) + F + issues
         levels = {x["level"] for x in F + issues}
         if levels & {"bad", "check"}:

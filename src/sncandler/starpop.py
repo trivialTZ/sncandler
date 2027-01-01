@@ -66,6 +66,7 @@ import numpy as np
 import pandas as pd
 
 from . import hostspec as H
+from ._arrays import floats
 from .frames import air_to_vac
 from .sky import C_KMS, separation
 
@@ -393,22 +394,29 @@ PORT_M1 = dict(rest_range=(4800.0, 6800.0), mdeg_per_A=300.0, match_lsf=False, m
 
 # ------------------------------------------------------------------ IFU: the spectrum at the supernova
 def _broadband(cube, band, chunk=64):
-    w = np.asarray(cube["wave_vac"], float)
+    """Mean over valid, in-band channels. Require at least half at each spaxel."""
+    w = floats(cube["wave_vac"])
     idx = np.flatnonzero((w >= band[0]) & (w <= band[1]))
     if idx.size < 10:
         return None
     s, n = 0.0, 0
     for i in range(idx[0], idx[-1] + 1, chunk):
-        a = np.asarray(cube["data"][i:min(i + chunk, idx[-1] + 1)], float)
-        s, n = s + np.nansum(a, 0), n + np.isfinite(a).sum(0)
-    return np.where(n > 0, s / np.where(n > 0, n, 1), np.nan)
+        sl = slice(i, min(i + chunk, idx[-1] + 1))
+        a = floats(cube["data"][sl])
+        use = (w[sl] >= band[0]) & (w[sl] <= band[1])
+        valid = np.isfinite(a) & use[:, None, None]
+        if cube.get("var") is not None:
+            v = floats(cube["var"][sl])
+            valid &= np.isfinite(v) & (v > 0.)
+        s, n = s + np.where(valid, a, 0.).sum(0), n + valid.sum(0)
+    return np.divide(s, n, out=np.full_like(s, np.nan), where=2*n >= idx.size)
 
 
 def _reference(reference, plane="r"):
     from astropy.io import fits
     from astropy.wcs import WCS
     if isinstance(reference, (tuple, list)):
-        return np.asarray(reference[0], float), reference[1]
+        return floats(reference[0]), reference[1]
     with fits.open(reference, memmap=False) as h:
         hd, d = h[0].header, np.asarray(h[0].data, float)
         if d.ndim == 3:
@@ -420,60 +428,102 @@ def _reference(reference, plane="r"):
 
 
 def register_cube(cube, reference, band=(5600.0, 6800.0), max_shift=6.0, smooth_fwhm=1.2, min_rho=0.6, coarse=0.4, fine=0.1,
-                  plane="r"):
+                  plane="r", min_overlap=.5):
     """Offset of an IFU cube's WCS against a reference image.  The cube's mean image over `band`
     (observed vacuum A; 5600-6800 is r) and the reference (a FITS path: a 2-D image, or a Legacy Surveys cutout whose
     BANDS header names `plane`; or (image, WCS)) resampled onto the cube grid, both smoothed by a smooth_fwhm" Gaussian,
     are cross-correlated over shifts within +-max_shift" (coarse grid, then fine).  Returns dict(status 'ok' | 'rejected'
     | reason, dx_as, dy_as (cube x / y, arcsec), shift_as, rho_peak, rho_zero, pixscale_as): a cube pixel (x, y) shows
-    the sky that its WCS puts at (x + dx, y + dy), so a source at WCS pixel (xs, ys) sits at (xs - dx, ys - dy).
-    Accepted when rho_peak >= min_rho and the shift is 0.5" inside the search box.  MUSE archive cubes were 0.4-2.9" off."""
-    from scipy.ndimage import gaussian_filter, map_coordinates
+    the sky its WCS puts at (x + dx_pix, y + dy_pix). Subtract the pixel offsets to locate a source.
+    The search uses arcseconds along each local pixel axis. shift_as is the full angular length, including shear.
+    Use only finite, unmasked channels of positive finite variance where supplied, with at least half the band
+    per spaxel. A trial must cover min_overlap of these spaxels in the reference and at least 50 in total.
+    Accepted when rho_peak >= min_rho and the shift is 0.5" inside the search box. MUSE archive cubes were 0.4-2.9" off."""
+    from scipy.ndimage import map_coordinates
+    from . import _spatial
+    if not (0. < fine < np.inf and 0. < coarse < np.inf and 0. <= max_shift < np.inf
+            and 0. <= smooth_fwhm < np.inf and -1. <= min_rho <= 1.):
+        raise ValueError("invalid registration step, extent, smoothing width or correlation threshold")
+    if not 0. <= min_overlap <= 1.:
+        raise ValueError("min_overlap must be between zero and one")
     img = _broadband(cube, band)
     if img is None:
         return dict(status="band not in the cube")
     ref, rw = _reference(reference, plane)
     wcs = cube["wcs"]
-    ps = float(np.sqrt(abs(np.linalg.det(wcs.pixel_scale_matrix))) * 3600)
-    rpix = float(np.sqrt(abs(np.linalg.det(rw.pixel_scale_matrix))) * 3600)
+    j = _spatial.jacobian(wcs, (img.shape[1]-1.)/2., (img.shape[0]-1.)/2.)
+    jr = _spatial.jacobian(rw, (ref.shape[1]-1.)/2., (ref.shape[0]-1.)/2.)
+    scales = np.linalg.norm(j, axis=0)
+    ps = float(np.sqrt(abs(np.linalg.det(j))))
     good = np.isfinite(img)
     if good.mean() < 0.5:
         return dict(status="cube image mostly blank")
-    im = gaussian_filter(np.where(good, img, np.nanmedian(img)), smooth_fwhm / H.FWHM / ps)
-    rs = gaussian_filter(np.where(np.isfinite(ref), ref, 0.0), smooth_fwhm / H.FWHM / rpix)
-    yy, xx = np.mgrid[:img.shape[0], :img.shape[1]].astype(float)
+
+    def smooth(image, metric):
+        # Convolve the available pixel weight as well as the signal.
+        valid = np.isfinite(image)
+        apply, _ = _spatial.smoothing(metric, smooth_fwhm/H.FWHM)
+        numerator = apply(np.where(valid, image, 0.))
+        denominator = apply(valid.astype(float))
+        return np.divide(numerator, denominator, out=np.zeros_like(image), where=valid & (denominator > 0.))
+
+    im, rs = smooth(img, j), smooth(ref, jr)
+    project = _spatial.projection(wcs, rw, img.shape, (max_shift+coarse)/scales)
+    seen = np.isfinite(ref).astype(float)
+    n_cube = int(good.sum())
+    yy, xx = np.nonzero(good)
 
     def rho(dx, dy):
-        X, Y = rw.all_world2pix(*wcs.all_pix2world(xx + dx / ps, yy + dy / ps, 0), 0)
-        v = map_coordinates(rs, [Y, X], order=1, mode="constant", cval=np.nan)
-        k = good & np.isfinite(v)
-        return float(np.corrcoef(im[k], v[k])[0, 1]) if k.sum() >= 50 else -2.0
-    best = (-2.0, 0.0, 0.0)
+        X, Y = project(xx + dx/scales[0], yy + dy/scales[1])
+        # Interpolate footprint as well as intensity at the boundary.
+        # A roundoff step just outside a pixel centre still sees that pixel.
+        weight = map_coordinates(seen, [Y, X], order=1, mode="grid-constant", cval=0.)
+        use = weight >= .5
+        n = int(use.sum())
+        if n < 50 or n < min_overlap*n_cube:
+            return -2., n
+        a = im[yy[use], xx[use]]
+        b = map_coordinates(rs, [Y[use], X[use]], order=1, mode="grid-constant", cval=0.)/weight[use]
+        if np.ptp(a) <= 32*np.finfo(float).eps*np.max(abs(a)) or np.ptp(b) <= 32*np.finfo(float).eps*np.max(abs(b)):
+            return -2., n
+        return float(np.corrcoef(a, b)[0, 1]), n
+
+    zero, count = rho(0., 0.)
+    best = (zero, 0., 0., count)
     grid = np.arange(-max_shift, max_shift + 1e-6, coarse)
     for dx in grid:
         for dy in grid:
-            r = rho(dx, dy)
-            best = (r, dx, dy) if r > best[0] else best
+            r, n = rho(dx, dy)
+            if r > best[0]:
+                best = (r, dx, dy, n)
     c = best
     for dx in np.arange(c[1] - coarse, c[1] + coarse + 1e-6, fine):
         for dy in np.arange(c[2] - coarse, c[2] + coarse + 1e-6, fine):
-            r = rho(dx, dy)
-            best = (r, dx, dy) if r > best[0] else best
+            r, n = rho(dx, dy)
+            if r > best[0]:
+                best = (r, dx, dy, n)
     ok = best[0] >= min_rho and max(abs(best[1]), abs(best[2])) <= max_shift - 0.5
-    return dict(status="ok" if ok else "rejected", rho_peak=best[0], rho_zero=rho(0.0, 0.0), dx_as=float(best[1]),
-                dy_as=float(best[2]), shift_as=float(np.hypot(best[1], best[2])), pixscale_as=ps)
+    pixels = np.array(best[1:3])/scales
+    return dict(status="ok" if ok else "rejected", rho_peak=best[0] if best[0] >= -1. else np.nan,
+                rho_zero=zero if zero >= -1. else np.nan, dx_as=float(best[1]),
+                dy_as=float(best[2]), shift_as=float(np.linalg.norm(j @ pixels)), pixscale_as=ps,
+                dx_pix=float(pixels[0]), dy_pix=float(pixels[1]),
+                n_cube=n_cube, n_overlap=best[3], frac_overlap=best[3]/n_cube)
 
 
 def site_spectrum(cube, ra, dec, radius_arcsec, reference=None, registration=None, centre=None, psf_sigma_arcsec=0.0,
-                  cov_factor=None, instrument=None, **reg_kw):
+                  cov_factor=None, instrument=None, covariance="approx", **reg_kw):
     """Spectrum in a circle of radius_arcsec at the supernova (ra, dec), and optionally at the host centre for comparison.
 
     cube: hostspec.read_cube output, or a path with `instrument`.  reference: an image for register_cube (or pass a
     previous `registration`); an accepted registration moves both apertures, a rejected one leaves the archive WCS.
     Extraction is hostspec.extract_aperture (fractional-area circle, sum w D, variance sum w^2 V; MaNGA variance raised
-    for correlated spaxels by Law+16).  cov_factor: a number, or a callable of n_eff (= (sum w)^2 / sum w^2), multiplying
+    for correlated spaxels by Law+16 unless covariance="drp" requests the MaNGA spatial correlation tables).
+    cov_factor: a number, or a callable of n_eff (= (sum w)^2 / sum w^2), multiplying
     the noise for other instruments whose spaxels are correlated; None leaves it (population rescales by sqrt(chi2/dof)).
     Returns dict(site, centre (or None), registration, position_used, ra_used, dec_used, d_centre_arcsec)."""
+    if covariance == "drp" and cov_factor is not None:
+        raise ValueError("cov_factor cannot be combined with DRP covariance")
     cube = H.read_cube(cube, instrument) if isinstance(cube, (str, Path)) else cube
     reg = registration if registration is not None else (register_cube(cube, reference, **reg_kw) if reference is not None
                                                           else dict(status="not attempted"))
@@ -482,13 +532,23 @@ def site_spectrum(cube, ra, dec, radius_arcsec, reference=None, registration=Non
     def moved(r, d):
         if reg.get("status") != "ok":
             return float(r), float(d)
-        ps = reg.get("pixscale_as") or float(np.sqrt(abs(np.linalg.det(wcs.pixel_scale_matrix))) * 3600)
+        if "dx_pix" in reg and "dy_pix" in reg:
+            dx, dy = reg["dx_pix"], reg["dy_pix"]
+        else:
+            # Old registration records used a single area-equivalent scale.
+            ps = reg.get("pixscale_as") or float(np.sqrt(abs(np.linalg.det(wcs.pixel_scale_matrix))) * 3600)
+            dx, dy = reg["dx_as"]/ps, reg["dy_as"]/ps
+        if getattr(wcs, "has_celestial", False):
+            from astropy.coordinates import SkyCoord
+            x, y = wcs.world_to_pixel(SkyCoord(r, d, unit="deg"))
+            pos = wcs.pixel_to_world(x-dx, y-dy).icrs
+            return float(pos.ra.deg), float(pos.dec.deg)
         x, y = wcs.all_world2pix(r, d, 0)
-        a, b = wcs.all_pix2world(float(x) - reg["dx_as"] / ps, float(y) - reg["dy_as"] / ps, 0)
+        a, b = wcs.all_pix2world(float(x)-dx, float(y)-dy, 0)
         return float(a), float(b)
 
     def cut(r, d):
-        t = H.extract_aperture(cube, r, d, radius_arcsec, psf_sigma_arcsec)
+        t = H.extract_aperture(cube, r, d, radius_arcsec, psf_sigma_arcsec, covariance=covariance)
         if cov_factor is not None:
             f = float(cov_factor(t.attrs["n_eff"]) if callable(cov_factor) else cov_factor)
             t["ivar"] = t["ivar"] / f ** 2

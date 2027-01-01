@@ -2,6 +2,368 @@
 
 All notable changes to **`sncandler`** (formerly `sniakit`) are documented in this file.
 
+## [Unreleased]
+
+## [0.13.0] - 2026-12-31
+
+This release changes host searches, galaxy measurements and stellar masses.
+See [local catalogues and migration](docs/local-hosts.md) and
+[image photometry](docs/rubin-roman.md).
+
+### Upgrading from 0.12
+
+- Keep a copy of any manually reviewed host list. Rerun host searches in a
+  fresh output directory. Older checkpoints lack the new checksums.
+  Rebuild local tables for each trial redshift and keep the survey release
+  with the object identifier.
+- Check incomplete searches and competing hosts before using their masses.
+  The named galaxy, the redshift evidence and the probability assigned to
+  alternatives can all change. Use `candidate_table(allocation="all")` to
+  keep probability outside the saved list separate.
+- Refit masses for a consistent sample. The filter integration, treatment of
+  correlated measurements, upper limits and quality flags have changed.
+  Keep weak estimates with their full uncertainties and exclude bad ones.
+- The projected stellar grid and integrated mass-threshold probabilities
+  are opt-in. The standard grid and posterior draw method remain the defaults.
+
+### Detailed changes
+
+- Keep one-pass photometry and band iterators stable across prior
+  mixtures, redshift nodes and diagnostic refits. A held flux stays out
+  at every node. Report missing wavelength redshifts in band checks.
+- Give each image axis room for both wings of its PSF in morphology
+  fits and forced photometry. Preserve the detector response in refits
+  and the sampling scale when rendering a profile in real space.
+- Sort all catalogue alternatives by redshift-weighted light before saving
+  four. Report probability outside the list and optionally keep it unallocated
+  with `candidate_table(allocation="all")`. Check slot indices and probabilities
+  and tolerate roundoff at unit coverage. Regenerate saved decisions to recover
+  omitted light. This leaves the named host and confidence rules unchanged.
+- Add an opt-in BC03 grid with projected continuum and native
+  emission-line wavelengths. Use `sedgrids.build_projected` and
+  `hostsed.projected_grid`. Keep the original grid as the default.
+- Keep the chosen stellar measurement through colour and covariance
+  checks, band predictions and redshift refits. Prevent an inactive
+  alternative from changing the forward model or colour mass check.
+- Integrate stellar fν and photon response over their combined grid,
+  check full filter wings and use the interpolated response for custom
+  pivots. This changes stellar fits and rest-frame r luminosities.
+- Report conditional measurement predictions for individual bands
+  with `hostsed.check_bands(..., detailed=True)`. Keep the original
+  clipping rule and explicitly mark incomplete covariances.
+  Use `predictive_grid=True` for deterministic conditional moments and
+  two-sided tails under the fitted stellar weights and amplitude rule.
+- Accept a labelled total measurement covariance for the stellar bands
+  in `hostsed.fit`, including mixtures and refits. Check its units, band
+  coverage, diagonal, symmetry and definiteness.
+- Reject inconsistent shared anchor or denominator metadata in saved
+  SDSS colours. Include a recorded SDSS model r denominator flux in
+  photometry hashes.
+- Add an opt-in, finite-range stellar mass integration with
+  `fit(..., amplitude_bounds=(lo, hi))`. Compare the same templates
+  with and without limit factors under two explicit mass priors.
+  Screen negligible template weights independently in the two cases
+  using bounds on their integrals. Report both retained counts.
+- Reject transferred SDSS colours labelled as independent upper limits,
+  including in held-out probability checks. A colour cannot be tied to a
+  total flux available only as a limit.
+- Use `covariance="drp"` for wavelength-dependent MaNGA spatial
+  covariance in aperture spectra and site measurements. Preserve the
+  scalar default. Flag unsupported channels and edge extrapolation.
+- Apply IFU registration offsets in pixel units with the correct axis
+  order, sky coordinate frame and local angular length for each axis.
+  Preserve old registrations and avoid clipping subpixel edge overlap.
+- Mask missing or invalid channels and reference pixels before IFU
+  registration. Show how much of the cube supports the solution.
+  Require at least half its usable footprint by default.
+- Recover narrow Gaussian matches on strongly tilted grids by using
+  shorter integer pixel steps, with no interpolation of the spectrum.
+- Extract sky circles and match PSF second moments on non-square and
+  sheared IFU grids, respecting celestial axis order and local scale.
+- Integrate exact elliptical pixel areas with `sub=None` in
+  `imphot.ellipse_weights` and `imphot.curve_of_growth`. This also permits
+  thin ellipses below the historical axis ratio floor of 0.05.
+- Propagate spatial masks in IFU spectra and measure edge losses after
+  PSF smoothing. Report geometric coverage and the full weight retained
+  per wavelength. Match narrow Gaussian second moments through one pixel.
+- Compute actual circle–pixel intersection areas for local colours and
+  spectroscopic apertures. Keep the full Gaussian matching kernel in
+  `measure.aperture_weights`. Explicit `hostspec.circle_weights(ss=...)`
+  still permits reproducing older subpixel grids.
+- At fixed distance, request `fit(..., flux_confidence=.95)` to see which
+  stellar masses are compatible with the measured fluxes and upper limits
+  across all supplied shapes, independently of posterior grid weights.
+- Expose `chi2_censored_delta` and attribute a new limit warning only
+  when the joint fit crosses a threshold after adding the limits.
+- Add `hostsed.check_limits` and withheld-band `p_nondetection` predictions,
+  integrating the recorded depth and fitted stellar normalization.
+- Test whether any stellar template and nonnegative mass can meet both
+  the measured fluxes and all fitted non-detections. Flag irreconcilable
+  combinations as bad and expose the joint discrepancy on cards and refits.
+- Keep native [MgFe]' upper limits out of spectral means and Gaussian fibre
+  age fits. The card records individual limits and aperture sizes separately.
+- `hostspec.mgfe_interval` retains signed magnesium and iron measurements.
+  `hostspectra.measure` reports the projected 95% interval, including weak
+  absorption, missing coverage and incompatible measurements.
+- Integrate measured uncertainty in stellar broadening across all fibre
+  indices with `sigma_kms_err`. Report library support and flag clipped
+  values. The host card passes through measured stellar dispersion errors.
+- Propagate Hdelta infill through the Balmer decrement and the shared
+  continuum. Use its covariance with Dn4000 for the host card's central
+  age, leaving uncertain infill and unusable measurements out of that fit.
+- `hostsed.spectral_indices(..., return_covariance=True)` propagates shared
+  pixels and optional smoothing into labelled errors. Pass `index_cov` to
+  `fit` to combine them with template floors and stellar broadening. Invalid
+  negative or infinite stellar dispersions fall back to the unknown prior.
+- Evaluate the stellar metallicity and extinction priors without rounding
+  each template mass. Stabilize the dust normalization when the grid omits
+  zero extinction. Fitted outputs can change at fixed random seed.
+- Add optional statistical `grid_quantiles` in `hostsed.fit`, `fit_pz`
+  and `bigphot.fit`. Invert the weighted model distribution, preserving
+  the sampled outputs and reporting unresolved numerical gaps separately.
+- Compare two fixed source models on one image using `forced.compare`.
+  Propagate the covariance of shared pixels and report each source's
+  contribution per unit flux under either model.
+- Retain fitted detector positions and input indices in `star_psf`.
+  Offer `morph.local_psf` for optional width interpolation within the
+  calibration stars, with leave-one-out diagnostics and a common fallback.
+- Separate wavelength coverage, hard classes and reported probabilities
+  in `hostsed.same_footing`. Exclude rejected and limit-only masses, keep
+  weak fits out of hard splits, and respect tied redshifts.
+- Allow `star_psf` to evaluate the common effective response on a finer
+  grid. Retain the sampling convention when fitting cutouts and masking
+  neighbours. Avoid duplicate star pixels and invalid masked data.
+- Fit the Sérsic mixture to enclosed light with half-light and total flux
+  constraints, and include the exact Gaussian at index 0.5. Use the point
+  response directly for unresolved templates. Evaluate broad, resolved
+  wings before Fourier convolution so flux outside a crop stays outside.
+- Preserve signed PSF sidelobes and interpolation in synthetic images, width
+  perturbations and degradation. Update pixel integration on PSF replacement.
+  Validate odd finite stamps, including rectangular PSFs.
+- Add local fixed-profile image photometry in `forced`. Measure signed
+  neighbouring fluxes and their covariance, including estimable sums for a
+  degenerate pair. Keep this independent of automatic host selection.
+- Integrate passive and young-light classifications over the full fitted
+  posterior before sampling. The new `p_young_light` exposes the ambiguity
+  near the boundary that controls the extra mass systematic.
+- Add optional `threshold_method="grid"` to integrate mass thresholds over the
+  fitted stellar templates, prior weights, redshift nodes and distance uncertainty.
+- Omit unreliable posterior bounds at unresolved normalization. Include a
+  separate Gaussian projection bound across the full template grid at fixed
+  distance. Keep censored fits out of mass steps after changing distance.
+- Report low-significance mass and recent star-formation fits as upper limits
+  on cards and in candidate tables. Track their prior and redshift weights
+  before resampling. Exclude limits from point estimates and mass-step probabilities.
+
+- Retain a digest of the photometric inputs for each adopted mass.
+  Compare these separately from distance, profile and mass scale, including
+  when a changed flux leaves the same printed mass.
+- Accept local GALEX GR6 GCAT primaries for offline SED measurements.
+  Preserve negative forced FUV fluxes and the exact NUV aperture ID.
+  Resolve neighbours within each image before comparing the depths.
+  Check the actual target position before inferring a GR6/7 flux limit.
+- Verify all MAST response pages, positions and artifact flags for GALEX.
+  Select a matching pair of direct images, skip grism products and reject
+  truncated files or inconsistent sky grids before aperture photometry.
+- Read local DR11 L4 mask geometry for a separate check of nearby host
+  positions, including FITS record arrays and masked Astropy tables.
+- Pair the minimum chi-square and its tail probability in automatic
+  prior mixtures. Retain each component's quality grades and account
+  for weak or failed components when grading a mixed result.
+- Check stored results before resuming host searches and dossier lists.
+  Rebuild changed measurements separately, preserving edited checked
+  cards and intact candidates with the same name.
+- Add `hostsed.mass_at_distance` for fixed-weight stellar mass sensitivity
+  checks, replacing the distance uncertainty once and retaining common
+  photometric scatter. Save nominal mass draws for exact threshold ties.
+- Preserve profile and distance information in candidate mass tables.
+  Check redshift origins and spectrum copies after joins, normalise
+  survey tags and hold results with conflicting IDs or fit redshifts.
+- Record the heliocentric redshift, luminosity distance, distance method
+  and photometry used by the adopted single-redshift stellar mass.
+  `hostcard.compare_mass_tables` flags possible carryovers after a change
+  to a position, profile, redshift, distance, method or mass scale.
+- Apply native primary and quality flags to imported SDSS and DESI
+  spectra. Keep class and error aliases when merging the tables.
+  A QSO is ineligible to move the nucleus, including when its class
+  came from an uppercase field. Update or clear the uncertainty in
+  the decision row when a centre search replaces a spectrum.
+- Record i or g proxies for a missing NSC r magnitude. Reject invalid
+  magnitudes, use circular geometry for incomplete shapes and check
+  the returned TAP fields before caching an NSC search.
+- Keep missing profile flux from breaking a tied vote or promoting an
+  impossibly bright parent. Treat infinite fitted sizes and light as
+  missing, preserve signed measurements and keep trust order for ties.
+- In a calibrated decision, an unmatched preferred position no
+  longer borrows a vote from a different fitted source in its group.
+  Keep that source as an alternative and flag `unresolved_vote`.
+  `query.decide_tables` and `query.find_host` accept lower-priority
+  `supplementary_votes` after the built-in catalogues.
+- Keep the 2MASS extended-source catalogue's quality flags. Exclude
+  fragments, artifacts and visually identified non-extended sources
+  from automatic host and mass use. Keep large galaxies, mark K-based
+  estimates of r, and read native XSC total magnitudes. VizieR VII/233
+  can supply the same search when the primary service is unavailable.
+- Validate DESI target IDs before lookup, including the ID in a
+  SPARCL record if one is requested. SPARCL `specid` is now in its
+  own attribute and no longer substitutes for a missing `targetid`.
+  Reject misaligned pixel arrays. Exclude invalid weights and fluxes
+  before merging arms and preserve explicit pixel masks.
+- Reject incomplete CSV and VOTable replies, including cached tables
+  with a late error. An interrupted NED redshift cone can be recovered
+  from four disjoint queries with a separate count. Report an archive
+  failure if the partitions do not agree.
+- Treat incomplete galaxy catalogue ellipses as circles at the supplied
+  major radius. Missing angles no longer impose a north-south axis.
+  The catalogue vote, nearby review and membership test agree.
+- Include signed W1 and W2 measurements of a uniquely identified
+  Legacy Surveys profile in host tables. `hosts.compare_reductions`
+  flags discrepant IR fluxes, including forced fluxes below zero.
+  The comparison leaves votes, confidence and SED weights unchanged.
+
+- Retain 2MRS source codes, original identifiers, references and quoted
+  velocity errors in nearby matches. A 6dFGS entry repeated in the
+  compilation cannot bypass the direct survey quality checks. Report
+  a single usable spectrum's uncertainty in redshift units.
+
+- Report host-conditional mass step probabilities from the fitted SED
+  in cards and candidate lists. Keep the distance or photo-z posterior,
+  the model-systematic sensitivity check and the summary tail model
+  separate. A rejected mass yields no adopted probability.
+
+- Ignore catalogue redshift and uncertainty sentinels when voting for
+  hosts. An invalid nearby redshift cannot exclude a galaxy or hide
+  a valid fallback spectrum. Keep the separate positional exception for
+  coincident tentative or SN-derived entries.
+
+- Check numeric identifiers in their original floating-point precision
+  before grouping transients or hosts, building validation folds and
+  linking profiles. In particular, a float32 column can merge distinct
+  IDs at 2^24. Load large identifiers as exact integers or strings.
+
+- `hosts.compare_reductions` aligns two saved host tables by a unique
+  transient key and reports differences in position, measured r light,
+  colour and redshift. Host probabilities and input tables are unchanged.
+  Batch results now also record the Legacy Surveys viewer layer.
+
+- Rotate VII/237 galaxy axes from B1950 to the local J2000 tangent
+  plane before D25 matching. Preserve the original angle separately.
+  Other input position angles continue to be interpreted in their
+  supplied J2000 coordinates.
+
+- Preserve native 6dFGS and 2dFGRS quality fields when adding nearby
+  galaxy catalogues. Previously this could drop vetted spectra, hide
+  conflicts and substitute a compiled redshift. Carry the quoted error
+  of a unique selected spectrum through host decisions, alternatives,
+  candidate mass inputs and cards. Leave errors of medians unassigned.
+
+- Separate spectrum review from positional confidence. Retain the
+  origin and status of alternative redshifts through CSV and candidate
+  mass measurement. Withhold conflicting, transient-derived and very
+  local 6dFGS redshifts from automatic use. Transient-related spectral
+  disagreement alone no longer vetoes the host.
+
+- Compare independent redshift solutions using the same WISE dust
+  constraint. Flag changes with `pz_ir_common`. Check stellar wavelength
+  coverage at the original edges of retained cells and preserve the
+  reason even if too few bands remain to fit.
+
+- Keep rare modes of independent redshift priors through the evidence
+  calculation in `fit_pz`. Avoid broad tail cells for those priors. Explicit
+  prior pruning or a missing prior solution limits the grade to weak or
+  bad. Shared-flux distributions retain their existing pruning default.
+
+- Optionally use the 6dFGS final and 2dFGRS best-redshift tables at
+  candidate centres. Retain native quality and origin, exclude external
+  copies, and surface direct conflicts for review. Use Q4 (6dFGS) or
+  Q4–5 (2dFGRS) for automatic matches. Keep otherwise eligible Q3 for
+  inspection. Cards and the CLI also support this opt-in check.
+
+- Add the IDIA VizieR mirror and check the whole ASU TSV reply before
+  caching. Retry another mirror for malformed coordinates, broken rows or
+  an incomplete table. Keep exact text on request with `id_columns`.
+
+- Retain strictly nested signed 68% photo-z percentiles before the
+  positive-redshift restriction. Report the excluded fraction separately.
+
+- Flag fitted W1/W2 measurements with substantial Tractor neighbour overlap
+  for inspection. Surface band-level FRACFLUX in detailed leave-out tests
+  and accept an ID-checked Tractor companion for DESI DR1 FastSpecFit.
+
+- Query the four Euclid band flags alongside the existing fluxes and
+  errors. Optionally include DECam griz on the same MER profile. Accept
+  FITS and Astropy records, retain signed object IDs, and reject spurious
+  sources or explicit model failures when the corresponding flags are present.
+
+- Preserve large identifiers across TAP CSV nulls. Require unique MER and
+  PHZ identifiers in the Euclid match. Ignore ambiguous classifications
+  and check the shortest interval before applying any padding. Keep it out
+  of the equal-tail redshift path in the dossier.
+
+- Ignore malformed photometric redshift intervals during ranking and review.
+  Preserve signed lower limits, flag invalid triplets, and keep missing or
+  invalid spectral reference codes out of counterpart weights.
+
+- Add optional posterior mass thresholds to `hostsed.fit` and `bigphot.fit`.
+  Integrate the distance uncertainty once. Preserve the fixed-distance result.
+  Report the Gaussian systematic sensitivity separately, including with
+  `fit_pz`. Reject invalid cuts and provide `measure.posterior_above` for saved
+  posterior draws. The existing card estimator keeps its empirical tail.
+
+- Read corrected total photometry from DESI DR1 Iron FastSpecFit v3.0
+  `METADATA` with `hostsed.fastspecfit_measurements`. Validate both
+  identifiers and the filter system. Include southern DR9 reprocessing
+  (9012) in checks for unmeasured Gaia profiles.
+
+- Flag large galaxies in the DR11 catalogue (L4) as well as DR9–10 (L3).
+  Require measured positive r flux for both sides of an automatic position
+  change due to a bright neighbour. Reject invalid Tractor transmissions per
+  band and keep signed measurements with finite, positive weights.
+
+- Keep Gaia positions retained without a Legacy Surveys optical model for
+  inspection. Skip them in the image vote, test coverage elsewhere and
+  flag close unresolved cases. Prevent a retained row from supplying or
+  redirecting a stellar mass or a photometric redshift.
+
+- Share PS1 DR2 Stack retrieval between targeting and photometry. Keep primary
+  detection conflicts and truncation visible. Accept offline PS1 rows and an
+  exact `ps1_id` for a standalone Kron measurement. Preserve PS1 identities
+  in cards and candidate masses. With `host --at-host`, select a catalogue
+  profile using `--ps1-id` or `--ls-id`.
+
+- Keep distance provenance and quality checks in `hostsed.check_bands`. Use `detailed=True`
+  to inspect every round and the original fit. Exclude missing placeholders in WISE
+  constraints, reject conflicting detections and allow partially documented apertures.
+
+- Mark estimated Tractor r brightness in the host, runner-up and candidate table.
+  Use detected bands for the image vote when r is missing. Keep measured signed fluxes.
+  Withhold the approximate colour mass when r is estimated.
+
+- Use signed Gaia parallaxes in host selection and both image masks. Respect missing astrometry,
+  finite positive measurement errors and the direction-independent evidence from proper motion.
+  A missing G magnitude stored as zero no longer identifies a bright star.
+
+- Choose an online Legacy Surveys catalogue with `ls_layer=` or `--ls-layer`. Exact DR9, DR10 and DR11 profile IDs select the appropriate release for photometry and photo-z. The search keeps off-centre cutouts on the same layer and respects the requested order even if a different reduction is cached.
+
+- `hostsed.sga_measurements` leaves aperture fluxes unscaled when a total, error or aperture fraction is invalid. `sga2020_measurements` reads matched grz isophotal magnitudes from the merged SGA-2020 tables, with optional r-band extrapolation. `fit` and `fit_pz` accept `mass_norm_logsd` for an independent common scale uncertainty.
+
+- `hostsed.fit(..., colour_response=True)` optionally models the two r-band responses in SDSS colour transfers. The default is unchanged. Invalid anchors and inconsistent shared measurements are rejected.
+
+- Host entries in dossier JSON and CSV retain the numerical precision used in the calculation. Printed cards still show errors to two significant digits. Old rounded masses can fall exactly on a cut.
+- A rejected SDSS match no longer affects the aperture checks or supplies a fallback total. SDSS and Pan-STARRS photometry require an unambiguous nearby counterpart. The SDSS match checks quality flags. Local Tractor photometry accepts a local `sdss=` DataFrame.
+- `hostsed.fit` records the distance convention. Pass a positive `dl_mpc` to use an independent luminosity distance even for a nearby blueshift. Physical sizes at an independent distance use the observed redshift. `fit_pz` returns the distance paired with each redshift draw and reports discarded probability.
+- Redshift mixtures preserve nearby modes at different luminosity distances and track grade failures away from the highest-weight redshift. `pz_from_quantiles` handles very narrow distributions and extends either tail independently.
+- `hostcard.candidate_masses` keeps the exact Legacy Surveys identity and transient redshift error through the list fit. A host photo-z now goes through the distribution fit if enabled. New columns record the mass grade and redshift used. List resumption detects changes to the templates.
+- The photo-z host mass preserves an asymmetric catalogue median and can use both 68 and 95 percent limits for the same source. `fit_pz` and `pz_from_quantiles` accept `discrete=True` for probability per node. `dossier.run_list(return_summary=True)` also returns the current DataFrame.
+- Correct the DR10 Legacy Surveys identifier used by NOIRLab. Older batches used the DR9 layout for DR10. Regenerate DR10 and DR11 host IDs from release, brickid and objid, and repeat affected photo-z joins and host decisions. The version and host cache revision have changed.
+- A COSMOS2015 reference in a Legacy Surveys photo-z table no longer counts as spectroscopy. DESI-COSMOS spectra are unaffected.
+- `query.tractor_rows`, `query.local_tables` and `hostsed.assemble(tractor=...)` support local Legacy Surveys cutouts without network requests. Masked integer identifiers stay exact. Rebuild the selection for each trial redshift.
+- Archive member names, link targets and manifests preserve their file name bytes across UTF-8 and legacy Unix locales.
+- Legacy Surveys DR11 matches use `ls_id_dr11`. For cones spanning releases the photo-z lookup uses each source's own release and rejects ambiguous joins.
+- Host cards keep the selected Legacy Surveys object through the catalogue fit. `hostsed.assemble(ls_id=...)` rejects a missing or ambiguous object and skips offset image apertures.
+- Template caches detect same-size replacements within one second on shared file systems with whole-second timestamps.
+- A nearby stellar mass fitted with W1 and W2 and fewer than two other bands above three sigma is at best `weak`. The host card gives the reason and the fit keeps all measured fluxes.
+
 ## [0.12.0] - 2026-12-26
 
 Ten times faster SALT fits that no longer go through sncosmo's fitter, three times faster population fits, and host masses and hidden hosts that hold beyond z = 0.5. The first list says which results change.

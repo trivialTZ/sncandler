@@ -322,3 +322,86 @@ def test_birth_clouds_change_stellar_index_mixtures(photometry, monkeypatch):
 def test_invalid_stellar_fit_grid(photometry, kwargs, field):
     with pytest.raises(ValueError, match=field):
         H.fit(photometry, .05, .05, **{**FAST, **kwargs})
+
+def _independent_nodes(t, z, **kwargs):
+    return H.fit_pz(t, z, np.ones(len(z)), same_fluxes=False, discrete=True, z_cmb=z, **{**FAST, "step": 0., **kwargs})
+
+
+def test_ir_evidence_has_the_same_support_across_redshifts(photometry):
+    z = [.199999, .200001]
+    base = _independent_nodes(photometry, z, ir="off")
+    a = _independent_nodes(photometry, z)
+    np.testing.assert_allclose(a["z_weights"], base["z_weights"], rtol=1.e-10)
+    assert a["ir_mode"] == "off" and a["ir_band"] == ""
+    assert any(f["code"] == "pz_ir_common" for f in a["flags"])
+    assert not any(f["code"] == "pz_ir_common" for f in base["flags"])
+    assert a["logm_p50"] == base["logm_p50"]
+
+
+def test_common_w4_survives_a_change_of_preferred_ir_band(photometry):
+    z = [.199, .201]
+    w4 = photometry.iloc[[-1]].assign(band="wise_w4", flux=6100., err_total=500.)
+    t = pd.concat([photometry, w4], ignore_index=True)
+    assert [H.ir_luminosity(t, x, x)["band"] for x in z] == ["wise_w3", "wise_w4"]
+    independent = _independent_nodes(t, z)
+    expected = []
+    for x in z:
+        c = next(v for v in H.ir_luminosity(t, x, x)["candidates"] if v["band"] == "wise_w4")
+        expected.append(H.fit(t, x, x, ir=c, **FAST)["log_evidence"])
+    expected = np.array(expected)
+    np.testing.assert_allclose(independent["z_weights"], np.exp(expected - np.logaddexp.reduce(expected)), rtol=1.e-8)
+    assert independent["ir_band"] == "wise_w4" and independent["ir_mode"] == "measured"
+    assert "pz_ir_common" in [w["code"] for w in independent["flags"]]
+    forced = _independent_nodes(t, z, ir="wise_w4")
+    np.testing.assert_allclose(independent["z_weights"], forced["z_weights"])
+    assert "pz_ir_common" not in [w["code"] for w in forced["flags"]]
+    assert H.ir_luminosity(t, .15, .15, band="wise_w4")["band"] == "wise_w4"
+
+
+@pytest.mark.parametrize("strength", ["measured", "upper"])
+def test_ir_limit_or_detection_cannot_veto_only_one_prior_node(photometry, strength):
+    t = photometry.copy()
+    if strength == "upper":
+        t.loc[t.band.eq("wise_w3"), ["flux", "err_total"]] = [210., 130.]
+    assert H.ir_luminosity(t, .19, .19)["mode"] == strength
+    z = [.19, .21]
+    for policy in ("auto", "wise_w3"):
+        a = _independent_nodes(t, z, ir=policy)
+        assert a["ir_mode"] == "off" and "pz_ir_common" in {f["code"] for f in a["flags"]}
+        np.testing.assert_allclose(a["z_weights"], _independent_nodes(t, z, ir="off")["z_weights"])
+    # A photo-z already based on these fluxes keeps its input probabilities.
+    b = H.fit_pz(t, z, [.9, .1], z_cmb=z, discrete=True, same_fluxes=True, **FAST)
+    assert b["ir_mode"] == strength and b["ir_band"] == "wise_w3"
+    assert "pz_ir_common" not in {f["code"] for f in b["flags"]}
+    np.testing.assert_allclose(b["z_weights"], [.9, .1])
+
+
+def test_ir_domain_uses_input_support_inside_a_cell(photometry):
+    # One cell near the edge is represented below .2, but its upper end is outside the W3 model.
+    z = [.12, .198, .201]
+    a = _independent_nodes(photometry, z, step=.01)
+    b = _independent_nodes(photometry, z, step=.01, ir="off")
+    assert a["n_z"] == 2 and a["z_nodes"][-1] < .2
+    np.testing.assert_allclose(a["z_weights"], b["z_weights"])
+    assert a["ir_mode"] == "off"
+    assert "pz_ir_common" in {f["code"] for f in a["flags"]}
+
+
+def test_ir_domain_respects_the_heliocentric_grid_and_masked_bands(photometry):
+    z = [.185, .199]
+    a = H.fit_pz(
+        photometry, z, [1., 1.], z_cmb=[.195, .21], same_fluxes=False, step=0., **FAST)
+    assert a["ir_band"] == "wise_w3" and "pz_ir_common" not in {v["code"] for v in a["flags"]}
+    a = _independent_nodes(photometry, [.199, .201], predict_bands=["wise_w1"])
+    b = _independent_nodes(photometry, [.199, .201], predict_bands="wise_w1", ir="off")
+    assert a["ir_mode"] == "off" and "pz_ir_common" not in {v["code"] for v in a["flags"]}
+    np.testing.assert_allclose(a["z_weights"], b["z_weights"])
+    with pytest.raises(ValueError, match="band"):
+        H.ir_luminosity(photometry, .05, .05, band="wise_w2")
+
+
+def test_user_ir_constraint_at_all_nodes_kept(photometry):
+    ir = dict(mode="upper", log_lir=10.3, err=.25)
+    r = _independent_nodes(photometry, [.1, .3], ir=ir)
+    assert r["ir_mode"] == "upper" and r["ir_band"] == "given"
+    assert "pz_ir_common" not in {v["code"] for v in r["flags"]}

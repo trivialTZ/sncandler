@@ -241,6 +241,27 @@ def _zstandard():
     return zstandard
 
 
+def _archive_text(name):
+    """Preserve the bytes returned by readdir/readlink, even on a non-UTF-8 login node."""
+    return os.fsencode(name).decode("utf-8", "surrogateescape") if os.name == "posix" else name
+
+
+def _disk_text(name):
+    if os.name != "posix":
+        return name
+    raw = name.encode("utf-8", "surrogateescape")
+    value = os.fsdecode(raw)
+    if os.fsencode(value) != raw:
+        raise ValueError("file name does not round-trip through the filesystem encoding")
+    return value
+
+
+def _archive_member(member):
+    member.name = _archive_text(member.name)
+    member.linkname = _archive_text(member.linkname)
+    return member
+
+
 def pack(root, folder, out, level=9, skip_litter=True, only=None, threads=-1):
     """Write out/bundles/<folder>.tar.zst and out/manifests/<folder>.tsv.gz (path, size, mtime, sha256 or link target).
 
@@ -272,7 +293,7 @@ def pack(root, folder, out, level=9, skip_litter=True, only=None, threads=-1):
     with tempfile.TemporaryDirectory(dir=dst.parent) as bd, tempfile.TemporaryDirectory(dir=man.parent) as md:
         tmp, mtmp = Path(bd, "bundle.part"), Path(md, "manifest.part")
         compressor = zstandard.ZstdCompressor(level=level, threads=threads, write_checksum=True)
-        with open(tmp, "wb") as raw, compressor.stream_writer(raw) as z, tarfile.open(fileobj=z, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+        with open(tmp, "wb") as raw, compressor.stream_writer(raw) as z, tarfile.open(fileobj=z, mode="w|", format=tarfile.PAX_FORMAT, encoding="utf-8") as tar:
             for p in (only if only is not None else walk(src, _raise)):
                 if skip_litter and LITTER.search(p):
                     continue
@@ -280,16 +301,18 @@ def pack(root, folder, out, level=9, skip_litter=True, only=None, threads=-1):
                 if not (stat.S_ISREG(s.st_mode) or stat.S_ISLNK(s.st_mode)):        # opening a named pipe would wait for ever
                     raise ValueError(f"{q}: a pipe, socket or device cannot be packed. Delete it, or name the files to pack with only=")
                 rows.append((p, s.st_size, s.st_mtime_ns, "link:" + os.readlink(q) if q.is_symlink() else _sha(q)))
-                tar.add(q, arcname=p, recursive=False)
+                tar.add(q, arcname=p, recursive=False, filter=_archive_member)
                 tar.inodes.clear()                       # store hard links as plain files
             for d in empty:                              # git, for one, does not open a bare repository without them
-                tar.add(src / d, arcname=d, recursive=False)
+                tar.add(src / d, arcname=d, recursive=False, filter=_archive_member)
         bad, dirs = _differences(tmp, {r[0]: r for r in rows})
         bad += sorted(set(empty) ^ dirs)
         if bad:
             raise OSError(f"{folder}: {len(bad)} entries do not read back as packed, e.g. {bad[:3]}")
         with gzip.open(mtmp, "wt", newline="", encoding="utf-8", errors="surrogateescape") as f:
-            csv.writer(f, delimiter="\t").writerows([("path", "size", "mtime_ns", "sha256"), *rows])
+            writer = csv.writer(f, delimiter="\t")
+            writer.writerow(("path", "size", "mtime_ns", "sha256"))
+            writer.writerows((_archive_text(a), b, c, _archive_text(d)) for a, b, c, d in rows)
         os.link(tmp, dst)
         os.link(mtmp, man)                               # written last: folders() lists only what was checked
     return dict(files=len(rows), bytes=sum(r[1] for r in rows), packed=dst.stat().st_size, left_out=left_out)
@@ -322,8 +345,10 @@ class _BundleReader:
 def _members(bundle):
     with open(bundle, "rb") as raw:
         z = _BundleReader(raw)
-        with tarfile.open(fileobj=z, mode="r|") as tar:
+        with tarfile.open(fileobj=z, mode="r|", encoding="utf-8") as tar:
             for m in tar:
+                m.name = _disk_text(m.name)
+                m.linkname = _disk_text(m.linkname)
                 yield tar, m
         while z.read(1 << 20):                           # tar stops at the first empty block, before the zstd checksum
             pass
@@ -355,7 +380,7 @@ def manifest(out, folder):
             r = csv.reader(f, delimiter="\t")
             if not next(r, None):
                 raise ValueError("missing header")
-            return [(a, int(b), int(c), d) for a, b, c, d in r]
+            return [(_disk_text(a), int(b), int(c), _disk_text(d)) for a, b, c, d in r]
     except (EOFError, gzip.BadGzipFile, csv.Error, ValueError) as e:
         raise OSError(f"{path}: invalid or incomplete manifest ({e})") from e
 

@@ -38,9 +38,11 @@ import pandas as pd
 from scipy.spatial import cKDTree
 from scipy.special import ndtr
 
-from . import sky
-from ._arrays import floats
-from ._redshifts import Z_MIN, host_spec_mask, positive_flag
+from . import _astrometry, _candidate_weights as _weights, _ps1, _xsc, sky
+from ._arrays import check_float_ids, floats, id_limit, strings, unsafe_float_id
+from ._hostcompare import compare_reductions as compare_reductions
+from ._redshifts import (DIRECT_SURVEYS, SOUTHERN_FIELDS, Z_MAX, Z_MIN, host_spec_mask, mrs_error, mrs_origin,
+                         positive_flag, spectrum_columns, spectrum_review)
 from .frames import A_PER_EBV_SFD
 from .sky import COSMO
 
@@ -143,24 +145,155 @@ def _valid_positions(rows):
     return np.isfinite(ra) & (np.abs(dec) <= 90.)
 
 
+def _catalogue_axes(q, pa_deg):
+    """Use a circle at the supplied major radius if a catalogue cannot orient its axes."""
+    q, pa = floats(q), floats(pa_deg)
+    known = np.isfinite(pa)
+    return np.where(known & (q > 0.) & (q <= 1.), q, 1.), np.where(known, pa, 0.)
+
+
+def _unfitted(c):
+    """Common-schema marker, including mixed catalogues and CSV round trips."""
+    if "unfitted_gaia" not in c:
+        return np.zeros(len(c), bool)
+    v = c.unfitted_gaia
+    return v.to_numpy(bool) if v.dtype == bool else positive_flag(v).to_numpy(bool)
+
+
+def _eligible(c):
+    return _valid_positions(c) & ~c.is_star.to_numpy(bool) & ~_unfitted(c)
+
+
+def _unfitted_near(ra, dec, candidates, rules):
+    """An unresolved Gaia entry could have won the DLR vote at the PSF radius."""
+    for c in candidates:
+        if c is None or "unfitted_gaia" not in c:
+            continue
+        missing = _unfitted(c)
+        if missing.any():
+            t = c[missing & ~c.is_star.to_numpy(bool) & _valid_positions(c)]
+            if len(t) and np.any(sky.separation(ra, dec, t.ra.to_numpy(float), t.dec.to_numpy(float)) <= .5 * rules.dlr_max):
+                return True
+    return False
+
+
 def _source_ids(ids):
-    if any(isinstance(v, (float, np.floating)) and abs(v) >= 2**53 for v in ids):
-        raise ValueError(f"Unsafe floating-point {ids.name}. Read IDs as strings or integers.")
+    check_float_ids(ids, getattr(ids, "name", "ids"))
     try:
         return pd.array(ids, dtype="Int64")
-    except ValueError:
+    except (ValueError, OverflowError, TypeError):
         raise ValueError(f"{getattr(ids, 'name', 'ids')}: source ids must be integers or strings of digits; leave the column out and match by position") from None
+
+
+def _tractor_ids(t):
+    """Exact Legacy Surveys identifiers. NOIRLab reserves 16, 20, 22 bits for OBJID in DR9, DR10, DR11.
+
+    Check the reconstruction against LS_ID_DR11 where present (www.legacysurvey.org/dr11/catalogs/).
+    Never re-pack an out-of-range component into its neighbour's bits.
+    """
+    components = []
+    for k in ("release", "brickid", "objid"):
+        check_float_ids(t[k], k)
+        components.append(floats(t[k]))
+    if any(not np.all(np.isfinite(x) & (x >= 0) & (x == np.floor(x)) & (x < 2**24)) for x in components):
+        raise ValueError("release, brickid and objid must be nonnegative integers in range")
+    release, brick, obj = (x.astype(np.int64) for x in components)
+    dr11 = release >= 11000
+    high = np.where(dr11, 42, 40)
+    low = np.where(dr11, 22, np.where(release >= 10000, 20, 16))
+    if np.any((release >= (1 << (63 - high))) | (brick >= (1 << (high - low))) | (obj >= (1 << low))):
+        raise ValueError("release, brickid or objid does not fit the Legacy Surveys ID")
+    ids = (release << high) | (brick << low) | obj
+    if "ls_id_dr11" in t:
+        column = t["ls_id_dr11"]
+        valid = dr11 & column.notna().to_numpy(bool)
+        if np.any(valid) and not np.array_equal(ids[valid], _source_ids(column[valid])):
+            raise ValueError("ls_id_dr11 does not match release, brickid and objid")
+    return pd.array(ids, dtype="Int64")
+
+
+def _measured(values):
+    """Finite profile measurements, including signed fluxes. Missing values abstain."""
+    x = floats(values)
+    return np.where(np.isfinite(x), x, np.nan)
+
+
+def _profile_band(t, band):
+    """Signed, dereddened light for matching, and a separate mask for estimating a missing r."""
+    def column(name, default=np.nan):
+        key = name + "_" + band
+        return floats(t[key]) if key in t else np.full(len(t), default)
+
+    f, trans = column("flux"), column("mw_transmission", 1.)
+    ivar, n = column("flux_ivar"), column("nobs", 1.)
+    valid = np.isfinite(f) & (trans > 0) & (trans <= 1)
+    weighted = np.isfinite(ivar) & (ivar > 0)
+    if "flux_ivar_" + band in t:
+        valid &= weighted
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        corrected = np.divide(f, trans, out=np.full(len(t), np.nan), where=valid)
+        signal = f * np.sqrt(np.where(weighted, ivar, np.nan))
+    corrected[~np.isfinite(corrected)] = np.nan
+    # NOBS counts exposures at the centre. The wings can still constrain a measured flux.
+    usable = np.isfinite(corrected) & (corrected > 0) & np.isfinite(n) & (n > 0) & np.isfinite(signal) & (signal >= 3)
+    return corrected, usable
+
+
+def _profile_light(t):
+    """Return g, r, z for image votes and the input bands of any r proxy. Never change the raw table."""
+    g, use_g = _profile_band(t, "g")
+    z, use_z = _profile_band(t, "z")
+    r, _ = _profile_band(t, "r")
+    proxy = np.full(len(t), "", dtype=object)
+    if np.isnan(r).any():
+        i, use_i = _profile_band(t, "i")
+        # Low-z interpolation in AB magnitudes, then broad single-band ratios. See docs/local-hosts.md.
+        for bands, red, usable, slope, scale in (("gi", i, use_i, .32, 1.), ("gz", z, use_z, .45, 10 ** .016)):
+            m = np.isnan(r) & use_g & usable
+            r[m] = g[m] ** slope * red[m] ** (1 - slope) * scale
+            proxy[m] = bands
+        for band, f, usable, scale in (("i", i, use_i, .8), ("z", z, use_z, .5), ("g", g, use_g, 1.6)):
+            m = np.isnan(r) & usable
+            r[m] = f[m] * scale
+            proxy[m] = band
+    return g, r, z, proxy
+
+
+def _photoz_interval(lo, mid, hi, require_median=False):
+    """The lower bound may cross zero. A catalogue sentinel never supports or excludes a host."""
+    inside = (mid > 0) & (lo < mid) & (mid < hi)
+    if not require_median:
+        inside = inside | np.isnan(mid)
+    return (lo > -1) & (lo < hi) & (hi > 0) & (hi < Z_MAX) & inside
+
+
+def _check_photoz(o, *, require_median):
+    """Keep a reported interval together. A generic profile may give just a median or just bounds."""
+    fields = ["zphot_lo", "zphot", "zphot_hi"]
+    lo, mid, hi = (floats(o[k]) for k in fields)
+    absent = np.logical_and.reduce([np.isnan(a) | (a == -99) for a in (lo, mid, hi)])
+    good = _photoz_interval(lo, mid, hi, require_median)
+    if not require_median:
+        good |= np.isnan(lo) & np.isnan(hi) & (mid > 0) & (mid < Z_MAX)
+    o["zphot_invalid"] = ~absent & ~good
+    o.loc[~good, fields] = np.nan
 
 
 def candidates_from_tractor(t: pd.DataFrame, gaia_is_star=True, star_snr=0.0) -> pd.DataFrame:
     """Legacy Surveys Tractor rows (nanomaggies) to the common schema, dereddened.
 
     Needs ra, dec, type, shape_r, shape_e1, shape_e2, flux_{g,r,z}, mw_transmission_{g,r,z}.  Optional:
-    ref_cat, sersic, release/brickid/objid or ls_id, z_phot_l95/u95/median, z_spec, survey, flux_ivar_{g,r,z}
-    (then a missing r flux is replaced from z or g), fracflux_{r,z} (then `blend` can mark pieces of a galaxy).
+    ref_cat, sersic, release/brickid/objid or ls_id, z_phot_l95/u95/median, z_spec, survey, i-band columns,
+    flux_ivar_{g,r,i,z}, nobs_{g,r,i,z}, fracflux_{r,z} (then `blend` can mark pieces of a galaxy).
+    When r is unavailable, use detected bands for relative brightness only. A nonempty `r_proxy`
+    records the contributing bands. Pass the original measurements to a mass estimator.
     A source is called a star when it is a PSF tied to Gaia or Tycho.  With star_snr > 0 a PSF tied to Gaia is a star only if
-    Gaia measured its proper motion or parallax at star_snr sigma, or it is brighter than G = 18 (needs pmra, pmdec, parallax and
-    their _ivar, gaia_phot_g_mean_mag): compact distant galaxies are in Gaia too.  DUP rows are dropped.
+    Gaia measured proper motion in either direction or positive parallax at star_snr sigma, or 0 < G < 18.
+    Supply pmra, pmdec, parallax and their _ivar, and gaia_phot_g_mean_mag. Missing evidence cannot
+    trigger those cuts. Compact distant galaxies are in Gaia too. DUP rows are dropped.
+    Gaia PSFs with explicitly zero weights throughout the optical are retained for inspection
+    as unfitted_gaia. They cannot supply a Tractor profile or vote, irrespective of is_star.
+    Incomplete or contradictory 95 percent intervals are marked zphot_invalid and abstain.
     """
     t = t.reset_index(drop=True)
     typ = t["type"].astype(str).str.strip()
@@ -171,43 +304,45 @@ def candidates_from_tractor(t: pd.DataFrame, gaia_is_star=True, star_snr=0.0) ->
     o["type"] = typ
     ref = t["ref_cat"].astype(str).str.strip() if "ref_cat" in t else pd.Series([""] * len(t))
     o["is_star"] = (typ == "PSF") & ref.isin(["G2", "G3", "GE", "T2"]) & gaia_is_star
-    if star_snr > 0 and {"pmra", "pmra_ivar", "pmdec", "pmdec_ivar", "parallax", "parallax_ivar"} <= set(t.columns):
-        def snr(v, iv):
-            return np.abs(t[v].astype(float).fillna(0).to_numpy()) * np.sqrt(np.clip(t[iv].astype(float).fillna(0).to_numpy(), 0, None))
-        moving = (np.hypot(snr("pmra", "pmra_ivar"), snr("pmdec", "pmdec_ivar")) >= star_snr) | (snr("parallax", "parallax_ivar") >= star_snr)
-        bright = t["gaia_phot_g_mean_mag"].astype(float).fillna(99).to_numpy() < 18 if "gaia_phot_g_mean_mag" in t else False
+    if star_snr > 0 and o.is_star.any():
+        x, y, plx = _astrometry.tractor_significance(t)
+        moving = (_astrometry.motion(x, y) >= star_snr) | (plx >= star_snr)
+        mag = floats(t["gaia_phot_g_mean_mag"]) if "gaia_phot_g_mean_mag" in t else np.nan
+        bright = (mag > 0) & (mag < 18)
         o["is_star"] = o.is_star & ((ref == "T2") | moving | bright)
-    o["r_half"] = t["shape_r"].astype(float)
+    o["r_half"] = _measured(t["shape_r"])
     o["a"], o["q"], o["pa"], _ = sky.tractor_ellipse(typ, t["shape_r"], t["shape_e1"], t["shape_e2"])
-    o["sersic"] = t["sersic"].astype(float) if "sersic" in t else np.nan
-    for b in "grz":
-        if f"flux_{b}" in t:
-            tr = t[f"mw_transmission_{b}"].astype(float) if f"mw_transmission_{b}" in t else 1.0
-            o[f"flux_{b}"] = t[f"flux_{b}"].astype(float) / np.where(np.asarray(tr) > 0, tr, 1.0)
-    if "flux_ivar_r" in t:                  # sky without r imaging stores r = 0, and a piece could then never be folded into its galaxy
-        for b, scale in (("z", 0.5), ("g", 1.6)):       # typical r/z and r/g of nearby galaxies: only ratios between neighbours matter here
-            if f"flux_ivar_{b}" in t:
-                no_r = (t["flux_ivar_r"].astype(float) <= 0) & (o["flux_r"].fillna(0) == 0) & (t[f"flux_ivar_{b}"].astype(float) > 0)
-                o["flux_r"] = o["flux_r"].where(~no_r, scale * o[f"flux_{b}"])
+    o["sersic"] = _measured(t["sersic"]) if "sersic" in t else np.nan
+    o["flux_g"], o["flux_r"], o["flux_z"], o["r_proxy"] = _profile_light(t)
     if "galdepth_r" in t:                   # 5-sigma r depth for a small galaxy: what fainter host could have been missed
-        g = t["galdepth_r"].astype(float).to_numpy()
+        g = _measured(t["galdepth_r"])
         o["depth_r"] = np.where(g > 0, 22.5 - 2.5 * np.log10(5 / np.sqrt(np.where(g > 0, g, 1.0))), np.nan)
     if "fracflux_r" in t:                   # neighbours' light over own light inside the source's profile
         o["blend"] = t[[c for c in ("fracflux_r", "fracflux_z") if c in t]].astype(float).max(axis=1)
     if "z_spec" in t:
-        o["zspec"] = t["z_spec"].astype(float).where(t["z_spec"].astype(float) > 0)
-        o["zspec_src"] = "LS"
-    if "z_phot_u95" in t:                   # -99 means no photo-z; a real lower limit may itself be below zero
-        known = t["z_phot_u95"].astype(float) > 0
-        for a, b in (("zphot_lo", "z_phot_l95"), ("zphot_hi", "z_phot_u95"), ("zphot", "z_phot_median")):
-            o[a] = t[b].astype(float).where(known)
+        spec = floats(t["z_spec"])
+        valid = (spec > 0) & (spec < Z_MAX)
+        o["zspec"] = np.where(valid, spec, np.nan)
+        o["zspec_src"] = np.where(valid, "LS", "")
+    for a, b in (("zphot_lo", "z_phot_l95"), ("zphot_hi", "z_phot_u95"), ("zphot", "z_phot_median")):
+        if b in t:
+            o[a] = floats(t[b])
+    _check_photoz(o, require_median=True)
     if "survey" in t:
-        o["zspec_src"] = "LS:" + t["survey"].astype(str)
+        # Z_SPEC in a photo-z sweep is a reference redshift. COSMOS2015 (Laigle+16) is
+        # photometric even here. Do not let it confirm a host, veto a match or set a distance.
+        survey = t["survey"].map(lambda v: (v.decode("ascii") if isinstance(v, bytes) else str(v)).strip() if pd.notna(v) else "")
+        photo = survey.str.upper().eq("COSMOS2015")
+        o["zspec"] = o.zspec.mask(photo)
+        o["zspec_src"] = ("LS:" + survey).where(o.zspec.notna(), "")
     if {"release", "brickid", "objid"} <= set(t.columns):
-        o["source_id"] = pd.array([(int(a) << 40) | (int(b) << 16) | int(c) for a, b, c in zip(t.release, t.brickid, t.objid)], dtype="Int64")
+        o["source_id"] = _tractor_ids(t)
+    elif "ls_id_dr11" in t:
+        o["source_id"] = _source_ids(t["ls_id_dr11"])
     elif "ls_id" in t:
         o["source_id"] = _source_ids(t["ls_id"])
-    o["catalog"], o["has_profile"] = "LS", True
+    o["unfitted_gaia"] = _astrometry.unfitted_gaia(t)
+    o["catalog"], o["has_profile"] = "LS", ~o.unfitted_gaia
     return o
 
 
@@ -231,22 +366,22 @@ def candidates_from_profiles(t: pd.DataFrame, zeropoint, *, catalog, depth_r=np.
         raise ValueError("give the AB magnitude of flux 1: 31.4 for nJy, 22.5 for nanomaggies")
     o, scale = _blank(len(t)), 10 ** (0.4 * (22.5 - zeropoint))
     o["ra"], o["dec"] = floats(t["ra"]), floats(t["dec"])
-    a, q, pa = floats(t["a_arcsec"]), floats(t["q"]), floats(t["pa_deg"])
+    a, q, pa = _measured(t["a_arcsec"]), floats(t["q"]), floats(t["pa_deg"])
     point = positive_flag(t.point).to_numpy() if "point" in t else np.zeros(len(t), bool)
     shape = ~point & (a > 0) & (q > 0) & (q <= 1) & np.isfinite(pa)
     o["r_half"] = np.where(point, 0.0, a)
     o["a"], o["q"], o["pa"] = np.maximum(np.where(~point & (a > 0), a, 0.0), 0.5), np.where(shape, q, 1.0), np.radians(np.where(shape, pa, 0.0))
-    o["sersic"] = floats(t["sersic"]) if "sersic" in t else np.nan
+    o["sersic"] = _measured(t["sersic"]) if "sersic" in t else np.nan
     o["type"] = np.where(point, "PSF", np.where(o.sersic > 0, "SER", "EXP"))
     for new, old in (("flux_r", "flux"), ("flux_g", "flux_g"), ("flux_z", "flux_z")):
         if old in t:
-            o[new] = floats(t[old]) * scale
+            with np.errstate(over="ignore", invalid="ignore"):
+                o[new] = _measured(floats(t[old]) * scale)
     for k in ("zphot_lo", "zphot_hi", "zphot", "zspec", "blend"):
         if k in t:
             o[k] = floats(t[k])
     o["zspec"] = o.zspec.where((o.zspec > 0) & (o.zspec < Z_MAX))
-    failed = (o[["zphot", "zphot_lo", "zphot_hi"]] >= Z_MAX).any(axis=1)          # 99: no photo-z, not one that excludes every transient
-    o.loc[failed, ["zphot", "zphot_lo", "zphot_hi"]] = np.nan
+    _check_photoz(o, require_median=False)
     o["zspec_src"] = np.where(o.zspec > 0, catalog, "")
     if "is_star" in t:
         o["is_star"] = positive_flag(t.is_star).to_numpy()
@@ -371,21 +506,37 @@ def candidates_from_euclid(t: pd.DataFrame) -> pd.DataFrame:
         a = _held_radius(1.2 * 0.1 * col("semimajor_axis"), q, 23.9 - 2.5 * np.log10(seen))
         faint = (e > 0) & (f < 20 * e)
     depth = 23.9 - 2.5 * np.log10(5 * np.median(e[faint])) + 0.2 if faint.any() else np.nan
-    star = (col("point_like_prob") > 0.7) | (col("phz_classification") == 1)
+    ambiguous = positive_flag(t.phz_ambiguous).to_numpy(bool) if "phz_ambiguous" in t else np.zeros(len(t), bool)
+    star = (col("point_like_prob") > 0.7) | (~ambiguous & (col("phz_classification") == 1))
     flags, mid = col("phz_flags"), col("phz_median")
-    pad = np.where(flags == 0, 0.05 * (1 + mid), np.where(flags == 1, 0.0, np.nan))
-    z = dict(zphot=mid + 0 * pad, zphot_lo=np.maximum(col("phz_95_int_1") - pad, 0.0), zphot_hi=col("phz_95_int_2") + pad)
+    lo, hi = col("phz_95_int_1"), col("phz_95_int_2")
+    valid = (lo >= 0) & _photoz_interval(lo, mid, hi, True)
+    use = ~ambiguous & np.isin(flags, [0, 1]) & valid
+    pad = np.where(use & (flags == 0), 0.05 * (1 + mid), 0.)
+    z = dict(zphot=np.where(use, mid, np.nan), zphot_lo=np.where(use, np.maximum(lo - pad, 0.), np.nan), zphot_hi=np.where(use, hi + pad, np.nan))
     o = candidates_from_profiles(pd.DataFrame(dict(ra=col("ra"), dec=col("dec"), a_arcsec=a, q=q, pa_deg=col("position_angle"), flux=seen, is_star=star,
-                                                   source_id=pd.array(t.object_id, dtype="Int64"), **z)), 23.9, catalog="EUCLID", depth_r=depth)
+                                                   source_id=_source_ids(t.object_id), **z)), 23.9, catalog="EUCLID", depth_r=depth)
+    o["phz_ambiguous"] = ambiguous
+    o["zphot_invalid"] |= np.isin(flags, [0, 1]) & ~valid
     for b in ("vis", "y", "j", "h"):
         o[f"flux_{b}"] = col(f"flux_{b}_sersic") * scale
     return o
 
 
 def candidates_from_ps1(t: pd.DataFrame) -> pd.DataFrame:
-    """Pan-STARRS1 stack rows with ra, dec, KronMag (r, AB), KronRad (arcsec).  Half-light radius taken as KronRad / 2, round."""
-    t = t.reset_index(drop=True)
+    """Pan-STARRS1 DR2 stack rows or ra, dec, KronMag (r, AB), KronRad (arcsec).
+
+    Geometric primaries with valid profiles, no conflicting object IDs. When supplying local
+    rows include every primary, with exact objID if available. Radius taken as KronRad / 2, round.
+    """
+    return _ps1_candidates(_ps1.stack(t))
+
+
+def _ps1_candidates(stack):
+    t = _ps1.profiles(stack)
     o = _blank(len(t))
+    if not len(t):
+        return o
     o["ra"], o["dec"], o["type"], o["catalog"] = t["ra"].astype(float), t["dec"].astype(float), "PS1", "PS1"
     o["flux_r"] = 10 ** (-0.4 * (t["KronMag"].astype(float) - 22.5))
     o["a"] = np.maximum(t["KronRad"].astype(float) / 2, 0.5)
@@ -399,39 +550,63 @@ def candidates_from_ps1(t: pd.DataFrame) -> pd.DataFrame:
 
 
 def candidates_from_nsc(t: pd.DataFrame) -> pd.DataFrame:
-    """NOIRLab Source Catalog DR2 rows (query.nsc): r from rmag (else i, g), size 1.2 x the second-moment semi-axis (an exponential
-    disc's half-light radius is about 1.2 of it), angle north through east.  class_star >= .95 is a star; Gaia does better."""
+    """NOIRLab Source Catalog DR2 rows (query.nsc). Use r or estimate it from i, then g, for ranking.
+    r_proxy records the band used for an estimate. Radius 1.2 times the second-moment semi-axis,
+    angle north through east. Without both axes and an angle, use a circle. class_star >= .95
+    in the range [0, 1] marks a star. Gaia does better.
+    """
     t = t.reset_index(drop=True)
     o = _blank(len(t))
-    o["ra"], o["dec"], o["type"], o["catalog"] = t["ra"].astype(float), t["dec"].astype(float), "NSC", "NSC"
-    mag = pd.Series(np.nan, index=t.index)
-    for b, off in (("rmag", 0.0), ("imag", 0.3), ("gmag", -0.5)):        # typical galaxy colours: only ratios between neighbours matter
-        if b in t:
-            m = t[b].astype(float)
-            mag = mag.fillna((m + off).where(m < 50))
-    o["flux_r"] = 10 ** (-0.4 * (mag - 22.5))
-    a = t["asemi"].astype(float).to_numpy()
-    o["a"] = np.maximum(np.nan_to_num(1.2 * a, nan=0.5), 0.5)
+
+    def column(name):
+        return _measured(pd.to_numeric(t[name], errors="coerce")) if name in t else np.full(len(t), np.nan)
+
+    o["ra"], o["dec"], o["type"], o["catalog"] = floats(t["ra"]), floats(t["dec"]), "NSC", "NSC"
+    mag, proxy = np.full(len(t), np.nan), np.full(len(t), "", dtype=object)
+    for band, offset in (("r", 0.), ("i", .3), ("g", -.5)):   # typical galaxy colours for ranking only
+        m = column(band + "mag")
+        use = np.isnan(mag) & (m > 0) & (m < 50)
+        mag[use] = m[use] + offset
+        if band != "r":
+            proxy[use] = band
+    o["flux_r"], o["r_proxy"] = 10 ** (-.4 * (mag - 22.5)), proxy
+    a, b, theta = column("asemi"), column("bsemi"), column("theta")
+    valid = (a > 0) & (b > 0) & (b <= a) & np.isfinite(theta)
+    o["a"] = np.maximum(1.2 * np.where(a > 0, a, 0.), .5)
     o["r_half"] = o["a"]
-    o["q"] = np.clip(np.nan_to_num(t["bsemi"].astype(float).to_numpy() / np.where(a > 0, a, np.nan), nan=1.0), 0.05, 1.0)
-    o["pa"] = np.radians(np.nan_to_num(t["theta"].astype(float).to_numpy()))
-    o["is_star"] = (t["class_star"].astype(float) >= 0.95).to_numpy() if "class_star" in t else False
+    o["q"] = np.maximum(np.divide(b, a, out=np.ones(len(t)), where=valid), .05)
+    o["pa"] = np.radians(np.where(valid, theta, 0.))
+    score = column("class_star")
+    o["is_star"] = (score >= .95) & (score <= 1.)
     o["depth_r"] = DEPTH_R["NSC"]
     return o
 
 
 def candidates_from_xsc(t: pd.DataFrame) -> pd.DataFrame:
-    """2MASS extended sources (query.twomass_xsc): galaxies only.  r taken as K(Vega) + 2.7 (typical r - K of galaxies), size the
-    J half-light radius (else half the K20 radius), angle north through east."""
+    """2MASS extended sources (query.twomass_xsc). Remove flagged fragments, artifacts and visually
+    classified non-extended sources. The K(Vega) + 2.7 estimate is only a ranking proxy for r. Size is the
+    J half-light radius, else half the K20 radius. Angles run north through east."""
     t = t.reset_index(drop=True)
+    t.columns = ["dec" if str(k).lower() == "decl" else str(k).lower() for k in t]
+    if not t.columns.is_unique:
+        raise ValueError("duplicate 2MASS XSC columns after normalising field names")
+    bad = _xsc.rejected(t.get("cc_flg", t.get("cc", np.full(len(t), ""))), t.get("vc", np.full(len(t), np.nan)))
+    k, j, r = (floats(t[name]) for name in ("k_m_k20fe", "j_r_eff", "r_k20fe"))
+    good_k = _xsc.valid_mag(k)
+    size = np.where(np.isfinite(j) & (j > 0), j, np.where(np.isfinite(r) & (r > 0), .5 * r, np.nan))
+    # Legacy cutouts may have neither flag. Fragments have nulled sizes and photometry.
+    keep = ~bad & (good_k | np.isfinite(size))
+    t = t[keep].reset_index(drop=True)
     o = _blank(len(t))
-    o["ra"], o["dec"], o["type"], o["catalog"] = t["ra"].astype(float), t["dec"].astype(float), "XSC", "XSC"
-    o["flux_r"] = 10 ** (-0.4 * (t["k_m_k20fe"].astype(float) + 2.7 - 22.5))
-    reff = t["j_r_eff"].astype(float).where(t["j_r_eff"].astype(float) > 0, 0.5 * t["r_k20fe"].astype(float))
-    o["a"] = np.maximum(reff.fillna(2.0).to_numpy(), 0.5)
+    o["ra"], o["dec"], o["type"], o["catalog"] = floats(t["ra"]), floats(t["dec"]), "XSC", "XSC"
+    o["flux_r"] = 10 ** (-.4 * (np.where(good_k, k, np.nan)[keep] + 2.7 - 22.5))
+    o["r_proxy"] = np.where(good_k[keep], "2mass_ks", "")
+    if "designation" in t:
+        o["designation"] = strings(t["designation"])
+    o["a"] = np.maximum(np.where(np.isfinite(size), size, 2.)[keep], .5)
     o["r_half"] = o["a"]
-    o["q"] = np.clip(t["sup_ba"].astype(float).fillna(1.0).to_numpy(), 0.05, 1.0)
-    o["pa"] = np.radians(t["sup_phi"].astype(float).fillna(0.0).to_numpy())
+    q, pa = _catalogue_axes(t["sup_ba"], t["sup_phi"])
+    o["q"], o["pa"] = np.maximum(q, .05), np.radians(pa)
     o["depth_r"] = DEPTH_R["XSC"]
     return o
 
@@ -443,7 +618,8 @@ def mark_gaia_stars(c: pd.DataFrame, gaia: pd.DataFrame, snr=20.0, match_arcsec=
     c = c.copy()
     if gaia is None or not len(gaia) or not len(c):
         return c
-    g = gaia[_valid_positions(gaia) & ((gaia.pm_snr.astype(float) >= snr) | (gaia.plx_snr.astype(float) >= snr))].reset_index(drop=True)
+    pm, plx = _astrometry.finite(gaia.pm_snr), _astrometry.finite(gaia.plx_snr)
+    g = gaia[_valid_positions(gaia) & ((pm >= snr) | (plx >= snr))].reset_index(drop=True)
     valid = _valid_positions(c)
     if not len(g) or not valid.any():
         return c
@@ -459,8 +635,11 @@ def mark_gaia_stars(c: pd.DataFrame, gaia: pd.DataFrame, snr=20.0, match_arcsec=
 class SpecZ:
     """Spectroscopic redshifts with a trust order.
 
-    Table columns: ra, dec, z, src, rank (0 = most trusted) and optional pedigree. If present,
-    is_spec and native NED or GLADE+ flags are checked before matching. The pedigree
+    Table columns: ra, dec, z, src, rank (0 = most trusted), optional pedigree and z_err. If present,
+    is_spec and native survey quality flags are checked before matching. Keep a
+    supplied DESI or SDSS primary flag filled for that survey, even when merging
+    tables. A QSO can supply a redshift but cannot establish a unique galaxy nucleus.
+    The pedigree
     'sn_targeted_site_fibre' marks a fibre that was aimed at the transient: it can carry the
     transient's own (template) redshift, so it counts only within 1" of a resolved galaxy's centre.
     Anything starting 'sn_' is never treated as independent evidence.  Rows without a finite position and redshift are dropped.
@@ -468,7 +647,7 @@ class SpecZ:
 
     def __init__(self, table: pd.DataFrame | None = None):
         if table is not None and len(table):
-            table = table[host_spec_mask(table, default=True)]
+            table = spectrum_columns(table[host_spec_mask(table, default=True)])
         if table is None or not len(table):
             table = pd.DataFrame({"ra": [], "dec": [], "z": [], "src": [], "rank": []})
         # a blank or a sentinel such as -99 is no redshift: it must not disagree with the transient, nor hide a good spectrum
@@ -486,11 +665,20 @@ class SpecZ:
 
     def at(self, ra, dec, type_="", rules=RULES):
         """(z, source, flag) of the galaxy at this position; flag is 'ok', 'none' or 'ambiguous'."""
+        return self.measurement(ra, dec, type_, rules)[:3]
+
+    def measurement(self, ra, dec, type_="", rules=RULES):
+        """As at(), with a fourth value for the quoted error of a unique top-ranked spectrum.
+
+        A median has no individual measurement error, even if it coincides with one of the inputs.
+        The 6dFGS field e_cz is in km/s. Use it directly so a stale converted value cannot leak in.
+        """
+        missing = (np.nan, "none", "none", np.nan)
         if self.tree is None:
-            return np.nan, "none", "none"
+            return missing
         idx = self.tree.query_ball_point(sky.unit_vectors(ra, dec)[0], sky.chord(rules.spec_arcsec))
         if not idx:
-            return np.nan, "none", "none"
+            return missing
         s = self.t.iloc[idx]
         # A spectrum of the transient must not enter the median (or overwrite
         # the provenance) of an independent galaxy redshift, even at equal rank.
@@ -502,24 +690,34 @@ class SpecZ:
             resolved = str(type_).strip().upper() in ("REX", "EXP", "DEV", "SER", "PS1", "NSC", "XSC")
             s = s[~s.pedigree.eq("sn_targeted_site_fibre") | (near & resolved)]
             if not len(s):
-                return np.nan, "none", "none"
+                return missing
         s = s.sort_values("rank", kind="stable")
         top = s[s["rank"] == s["rank"].iloc[0]].z.to_numpy(float)
         if np.ptp(top) > rules.spec_agree:
-            return np.nan, "ambiguous", "ambiguous"
+            return np.nan, "ambiguous" if independent.any() else "ambiguous:sn_pedigree", "ambiguous", np.nan
         src = str(s.src.iloc[0])
+        err = np.nan
+        if len(top) == 1:
+            key = "e_cz" if src.strip().upper() == "6DFGS" else "z_err"
+            if key in s:
+                try:
+                    e = float(s[key].iloc[0]) / (sky.C_KMS if key == "e_cz" else 1.)
+                except (TypeError, ValueError, OverflowError):
+                    e = np.nan
+                if 0 < e <= 1:
+                    err = e
         if str(s.pedigree.iloc[0]).startswith("sn_"):
             src += ":sn_pedigree"
             if str(s.pedigree.iloc[0]) == "sn_targeted_site_fibre":
                 src += ":site_centre"
-        return float(np.median(top)), src, "ok"
+        return float(np.median(top)), src, "ok", err
 
     @staticmethod
     def discordant(core, rules):
         """Test direct spectra tightly and allow for flow corrections in compilations."""
         if "pedigree" in core:
             core = core[~core.pedigree.str.startswith("sn_")]
-        direct = core[core.src.isin(["DESI", "SDSS"])]
+        direct = core[core.src.astype("string").str.strip().str.upper().isin(DIRECT_SURVEYS)]
         return (direct.z.max() - direct.z.min() > rules.spec_agree
                 or core.z.max() - core.z.min() > rules.spec_tol_min)
 
@@ -562,7 +760,8 @@ class SpecZ:
         return (direct_galaxy & inside).any() and not (direct & near & ~inside).any()
 
 
-OTHER_KEYS = ("ra", "dec", "catalog", "source_id", "type", "r_half", "flux_g", "flux_r", "flux_z", "zspec", "zphot", "name")
+OTHER_KEYS = ("ra", "dec", "catalog", "source_id", "type", "r_half", "flux_g", "flux_r", "flux_z", "r_proxy",
+              "zspec", "zspec_err", "zspec_src", "zspec_state", "zspec_review", "zphot", "name")
 
 
 def _json(v):
@@ -578,9 +777,6 @@ def _position(ra, dec):
     if not np.isfinite(ra) or not -90. <= dec <= 90.:
         raise ValueError("ra must be finite and dec must lie in [-90, 90] degrees")
     return ra, dec
-
-
-Z_MAX = 20.0        # 99, 999 and 9999 stand for a missing or failed redshift in many tables
 
 
 def _is_z(z):
@@ -623,6 +819,8 @@ def z_tolerance(z_err=np.nan, rules=RULES):
 def redshift_state(z_host, z, z_err=np.nan, rules=RULES):
     """What a host spectrum says about a transient at z +- z_err: 'consistent' within z_tolerance, 'inconsistent' beyond it and
     beyond 3 z_err, 'uncertain' between the two (only for z_err above .02), 'no_transient_z' without a transient redshift."""
+    z_host = known_z(z_host)
+    z = known_z(z)
     if not np.isfinite(z_host):
         return "none"
     if not np.isfinite(z):
@@ -672,6 +870,9 @@ class Galaxy:
     voter_zspec: float = np.nan     # redshift carried by a voting catalogue, used when no spectrum is matched
     name: str = ""                  # catalogue name, when a catalogue of named galaxies chose it
     blend: float = np.nan           # maximum neighbour-to-source flux ratio in r and z
+    r_proxy: str = ""               # bands used when flux_r is estimated for a vote
+    zspec_err: float = np.nan       # quoted uncertainty of a single matched spectrum, before peculiar velocity
+    _offset_profile: Galaxy | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def matched(self):
@@ -681,6 +882,12 @@ class Galaxy:
     def independent_z_state(self):
         """Keep an SN-derived value for review, but never let it choose or rule out a galaxy."""
         return "none" if "sn_pedigree" in self.zspec_src else self.zspec_state
+
+    @property
+    def zspec_review(self):
+        """A spectrum to inspect before use, independently of confidence in the sky position."""
+        return spectrum_review(self.zspec, self.zspec_src, self.zspec_state,
+                               "discordant_spectra" if getattr(self, "_zspec_conflict", False) else "")
 
     def d_dlr(self, ra, dec):
         if not self.matched:
@@ -700,13 +907,14 @@ class Galaxy:
         if self.isophote is None:
             return False
         a, q, pa = self.isophote
+        q, pa = _catalogue_axes(q, pa)
         dx, dy = sky.offsets(ra, dec, self.ra, self.dec)
-        return bool(sky.ellipse_radius(dx, dy, a, q or 1.0, np.radians(pa if np.isfinite(pa) else 0.0)) <= 1.0)
+        return bool(sky.ellipse_radius(dx, dy, a, q, np.radians(pa)) <= 1.0)
 
 
 def logm_proxy(g: Galaxy, z):
     """Rough stellar mass (Bell+03 g-r, no K correction), for binning and sanity checks only.  Use measure.py for a mass."""
-    if not (np.isfinite(z) and z > 0 and np.isfinite(g.flux_r) and g.flux_r > 0 and np.isfinite(g.flux_g) and g.flux_g > 0):
+    if g.r_proxy or not (np.isfinite(z) and z > 0 and np.isfinite(g.flux_r) and g.flux_r > 0 and np.isfinite(g.flux_g) and g.flux_g > 0):
         return np.nan
     m_r = 22.5 - 2.5 * np.log10(g.flux_r) - COSMO.mu(z)
     return float(-0.306 + 1.097 * (-2.5 * np.log10(g.flux_g / g.flux_r)) - 0.15 - 0.4 * (m_r - 4.67))
@@ -730,7 +938,9 @@ class _Scene:
 
     def __init__(self, ra, dec, z, z_err, cands, specz, rules, counts=None):
         self.ra, self.dec, self.z, self.z_err, self.tol, self.rules = ra, dec, z, z_err, z_tolerance(z_err, rules), rules
-        kept = [c[_valid_positions(c) & ~c.is_star.astype(bool)].reset_index(drop=True) for c in cands if c is not None and len(c)]
+        cands = list(cands)
+        self.unfitted_near = _unfitted_near(ra, dec, cands, rules)
+        kept = [c[_eligible(c)].reset_index(drop=True) for c in cands if c is not None and len(c)]
         self.cands = [c for c in kept if len(c)]
         self.cols = [_Columns(c) for c in self.cands]                       # in the order of cands
         self.primary = self.cands[0] if self.cands and bool(self.cands[0].has_profile.any()) else None
@@ -742,6 +952,7 @@ class _Scene:
         for k in ("r_half", "sersic", "flux_g", "flux_r", "flux_z", "zphot", "zphot_lo", "zphot_hi"):
             setattr(g, k, np.nan)
         g.a, g.q, g.pa, g.has_profile = 0.5, 1.0, 0.0, False
+        g.r_proxy = ""
         g.blend = g.voter_zspec = np.nan
         cat_z, cat_src = np.nan, ""
         for c, t in zip(self.cands, self.cols):
@@ -753,6 +964,8 @@ class _Scene:
                     setattr(g, k, float(t[k][j]))
                 g.has_profile, cat_z, cat_src = bool(t["has_profile"][j]), known_z(t["zspec"][j]), str(t["zspec_src"][j])
                 g.blend = float(t["blend"][j]) if "blend" in c else np.nan
+                if "r_proxy" in c and pd.notna(t["r_proxy"][j]):
+                    g.r_proxy = str(t["r_proxy"][j])
                 break
         # The vote cluster can be much larger than a fibre match. Always use the
         # final image position, including after a knot is folded into its parent.
@@ -769,20 +982,24 @@ class _Scene:
         return g
 
     def _redshift(self, g, cat_z, cat_src):
-        z, src, flag = self.specz.at(g.ra, g.dec, g.type, self.rules)
+        if isinstance(self.specz, SpecZ) and type(self.specz).at is SpecZ.at:
+            z, src, flag, err = self.specz.measurement(g.ra, g.dec, g.type, self.rules)
+        else:  # existing custom matchers implement only the three-value at() interface
+            z, src, flag = self.specz.at(g.ra, g.dec, g.type, self.rules)
+            err = np.nan
         if flag == "none" or "sn_pedigree" in src:
             if np.isfinite(cat_z) and cat_z > 0:
-                z, src, flag = cat_z, cat_src, "ok"
+                z, src, flag, err = cat_z, cat_src, "ok", np.nan
             elif np.isfinite(g.voter_zspec):
-                z, src, flag = g.voter_zspec, "voter_catalogue", "ok"
-        g.zspec, g.zspec_src = z, src
+                z, src, flag, err = g.voter_zspec, "voter_catalogue", "ok", np.nan
+        g.zspec, g.zspec_src, g.zspec_err = z, src, err
         g._zspec_conflict = any(np.isfinite(value) and abs(value - z) > self.rules.spec_tol_min
                                 for value in (cat_z, g.voter_zspec))
         if flag != "ok":
             g.zspec_state = flag
         else:
             g.zspec_state = redshift_state(z, self.z, self.z_err, self.rules)
-        known = np.isfinite(g.zphot_lo) and g.zphot_hi > 0 and np.isfinite(self.z)
+        known = np.isfinite(self.z) and _photoz_interval(g.zphot_lo, g.zphot, g.zphot_hi, g.catalog == "LS")
         self_ok = known and _zphot_allows(g.zphot_lo, g.zphot_hi, self.z, self.z_err, self.rules)
         g.zphot_excludes = bool(g.independent_z_state == "none" and known and not self_ok)
         g._zphot_ok = bool(self_ok)
@@ -825,10 +1042,22 @@ class _Scene:
                     c.isophote = v.ellipse
             ref, c.also_named = self._which_source(g)
             self.fill(c, *(ref or (g[0].ra, g[0].dec)), votes=g)
-            if self.rules.calibrated and c.has_profile and len(g) > 1:
-                # Only fitted profiles resolve individual components. PS1 alone
-                # can split one large galaxy into many nearby detections.
-                self.local_votes(c, g)
+            if self.rules.calibrated and len(g) > 1:
+                if c.has_profile:
+                    # PS1 alone can split one large galaxy into many detections.
+                    self.local_votes(c, g)
+                elif not c.matched and self.primary is not None:
+                    # The trusted first position has no image counterpart. If a
+                    # different vote names a fitted profile, keep the two pieces
+                    # of evidence separate. Multiple named profiles would already
+                    # have been resolved by _which_source.
+                    for v in g[1:]:
+                        other = self.galaxy(v.ra, v.dec, votes=g)
+                        if other.has_profile:
+                            self.local_votes(other, g)
+                            self.local_votes(c, g)
+                            c._offset_profile = other
+                            break
             out.append(c)
         return out
 
@@ -855,11 +1084,12 @@ class _Scene:
         # background galaxy can swallow the only centre at the transient's z.
         sources = {j: self.galaxy(d.ra[j], d.dec[j], votes=group) for j in named}
         active = [j for j in named if sources[j].independent_z_state != "inconsistent"] or list(named)
-        f = d.flux_r.to_numpy(float)
+        f = _measured(d.flux_r)
         lit = dict.fromkeys(active, 0.0)
         if self.rules.light_tiebreak and not any(sources[j].independent_z_state in ("consistent", "ambiguous") for j in active):
             lit = {j: 0.0 if sources[j].type == "PSF" else np.nan_to_num(_light(sources[j], self.ra, self.dec) * _z_weight(sources[j], self.rules, self.z)) for j in active}
-        best = max(active, key=lambda j: (len(named[j]), lit[j], f[j]))
+        # A NaN in a tuple makes max depend on which voter appeared first.
+        best = max(active, key=lambda j: (len(named[j]), lit[j], f[j] if np.isfinite(f[j]) else -np.inf))
         if f[best] > 0:
             x = self._inside(d.ra[best], d.dec[best], d)
             par = [p for p in active if p != best and f[p] >= self.rules.frag_ratio * f[best] and x[p] <= self.rules.frag_dlr
@@ -903,7 +1133,7 @@ class _Scene:
             return []
         t = self.cols[0]
         f = t["flux_r"].astype(float)
-        i = np.flatnonzero((f >= self.rules.frag_ratio * g.flux_r) & (t["type"] != "PSF"))
+        i = np.flatnonzero(np.isfinite(f) & (f >= self.rules.frag_ratio * g.flux_r) & (t["type"] != "PSF"))
         if not len(i):
             return []
         dx, dy = sky.offsets(g.ra, g.dec, t["ra"][i], t["dec"][i])
@@ -1070,6 +1300,7 @@ class HostDecision:
     review_flags: list[str] = field(default_factory=list)
     nearby_spectra: list[str] = field(default_factory=list)  # leads only, never adopted by proximity
     image_catalog: str = ""                         # query.decide_tables: catalogue of the image vote (LS, PS1, NSC, XSC; ':ls_gap' after it)
+    wise: dict = field(default_factory=dict)         # selected LS profile only, recorded after scoring
 
     def require_review(self, flag, message):
         """Keep the candidate and the raw score. Do not report probabilities outside calibration."""
@@ -1082,7 +1313,7 @@ class HostDecision:
             self.reasons.append((message + ": review required", 0.))
 
     def flag_redshift_conflict(self):
-        state = self.host.zspec_state if self.host is not None else None
+        state = self.host.independent_z_state if self.host is not None else None
         if state in ("ambiguous", "inconsistent"):
             self.require_review("z_" + state, f"{state} host spectrum redshift")
 
@@ -1106,11 +1337,17 @@ class HostDecision:
                  d_dlr_other=self.evidence.get("d_other", np.nan), other_light_share=self.other_light_share, depth_r=self.evidence.get("depth_r", np.nan),
                  image_catalog=self.image_catalog, reasons="; ".join(f"{w} ({p:+g})" for w, p in self.reasons))
         for tag, g in (("host", self.host), ("alt", self.runner_up)):
-            for k in ("ra", "dec", "catalog", "source_id", "type", "r_half", "flux_g", "flux_r", "flux_z", "blend", "zspec", "zspec_src", "zspec_state", "zphot", "name"):
+            for k in (*OTHER_KEYS, "blend"):
                 o[f"{tag}_{k}"] = getattr(g, k) if g is not None else None
             o[f"{tag}_voters"] = "|".join(sorted(set(g.voters))) if g is not None else ""
             o[f"{tag}_families"] = "|".join(sorted(g.families)) if g is not None else ""
-        o["others"] = json.dumps([dict({k: _json(getattr(g, k)) for k in OTHER_KEYS}, light=float(f"{w:.4g}")) for w, g in self.others[:4]]) if self.others else ""
+        for band in ("w1", "w2"):
+            for k in (f"flux_{band}", f"flux_{band}_err", f"fracflux_{band}"):
+                o["host_" + k] = self.wise.get(k)
+        ranked = _weights.ranked(self.others)
+        o["others"] = json.dumps([dict({k: _json(getattr(g, k)) for k in OTHER_KEYS}, light=float(w))
+                                  for w, g in ranked[:_weights.SAVED]]) if ranked else ""
+        o["other_light_tail"] = sum((float(w) for w, _ in ranked[_weights.SAVED:]), 0.)
         return o
 
     def __str__(self):
@@ -1127,6 +1364,8 @@ class HostDecision:
             s += "\n  reasons: " + "; ".join(f"{w} ({p:+g})" for w, p in self.reasons)
         if self.nearby_spectra:
             s += "\n  nearby spectra (unassigned): " + ", ".join(self.nearby_spectra)
+        if h.zspec_review:
+            s += "\n  spectrum requires review before use: " + h.zspec_review
         if self.runner_up is not None:
             r = self.runner_up
             s += (f"\n  runner-up{' ' + r.name if r.name else ''} at {r.ra:.5f} {r.dec:+.5f}, {self._named(r)}, "
@@ -1164,7 +1403,7 @@ def decide(ra, dec, z, votes, candidates=(), specz=None, *, z_err=np.nan, z_cmb=
         near = [v for v in votes if sky.separation(ra, dec, v.ra, v.dec) <= lim]
         dropped, votes = len(votes) - len(near), near
     if not votes:
-        return _finish_none(HostDecision("no_host", "no_host", 0.0, n_dropped_far_votes=dropped), candidates, z, rules)
+        return _finish_none(HostDecision("no_host", "no_host", 0.0, n_dropped_far_votes=dropped), candidates, z, rules, ra, dec)
     sc = _Scene(ra, dec, z, z_err, candidates, specz, rules, counts)
     if sc.primary is not None and len(sc.primary) >= 10 and sky.separation(ra, dec, sc.primary.ra.to_numpy(), sc.primary.dec.to_numpy()).max() < 30:
         warnings.warn('the candidate table ends within 30" of the transient. Give all sources to 60", or p_host is too sure', stacklevel=2)
@@ -1252,6 +1491,9 @@ def decide(ra, dec, z, votes, candidates=(), specz=None, *, z_err=np.nan, z_cmb=
     alt = max(others, key=lambda c: (c.independent_z_state != "inconsistent", len(c.families), c.n_votes)) if others else None
     if competition is not None:
         alt = rival
+    if not win.matched and win._offset_profile is not None:
+        alt = win._offset_profile
+        review.append(("unresolved_vote", "preferred position has no image counterpart but another vote names a fitted source"))
     share = np.nan
     if alt is not None:
         iw, ia = win.light_at(ra, dec), alt.light_at(ra, dec)
@@ -1293,15 +1535,14 @@ def catalogued(ra, dec, z, big, sc=None, *, z_err=np.nan, z_cmb=None, rules=NEAR
     for k in ("ra", "dec", "a_arcsec", "q", "pa_deg", "z"):
         b[k] = pd.to_numeric(b[k], errors="coerce").astype(float)
     b = b[_valid_positions(b) & np.isfinite(b.a_arcsec) & b.a_arcsec.gt(0)].reset_index(drop=True)
-    b["z"] = b.z.where(np.isfinite(b.z) & (b.z > Z_MIN))
+    b["z"] = b.z.where(_is_z(b.z))
     if "z_kind" not in b:
         b["z_kind"] = np.where(np.isfinite(b.z.to_numpy(float)), "spec", "")
     else:
         b["z_kind"] = b.z_kind.astype("string").fillna("")
     tol, zc = z_tolerance(z_err, rules), z if z_cmb is None else z_cmb
-    pa = b.pa_deg.to_numpy(float)
-    q = np.where(np.isfinite(pa) & (b.q.to_numpy(float) > 0), b.q.to_numpy(float), 1.0)
-    b["q"], b["pa_deg"] = q, np.nan_to_num(pa)
+    q, pa = _catalogue_axes(b.q, b.pa_deg)
+    b["q"], b["pa_deg"] = q, pa
     dx, dy = sky.offsets(ra, dec, b.ra.to_numpy(float), b.dec.to_numpy(float))
     b["x"] = sky.ellipse_radius(dx, dy, b.a_arcsec.to_numpy(float), q, np.radians(b.pa_deg.to_numpy(float)))
     b["kpc"] = np.hypot(dx, dy) * COSMO.kpc_per_arcsec(zc)
@@ -1352,10 +1593,23 @@ def _nearby_spectra(ra, dec, big, specz, exclude):
     """Keep catalogue identities for D25 matching and the original spectral positions for the fibre gate."""
     if "z" not in big:
         return big, specz
+    big = spectrum_columns(big)
     src = big.get("z_src", pd.Series("catalogue", index=big.index)).astype("string").fillna("catalogue")
     kind = big.get("z_kind", pd.Series("spec", index=big.index))
-    reject = src.str.strip().str.upper().replace({"GLADE+": "GLADE", "NED": "NEDLVS"}).isin(exclude)
-    reject |= kind.eq("spec") & ~host_spec_mask(big, default=True)
+    excluded = {str(key).strip().upper() for key in exclude}
+    survey = src.str.strip().str.upper().replace({"GLADE+": "GLADE", "NED": "NEDLVS"})
+    reject = survey.isin(excluded)
+    reject |= kind.eq("spec") & ~host_spec_mask(big.assign(src=src), default=True)
+    if "mrs_code" in big:
+        via_mrs = survey.eq("2MRS")
+        code = mrs_origin(big.mrs_code)
+        origin = code.map({"6": "6DFGS", "N": "NEDLVS", "M": "NEDLVS", "S": "SDSS"})
+        reject |= via_mrs & origin.isin(excluded)
+        src = src.mask(via_mrs & code.ne(""), "2MRS/" + code)
+        big = big.assign(z_src=src)
+        if "mrs_e_cz" in big:
+            quoted = mrs_error(big.mrs_e_cz).where(kind.eq("spec"))
+            big["z_err"] = quoted.where(via_mrs, big.get("z_err", np.nan))
     if "pedigree" in big:
         reject |= big.pedigree.astype("string").str.strip().str.lower().str.startswith("sn_", na=False)
     if reject.any():
@@ -1366,11 +1620,17 @@ def _nearby_spectra(ra, dec, big, specz, exclude):
         return big, specz
     t = pd.DataFrame({"ra": big.get("z_ra", big.ra), "dec": big.get("z_dec", big.dec),
                       "z": big.z, "src": src, "rank": np.inf, "pedigree": "independent"})[use]
+    # SpecZ checks native quality again. Keep the fields of *both* inputs when
+    # rebuilding the local tree, or real direct measurements vanish on this path.
+    extra = ["z_err", "spectype", *dict.fromkeys(k for fields in SOUTHERN_FIELDS.values() for k in fields)]
+    for k in extra:
+        if k in big:
+            t[k] = big.loc[use, k]
     if specz is not None and len(specz.t):
         # These spectra were already checked against their native quality flags.
         # Only those within a degree: with a million spectra on disk a new search tree of all would take a second per transient.
         near = sorted(specz.tree.query_ball_point(sky.unit_vectors(ra, dec)[0], sky.chord(3600.)))
-        cols = [k for k in (*t.columns, "spectype") if k in specz.t]
+        cols = [k for k in specz.t if k in t or k in extra]
         t = pd.concat([specz.t[cols].iloc[near], t], ignore_index=True)
     return big, SpecZ(t)
 
@@ -1405,6 +1665,20 @@ def decide_nearby(ra, dec, z, votes, candidates=(), specz=None, big=None, *, z_e
     base = decide(ra, dec, z, votes, candidates, specz, z_err=z_err, z_cmb=z_cmb, tried=tried, rules=rules, counts=counts, exclude=exclude, _last=False)
     if not review:
         return _name_rival(base, ra, dec, z, rules)
+
+    def finish(decision):
+        result = _name_rival(decision, ra, dec, z, rules)
+        # Report nearby unverified measurements only after all scoring and ranking is over.
+        if (result.host is not None and not np.isfinite(result.host.zspec)
+                and {"z", "z_kind", "z_src", "z_ra", "z_dec"} <= set(big)):
+            for row in big[big.z_kind.eq("review")].itertuples():
+                if not np.isfinite(known_z(row.z)) or pd.isna(row.z_ra) or pd.isna(row.z_dec):
+                    continue
+                distance = sky.separation(result.host.ra, result.host.dec, float(row.z_ra), float(row.z_dec))
+                if distance <= max(5., rules.spec_arcsec):
+                    result.nearby_spectra.append(f"{row.z_src} z={float(row.z):.7g} at {distance:.2f} arcsec (review only)")
+        return result
+
     zc = z if z_cmb is None else float(z_cmb)
     sc = _Scene(ra, dec, z, z_err, candidates, specz, rules, counts)
     w = base.host
@@ -1412,7 +1686,7 @@ def decide_nearby(ra, dec, z, votes, candidates=(), specz=None, big=None, *, z_e
     live = catalogued(ra, dec, z, big, sc, z_err=z_err, z_cmb=zc, rules=rules, w=w, anchors=anchors)
     live = live[(live.zstate != "inconsistent") & (live.x <= rules.near_pair * rules.near_x_max)].reset_index(drop=True)
     if not len(live) or live.x[0] > rules.near_x_max:
-        return _name_rival(base, ra, dec, z, rules)
+        return finish(base)
     live = live.iloc[np.lexsort((live.zstate != "consistent", live.x.round(2)))].reset_index(drop=True)
     is_w = np.zeros(len(live), bool)
     xw = np.full(len(live), np.inf)
@@ -1456,7 +1730,7 @@ def decide_nearby(ra, dec, z, votes, candidates=(), specz=None, big=None, *, z_e
             and (h is None and live.x[i] <= rules.near_fold_x or h is not None and (live.x[i] <= rules.near_pair * max(live.x[h], 1e-3) or partner(i)))]
     if act == "keep":
         if h is None and not pair:
-            return _name_rival(base, ra, dec, z, rules)
+            return finish(base)
         out = HostDecision(**{k: getattr(base, k) for k in base.__dataclass_fields__})
         out.reasons = list(base.reasons)
         if h is not None:
@@ -1476,7 +1750,7 @@ def decide_nearby(ra, dec, z, votes, candidates=(), specz=None, big=None, *, z_e
             else:
                 out.reasons.append((msg, 0.0))
             out.klass = "firm" if out.score >= rules.firm else "fair" if out.score >= rules.fair else "doubtful"
-        return _name_rival(_finish(out, sc, ra, dec, z, z_err, rules), ra, dec, z, rules)
+        return finish(_finish(out, sc, ra, dec, z, z_err, rules))
 
     r = live.iloc[h]
     g = sc.galaxy(r.cp_ra, r.cp_dec)
@@ -1541,7 +1815,7 @@ def decide_nearby(ra, dec, z, votes, candidates=(), specz=None, big=None, *, z_e
     sep = float(sky.separation(ra, dec, g.ra, g.dec))
     out = HostDecision("ok", klass, score, g, alt, why, g.d_dlr(ra, dec), sep, float(sep * COSMO.kpc_per_arcsec(zc)) if np.isfinite(zc) and zc > 0 else np.nan,
                        sc.p_chance(g), share, logm_proxy(g, zc), base.n_dropped_far_votes, base.clusters, float(r.x))
-    return _name_rival(_finish(out, sc, ra, dec, z, z_err, rules), ra, dec, z, rules)
+    return finish(_finish(out, sc, ra, dec, z, z_err, rules))
 
 
 def _light(g, ra, dec):
@@ -1686,7 +1960,7 @@ def evidence_of(d: "HostDecision", sc: _Scene, ra, dec, z, z_err=np.nan):
         d.others = [*d.others, (float(w / own) if own > 0 and np.isfinite(w) else 1.0, r)]
     st, src = g.zspec_state, str(g.zspec_src)
     return dict(n_fam=len(g.families), image=bool(g.families & {"DLR", "PROST"}), d_dlr=g.d_dlr(ra, dec), d_other=d_other, rivals=rivals, p_chance=d.p_chance,
-                spec={"consistent": "sn" if "sn_pedigree" in src else "yes", "inconsistent": "no", "no_transient_z": "nz"}.get(st, "none"),
+                spec="sn" if "sn_pedigree" in src else {"consistent": "yes", "inconsistent": "no", "no_transient_z": "nz"}.get(st, "none"),
                 phot="ok" if getattr(g, "_zphot_ok", False) else "no" if g.zphot_excludes else "none", share=d.runner_up_light_share, x_d25=d.x_d25,
                 score=d.score, n60=n60, depth_r=depth, z=z, z_err=z_err, z_unknown=sc.rules.z_unknown, deep_unseen=sc.rules.deep_unseen, catalog=g.catalog, profile=g.has_profile, merged=g.merged, promoted=g.promoted,
                 mag_r=22.5 - 2.5 * np.log10(g.flux_r) if np.isfinite(g.flux_r) and g.flux_r > 0 else np.nan)
@@ -1749,9 +2023,16 @@ def probability(ev, model=None):
     return float((1 - p_none) / (1 + np.exp(-np.clip(lh, -30, 30)) + rivals)), p_none
 
 
-def _finish_none(d: "HostDecision", candidates, z, rules=RULES):
+def _finish_none(d: "HostDecision", candidates, z, rules, ra, dec):
     """No galaxy named: p_host 0; p_none from the prior times how much likelier an empty answer is when the host is hidden (MODEL)."""
-    c = next((c for c in candidates if c is not None and len(c)), None)
+    rows = [c for c in candidates if c is not None and len(c)]
+    c = next((c for c in rows if (~_unfitted(c)).any()), None)
+    if (rows and c is None) or _unfitted_near(ra, dec, rows, rules):
+        d.status = d.klass = "incomplete"
+        d.p_host = d.p_none = np.nan
+        d.review_flags.append("unfitted_gaia")
+        d.reasons.append(("retained Gaia position without a fitted optical model: check image coverage", 0.))
+        return d
     depth = float(np.nanmedian(c.depth_r.to_numpy(float))) if c is not None and "depth_r" in c and c.depth_r.notna().any() else np.nan
     d.evidence = dict(z=z, z_unknown=rules.z_unknown, deep_unseen=rules.deep_unseen, depth_r=depth, empty=True)
     d.p_host, d.p_none = probability(d.evidence)
@@ -1764,6 +2045,12 @@ def _finish(d: "HostDecision", sc: _Scene, ra, dec, z, z_err, rules):
         return d
     d.evidence = evidence_of(d, sc, ra, dec, z, z_err)
     d.p_host, d.p_none = probability(d.evidence)
+    leads, conflict = sc.specz.review_centre(d.host, rules)
+    if conflict:
+        d.host._zspec_conflict = True
+    for candidate in [d.runner_up, *(g for _, g in _weights.ranked(d.others)[:_weights.SAVED])]:
+        if candidate is not None and np.isfinite(candidate.zspec) and sc.specz.review_centre(candidate, rules)[1]:
+            candidate._zspec_conflict = True
     if rules.calibrated:
         d.klass = "firm" if d.p_host >= rules.p_firm else "fair" if d.p_host >= rules.p_fair else "doubtful"
         if any(t in w for w, _ in d.reasons for t in REVIEW_DOUBTS):     # a doubt the model never saw: the more careful view wins
@@ -1774,11 +2061,13 @@ def _finish(d: "HostDecision", sc: _Scene, ra, dec, z, z_err, rules):
             if d.p_host >= top:
                 d.p_host = float(np.nextafter(top, 0))
         d.flag_redshift_conflict()
-        d.nearby_spectra, conflict = sc.specz.review_centre(d.host, rules)
+        d.nearby_spectra = leads
         if conflict:
             d.require_review("discordant_spectra", conflict)
         if d.host.type == "PSF":
             d.require_review("point_source", "unresolved candidate, check for a star or the transient itself")
+        if sc.unfitted_near:
+            d.require_review("unfitted_gaia", "Gaia position near the transient without a fitted optical model")
         if d.review_flags:                 # also applies after a second, nearby-galaxy review
             d.klass = "doubtful"
             d.p_host = d.p_none = np.nan
@@ -1833,7 +2122,7 @@ def dlr_vote(ra, dec, cands, z=np.nan, voter="DLR", rules=RULES, max_blend=None,
     rules.dlr_light: among sources within twice the smallest d_DLR, the one with most light at the transient times its redshift
     weight (_z_weight: a spectrum from specz or the table that agrees 1, photo-z allows .5 ...) wins instead of the nearest."""
     z = known_z(z)
-    c = cands[_valid_positions(cands) & ~cands.is_star.astype(bool)] if cands is not None else None
+    c = cands[_eligible(cands)] if cands is not None else None
     if c is None or not len(c):
         return None, {"status": "no_coverage"}
     dx, dy = sky.offsets(ra, dec, c.ra.to_numpy(), c.dec.to_numpy())
@@ -1841,7 +2130,7 @@ def dlr_vote(ra, dec, cands, z=np.nan, voter="DLR", rules=RULES, max_blend=None,
     d = sky.ellipse_radius(dx, dy, c.a.to_numpy(float), c.q.to_numpy(float), c.pa.to_numpy(float))
     d = np.where(in_circle(sep, d, z, rules), d, np.inf)
     if max_blend is not None and "blend" in c:
-        f, ok = c.flux_r.to_numpy(float), d <= rules.dlr_max
+        f, ok = _measured(c.flux_r), d <= rules.dlr_max
         top = np.nanmax(np.where(ok, f, np.nan), initial=0.0)
         d = np.where((c.blend.to_numpy(float) > max_blend) & (top >= rules.frag_ratio * np.maximum(f, 0)), np.inf, d)
     o = np.argsort(d, kind="stable")
@@ -1900,6 +2189,8 @@ def decide_many(table, candidates, specz=None, *, rules=NEARBY):
     out = pd.DataFrame(rows, index=table.index, columns=None if rows else HostDecision("incomplete", "incomplete", 0.0).row().keys())
     if "z" in table:
         out["z"] = np.where(_is_z(z), z, np.nan)
+        if "z_err" in table:
+            out["z_err"] = np.where(_is_z(z) & np.isfinite(ze) & (ze >= 0), ze, np.nan)
     for k in ("host_source_id", "alt_source_id"):       # exact: a missing host must not turn 64-bit ids into floats
         if k in out:
             out[k] = pd.array([r[k] if r[k] is not None else pd.NA for r in rows], dtype="Int64")
@@ -1907,74 +2198,119 @@ def decide_many(table, candidates, specz=None, *, rules=NEARBY):
 
 
 # ------------------------------------------------------------------ the uncertain host, for a fit to many supernovae
-def candidate_table(decisions, n_other=2, *, z=None, p_review=None):
+def candidate_table(decisions, n_other=2, *, z=None, z_err=None, p_review=None, allocation="selected"):
     """The galaxies that may be the host of each transient, one row each, with their probabilities.  Measure them all, then alternatives().
 
     decisions  a HostDecision, a list of them, or the table of query.find_hosts or decide_many (also read back from its csv)
-    n_other    at most this many galaxies besides the named one, those with most light at the transient, redshifts considered
+    n_other    at most this many galaxies besides the named one, by redshift-weighted light. A decision saves up to four.
+    allocation  'selected' shares p_other among the chosen alternatives as before. 'all' keeps the original denominator
+                including candidates beyond n_other and beyond the four saved rows. With old, possibly truncated tables
+                recompute the decisions for 'all'. Both modes report p_not_listed once per transient, repeated on
+                each row. This is the probability outside the listed candidates before redistribution, including
+                unassigned p_other when there is no alternative. It is nan if the tail or probabilities are unknown.
     z          heliocentric redshift of each transient; overrides the column z of the table.  Pass it for older decide_many tables.
+    z_err      uncertainty of each transient redshift. An override of z clears the old uncertainties.
     p_review   where a review flag withheld the probabilities: the one to give to the named galaxy, the rest goes to the others.  None: they
                stay nan and alternatives() leaves the transient out.  Of 27 flagged hosts of REAL supernovae with a published host 20 were right.
 
     Columns: sn (0, 1 ... number of the transient), name, slot (0 the named galaxy, 1 ... the others, n_other + 1 unseen), kind ('named', 'other',
-    'unseen'), p, ra, dec, catalog, source_id (text), type, r_half, flux_g, flux_r, flux_z, zspec, zphot, z (the transient's redshift, else that
+    'unseen'), p, ra, dec, catalog, source_id (text), type, r_half, flux_g, flux_r, flux_z, r_proxy, zspec, zphot, z (the transient's redshift, else that
     galaxy's spectrum, else its photometric redshift: the one to measure the galaxy at), depth_r and z_source. This last
     column records which input supplied z ('transient', 'host_zspec', 'host_zphot' or 'missing'). The transient's own
-    redshift may itself be photometric.
+    redshift may itself be photometric. z_err follows the adopted redshift. For a single matched
+    spectrum it uses zspec_err when quoted, never the transient uncertainty. zspec_src, zspec_state
+    and zspec_review preserve provenance. A spectrum marked for review is kept as zspec but is never
+    used to fill z. A supplied transient redshift still takes precedence.
+    A nonempty r_proxy identifies an estimate for source ranking. Do not fit it as photometry.
     Every transient has one row 'unseen', for a host in no catalogue asked (p_none).  p_other is shared in proportion to `light`.
     The probabilities come from position and redshift alone, never from the light of the supernova.
     """
+    n_other = _weights.options(n_other, p_review, allocation)
     if isinstance(decisions, HostDecision):
         decisions = [decisions]
     if isinstance(decisions, pd.DataFrame):
         T = decisions
         zz = floats(z) if z is not None else floats(T["z"]) if "z" in T else np.full(len(T), np.nan)
+        if z_err is None and z is None and "z_err" in T:
+            z_err = T["z_err"]
     else:
+        decisions = list(decisions)
         zz = np.array([d.evidence.get("z", np.nan) for d in decisions], float) if z is None else floats(z)
+        if z_err is None and z is None:
+            z_err = [d.evidence.get("z_err", np.nan) for d in decisions]
         T = [d.row() for d in decisions]                       # not a DataFrame: a missing host would turn the 64-bit ids into floats
     if zz.shape != (len(T),):
         raise ValueError(f"z has shape {zz.shape}, there are {len(T)} transients")
-    use = ("name", "status", "p_host", "p_none", "depth_r", "others", *(f"host_{k}" for k in OTHER_KEYS))
+    ze = floats(z_err) if z_err is not None else np.full(len(T), np.nan)
+    if ze.shape != zz.shape:
+        raise ValueError(f"z_err has shape {ze.shape}, there are {len(T)} transients")
+    ze = np.where(np.isfinite(ze) & (ze >= 0), ze, np.nan)
+    use = ("name", "status", "p_host", "p_none", "depth_r", "others", "other_light_tail", "review_flags", *(f"host_{k}" for k in OTHER_KEYS))
     if isinstance(T, list):
         val = {k: [r.get(k) for r in T] for k in use}
     elif "others" in T:
         val = {k: T[k].tolist() if k in T else [None] * len(T) for k in use}
     else:
         raise ValueError("the table has no column 'others': make it again with this version")
-    missing = lambda v: v is None or v is pd.NA or isinstance(v, float) and v != v              # noqa: E731
-    # text before any table is made: a column with gaps would turn 64-bit ids into floats
-    exact = lambda v: pd.NA if missing(v) or isinstance(v, float) and abs(v) >= 2**53 else str(int(v)) if isinstance(v, float) else str(v)     # noqa: E731
-    val["host_source_id"], ids = [exact(v) for v in val["host_source_id"]], val["host_source_id"]
-    if any(isinstance(v, float) and abs(v) >= 2**53 for v in ids):
-        warnings.warn("host_source_id was read as floating-point numbers, which lose the last digits: those ids are left out.  "
-                      "Read the csv with dtype={'host_source_id': 'string'}", stacklevel=2)
+    missing = lambda v: v is None or v is pd.NA or isinstance(v, (float, np.floating)) and v != v  # noqa: E731
+    lost_id = False
+
+    def exact(v, limit=np.inf):
+        # Text before any table is made: a column with gaps would turn 64-bit ids into floats.
+        nonlocal lost_id
+        if missing(v):
+            return pd.NA
+        if isinstance(v, (float, np.floating)):
+            if not np.isfinite(v) or unsafe_float_id(v, limit) or v != int(v):
+                lost_id = True
+                return pd.NA
+            v = int(v)
+        return str(v)
+
+    ids = T["host_source_id"].array if isinstance(T, pd.DataFrame) and "host_source_id" in T else val["host_source_id"]
+    limit = id_limit(getattr(ids, "dtype", None))
+    val["host_source_id"] = [exact(v, limit) for v in ids]
     out = []
     for i in range(len(T)):
         ph, pn = (np.nan if missing(val[k][i]) else float(val[k][i]) for k in ("p_host", "p_none"))
-        named = val["status"][i] == "ok" and not missing(val["host_ra"][i])
-        more = json.loads(val["others"][i])[:n_other] if named and isinstance(val["others"][i], str) and val["others"][i] else []
-        light = np.array([o["light"] for o in more], float)
+        named = not missing(val["status"][i]) and val["status"][i] == "ok" and not missing(val["host_ra"][i])
         if named and not np.isfinite(ph) and p_review is not None:
             ph, pn = float(p_review), 0.0
-        rest = max(1.0 - ph - pn, 0.0) * light / light.sum() if len(more) and light.sum() > 0 else np.zeros(len(more))
-        base = dict(sn=i, name=val["name"][i], depth_r=np.nan if missing(val["depth_r"][i]) else float(val["depth_r"][i]))
+        more, rest, outside = _weights.distribute(val["others"][i] if named else "", val["other_light_tail"][i], n_other, allocation, ph, pn)
+        base = dict(sn=i, name=val["name"][i], depth_r=np.nan if missing(val["depth_r"][i]) else float(val["depth_r"][i]),
+                    p_not_listed=outside)
         if named:
             g = {k: val[f"host_{k}"][i] for k in OTHER_KEYS if k != "name"}
+            flags = val["review_flags"][i]
+            if not missing(flags):
+                g["zspec_review"] = spectrum_review(None, g["zspec_src"], g["zspec_state"], g["zspec_review"], flags=str(flags).split("|"))
             out.append({**base, "slot": 0, "kind": "named", "p": ph, **g, "z": zz[i]})
         for j, (o, p) in enumerate(zip(more, rest)):
+            o["source_id"] = exact(o.get("source_id"))
             out.append({**base, "slot": j + 1, "kind": "other", "p": p, **{k: o.get(k) for k in OTHER_KEYS if k != "name"}, "z": zz[i]})
         out.append({**base, "slot": n_other + 1, "kind": "unseen", "p": pn, "z": zz[i]})
-    c = pd.DataFrame(out, columns=["sn", "name", "slot", "kind", "p", *(k for k in OTHER_KEYS if k != "name"), "z", "depth_r"])
-    for k in ("ra", "dec", "r_half", "flux_g", "flux_r", "flux_z", "zspec", "zphot"):
+    if lost_id:
+        warnings.warn("Some host source IDs were read as floating-point numbers without reliable integer precision. Those IDs are left out. "
+                      "Read the csv with dtype={'host_source_id': 'string'} and store source_id as text in others.", stacklevel=2)
+    c = pd.DataFrame(out, columns=["sn", "name", "slot", "kind", "p", *(k for k in OTHER_KEYS if k != "name"), "z", "depth_r", "p_not_listed"])
+    for k in ("ra", "dec", "r_half", "flux_g", "flux_r", "flux_z", "zspec", "zspec_err", "zphot"):
         c[k] = pd.to_numeric(c[k], errors="coerce").astype(float)
     c["source_id"] = c.source_id.astype("string")
+    # A CSV reader treats an empty marker as missing. Keep the unseen slot distinct.
+    c["r_proxy"] = c.r_proxy.astype("string").fillna("").mask(c.kind.eq("unseen"))
     if val["name"] and all(missing(v) for v in val["name"]):
         c["name"] = c.sn.astype(str)
     # Apply the same limits as known_z to each source before taking the first available redshift.
     values = [c[k].to_numpy(float) for k in ("z", "zspec", "zphot")]
     valid = [_is_z(v) for v in values]
+    c["zspec_err"] = c.zspec_err.where(valid[1] & c.zspec_err.gt(0) & c.zspec_err.le(1))
+    c["zspec_review"] = pd.array([spectrum_review(*args) for args in zip(c.zspec, c.zspec_src, c.zspec_state, c.zspec_review)], dtype="string")
+    checked = c.zspec_review.eq("").to_numpy(bool)
+    valid[1] &= checked
+    valid[2] &= checked
     c["z"] = np.select(valid, values, default=np.nan)
     c["z_source"] = np.select(valid, ["transient", "host_zspec", "host_zphot"], default="missing")
+    c["z_err"] = np.select(valid[:2], [ze[c.sn.to_numpy(int)], c.zspec_err.to_numpy(float)], default=np.nan)
     return c
 
 
@@ -2006,11 +2342,9 @@ def alternatives(candidates, value=None, value_err=None, *, unseen, zero=0.0, be
     c = candidates if isinstance(candidates, pd.DataFrame) and {"sn", "slot", "kind", "p"} <= set(candidates) else candidate_table(candidates)
     if not (isinstance(unseen, str) and unseen == "mass" or unseen is None or np.shape(unseen) == (2,)):
         raise ValueError("unseen is 'mass', (value, error) or None")
-    n, K = int(c.sn.max()) + 1 if len(c) else 0, int(c.slot.max()) + 1 if len(c) else 1
-    i, k, hidden = c.sn.to_numpy(int), c.slot.to_numpy(int), c.kind.to_numpy() == "unseen"
-    if len(np.unique(i * K + k)) != len(c):
-        raise ValueError("two rows for one slot of a supernova")
-    p = floats(c.p)
+    least = _weights.probability(least, "least")
+    i, k, hidden, p = _weights.slots(c)
+    n, K = int(i.max()) + 1 if len(c) else 0, int(k.max()) + 1 if len(c) else 1
     v, e = (floats(c[q]) if q is not None else np.zeros(len(c)) for q in (value, value_err))
     if unseen is None:
         p = np.where(hidden, 0.0, p)
@@ -2025,7 +2359,9 @@ def alternatives(candidates, value=None, value_err=None, *, unseen, zero=0.0, be
         o[i, k] = a
         return o
     w = table(np.where(known & (p > 0), p, np.nan))
-    lost = ~(np.nansum(w, 1) >= least)
+    # A complete set can sum to just below one when the light shares are split across slots.
+    coverage = np.nansum(w, 1)
+    lost = (coverage <= 0.) | (coverage < least - 4 * np.spacing(least))
     w[lost] = np.nan
     if lost.any():
         named = np.isin(np.arange(n), i[c.kind.to_numpy() == "named"])
@@ -2054,6 +2390,10 @@ def image_gap(ra, dec, deep, other, z=np.nan, rules=NEARBY):
     catalogue is asked."""
     if deep is None or not len(deep):
         return False
+    if "unfitted_gaia" in deep:
+        deep = deep[~_unfitted(deep)]
+        if not len(deep):
+            return True
     if other is None or not len(other):
         sep = sky.separation(ra, dec, deep.ra.to_numpy(float), deep.dec.to_numpy(float))
         return bool(sep.min() > 15 and dlr_vote(ra, dec, deep, z, rules=rules)[0] is None)
@@ -2083,18 +2423,19 @@ def _source_z_weight(r, z, z_err, specz, rules):
     zs, src, flag = specz.at(r.ra, r.dec, r["type"], rules) if specz is not None else (np.nan, "", "none")
     if "sn_pedigree" in src:
         flag = "none"
-    if flag == "none" and np.isfinite(r.zspec) and r.zspec > 0:
+    if flag == "none" and 0 < known_z(r.zspec) < Z_MAX:
         zs, flag = r.zspec, "ok"
     if flag == "ok":
         return {"consistent": 1.0, "uncertain": rules.zw_phot_ok}.get(redshift_state(zs, z, z_err, rules), 0.0)
-    if np.isfinite(r.zphot_lo) and r.zphot_hi > 0:
+    if _photoz_interval(r.zphot_lo, r.zphot, r.zphot_hi, r.catalog == "LS"):
         return rules.zw_phot_ok if _zphot_allows(r.zphot_lo, r.zphot_hi, z, z_err, rules) else rules.zw_phot_no
     return rules.zw_unknown
 
 
 def isophote_vote(ra, dec, big, voter="SGA", reach=1.5):
-    """Vote from a catalogue of large galaxies with ellipses: columns ra, dec, a_arcsec, q, pa_deg.  Position only.
+    """Vote from a catalogue of large galaxies with columns ra, dec, a_arcsec and optional q, pa_deg.
 
+    Use a circle if the position angle is missing or the minor-to-major ratio is outside (0, 1].
     Essential below z of about .02, where image catalogues shred a galaxy into knots.
     """
     if big is None or not len(big):
@@ -2104,8 +2445,8 @@ def isophote_vote(ra, dec, big, voter="SGA", reach=1.5):
     if not len(big):
         return None
     dx, dy = sky.offsets(ra, dec, big.ra.to_numpy(float), big.dec.to_numpy(float))
-    q = np.where(big.q.to_numpy(float) > 0, big.q.to_numpy(float), 1.0)
-    pa = np.nan_to_num(big.pa_deg.to_numpy(float))
+    missing = np.full(len(big), np.nan)
+    q, pa = _catalogue_axes(big.get("q", missing), big.get("pa_deg", missing))
     x = sky.ellipse_radius(dx, dy, big.a_arcsec.to_numpy(float), q, np.radians(pa))
     x = np.where(np.isfinite(x), x, np.inf)
     i = int(np.argmin(x))
@@ -2118,6 +2459,7 @@ def isophote_vote(ra, dec, big, voter="SGA", reach=1.5):
 def redshift_vote(ra, dec, z, cat, voter="NEDLVS", max_kpc=30.0, spectroscopic=None, rules=RULES, z_err=np.nan):
     """Vote for the nearest entry within max_kpc at the transient's redshift (ra, dec, z, optional z_err): within .01, or 3 times the entry's own
     error, or for a photometric redshift of the transient (z_err above .02) 3 z_err.
+    An absent or invalid catalogue uncertainty (outside 0 < sigma_z <= 1) never widens the window.
 
     A positional vote can survive without a spectrum. Set spectroscopic=True only for
     unflagged catalogues containing exclusively spectra. Native flags take precedence.
@@ -2128,12 +2470,12 @@ def redshift_vote(ra, dec, z, cat, voter="NEDLVS", max_kpc=30.0, spectroscopic=N
     if cat is None or not len(cat) or not np.isfinite(z):
         return None
     err = pd.to_numeric(cat.z_err, errors="coerce").to_numpy(float, na_value=0.) if "z_err" in cat else np.zeros(len(cat))
-    err = np.where(np.isfinite(err), err, 0.)
-    s = sky.separation(ra, dec, cat.ra.to_numpy(float), cat.dec.to_numpy(float))
+    err = np.where((err > 0) & (err <= 1), err, 0.)
+    s = sky.separation(ra, dec, cat.ra.to_numpy(float, na_value=np.nan), cat.dec.to_numpy(float, na_value=np.nan))
     lim = min(max_kpc / COSMO.kpc_per_arcsec(max(z, 1e-3)), 3600.0)
     zs = pd.to_numeric(cat.z, errors="coerce").to_numpy(float, na_value=np.nan)
     e = _z_sigma(z_err)
-    ok = (zs > Z_MIN) & (np.abs(zs - z) <= np.maximum(3 * e if e > 0.02 else 0.01, 3 * err))
+    ok = _is_z(zs) & (np.abs(zs - z) <= np.maximum(3 * e if e > 0.02 else 0.01, 3 * err))
     if "zflag" in cat:
         flag = cat.zflag.astype("string").fillna("").str.upper().str.strip()
         ok = np.where(flag.str.startswith("SSN") | flag.str.endswith("?"), s <= rules.counterpart_arcsec, ok)

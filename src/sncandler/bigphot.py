@@ -78,6 +78,7 @@ import numpy as np
 import pandas as pd
 
 from . import frames, hostsed, query, sky
+from . import _astrometry
 from ._arrays import floats
 
 VIEWER = "https://www.legacysurvey.org/viewer/fits-cutout"
@@ -400,7 +401,8 @@ def distance(ra, dec, z=None, *, pgc=None, sources=("cf4", "z0mgs", "s4g"), matc
     lo, hi = float(cos.luminosity_mpc(max(z - ez, min(z, 1e-5)), zh)), float(cos.luminosity_mpc(z + ez, zh))
     if not (0 < lo <= d <= hi < np.inf):
         raise ValueError("flow distance or its uncertainty lies outside the cosmology grid")
-    return _dist(5 * np.log10(d) + 25, 2.5 * np.log10(hi / lo), f"Hubble flow at z_cmb = {z:.5f}, H0 {h0:g}, {sigma_v:g} km/s peculiar velocity", "hubble", "; ".join(notes))
+    out = _dist(5 * np.log10(d) + 25, 2.5 * np.log10(hi / lo), f"Hubble flow at z_cmb = {z:.5f}, H0 {h0:g}, {sigma_v:g} km/s peculiar velocity", "hubble", "; ".join(notes))
+    return dict(out, z_cmb=float(z), h0=float(h0))
 
 
 def _dist(mu, emu, source, kind, note):
@@ -410,7 +412,8 @@ def _dist(mu, emu, source, kind, note):
 
 def z_cmb_for_distance(d_l_mpc, z_hel):
     """The z_cmb at which hostsed.fit's cosmology (sky.COSMO) gives luminosity distance d_l_mpc with this z_hel:
-    (1 + z_hel) D_M(z_cmb) = D_L.  Use it to hand hostsed.fit a measured distance: fit(phot, z_hel, z_cmb_for_distance(D, z_hel))."""
+    (1 + z_hel) D_M(z_cmb) = D_L. This equivalent redshift need not be the measured one.
+    To fit at a measured distance use hostsed.fit(phot, z_hel, dl_mpc=D)."""
     if not (-1 < float(z_hel) < np.inf and 0 < float(d_l_mpc) <= (1 + float(z_hel)) * sky.COSMO._dm[-1]):
         raise ValueError("expected a positive luminosity distance in Mpc within the cosmology grid")
     dm = float(d_l_mpc) / (1 + float(z_hel))
@@ -423,8 +426,19 @@ def fit(phot, z_hel, dist=None, **kw):
     log M, log M formed, log SFR and log dust luminosity are widened in quadrature by 0.4 mu_err (dex, = 2 sigma(log10 D)): the
     percentiles, the intervals with systematics (<key>_p16_tot ...) and, with return_draws, the draws.  sSFR, ages and dust do not
     depend on the distance.  A mass whose 68 % interval passes 0.5 dex this way is graded 'weak'.  Adds dist_* keys, z_cmb_equiv
-    and the unwidened percentiles as <key>_nodist (for comparisons made at one common distance)."""
-    if z_hel is None or not np.isfinite(z_hel):
+    and the unwidened percentiles as <key>_nodist (for comparisons made at one common distance). A non-flow
+    distance also allows a nearby blueshift. In the draws dl_mpc includes the common distance uncertainty.
+    logm_nodist retains each draw at the nominal distance for hostsed.mass_at_distance.
+    For thresholds=(10.,), integrate the distance error analytically over the stellar mass
+    posterior. threshold_method="grid" integrates over fitted templates before sampling.
+    p_logm_above_nodist keeps the result at the nominal distance, and likewise
+    p_logm_above_sys_nodist for the optional Gaussian systematic sensitivity check.
+    With grid_quantiles=(.16, .5, .84), logm_grid_quantiles_nodist is the nominal
+    statistical result and logm_grid_quantiles includes the distance scatter by
+    convolution, including any shift of the median."""
+    from ._redshifts import Z_MAX, Z_MIN
+    z_hel = floats(z_hel).item()
+    if not Z_MIN < z_hel < Z_MAX:
         return hostsed.fit(phot, z_hel, **kw)           # normal no_redshift result, even with a known distance
     saved = (phot.host or {}).get("distance") if isinstance(phot, hostsed.Photometry) and dist is None else None
     if dist is None:
@@ -436,8 +450,21 @@ def fit(phot, z_hel, dist=None, **kw):
     s = 0.4 * float(dist["mu_err"])
     if not 0 <= s < np.inf:
         raise ValueError("distance mu_err must be finite and non-negative")
-    out = hostsed.fit(phot, z_hel, zc, **kw)
+    return_draws = kw.get("return_draws", False)
+    from . import _massgrid
+    cuts = hostsed._thresholds(kw.get("thresholds", ()))
+    if "thresholds" in kw:
+        kw["thresholds"] = cuts
+    integrated = _massgrid.request(kw.get("threshold_method", "draws"), cuts, kw.pop("grid_quantiles", ()))
+    if integrated is not None:
+        kw["threshold_method"] = integrated
+    if cuts:
+        kw["return_draws"] = True
+    out = (hostsed.fit(phot, z_hel, zc, **kw) if dist.get("kind") == "hubble"
+           else hostsed.fit(phot, z_hel, dl_mpc=dist["mpc"], **kw))
     res = out[0] if isinstance(out, tuple) else out
+    if dist.get("kind") == "hubble":
+        res.update(z_cmb=float(dist.get("z_cmb", np.nan)), distance_method="hubble", dl_mpc=float(dist["mpc"]))
     if saved and saved.get("kind") != "hubble":
         res["flags"].append(flag("unused_distance", "Using the flow distance. Pass dist=phot.host['distance'] to use the assembled distance.", "check"))
     keys = ("logm", "logm_formed", "log_sfr", "log_ldust")
@@ -451,13 +478,29 @@ def fit(phot, z_hel, dist=None, **kw):
                         res[q] = m + sg * np.hypot(res[q] - m, n * s)
     if res["grade"]["logm"] == "ok" and res["logm_p84"] - res["logm_p16"] > hostsed.WEAK_MASS_DEX:
         res["grade"]["logm"] = res["grade_logm"] = "weak"
-    if isinstance(out, tuple):
+    if integrated is not None and "logm_grid_quantiles" in res:
+        for key in ("logm_grid_quantiles", "logm_grid_ambiguous"):
+            res[key + "_nodist"] = res[key].copy()
+        if s:
+            res.update(integrated.quantiles(res, distance_sd=s))
+    if isinstance(out, tuple) and cuts:
+        for key in ("p_logm_above", "p_logm_above_sys"):
+            if key in res:
+                res[key + "_nodist"] = res[key]
+        if integrated is not None and integrated.thresholds:
+            if s:
+                res.update(integrated.evaluate(res, kw["thresholds"], distance_sd=s))
+        else:
+            hostsed._mass_probabilities(res, kw["thresholds"], [(1., out[1].logm)], distance_sd=s)
+    if isinstance(out, tuple) and return_draws:
         shift = np.random.default_rng(kw.get("seed", 0) + 1).normal(0.0, s, len(out[1]))        # one distance per draw
+        out[1]["dl_mpc"] = float(dist["mpc"]) * 10.**(0.5 * shift)
+        out[1]["logm_nodist"] = out[1]["logm"]
         for k in keys:
             if k in out[1]:
                 out[1][k] += shift
     res.update(z_cmb_equiv=zc, dist_mpc=dist["mpc"], dist_mu_err=dist["mu_err"], dist_source=dist["source"], dist_dex_in_mass=s)
-    return out
+    return out if return_draws else res
 
 
 # ------------------------------------------------------------------ images
@@ -512,11 +555,90 @@ GALEX_FOV = 0.55          # deg: usable radius of a tile (edges are bad)
 
 
 def _mast(service, params):
-    import json
-    req = json.dumps({"service": service, "params": params, "format": "json", "pagesize": 2000, "page": 1})
-    b = query.fetch("https://mast.stsci.edu/api/v0/invoke", {"request": req},
-                    lambda x: "" if b'"status"' in x[:400] and b"COMPLETE" in x[:3000] else "MAST not complete: " + x[:150].decode("utf-8", "replace"), suffix="json", timeout=90)
-    return json.loads(b).get("data", [])
+    if service == "Mast.Caom.Products":
+        return query._mast_rows(service, params, ["productFilename"], "dataURI", timeout=90, distinct_records=True)
+    return query._mast_rows(service, params, ["s_ra", "s_dec", "t_exptime"], "obsid", timeout=90)
+
+
+def _galex_products(products, band):
+    """Require one counts/response pair with the same band, filename stem and pipeline path."""
+    tag = {"FUV": "-fd-", "NUV": "-nd-"}[band]
+    groups = {}
+    for row in products:
+        name, uri = row["productFilename"], row["dataURI"]
+        if not isinstance(name, str) or not isinstance(uri, str) or "/01-main/" not in uri or not uri.endswith("/" + name):
+            continue
+        for kind in ("cnt", "rrhr"):
+            suffix = tag + kind + ".fits.gz"
+            if name.endswith(suffix):
+                groups.setdefault(uri[:-len(suffix)], {})[kind] = uri
+    complete = [group for group in groups.values() if len(group) == 2]
+    return complete[0] if len(complete) == 1 else None
+
+
+def _galex_image(uri):
+    """Decode once, also on cache hits. Only a complete two-dimensional FITS image can enter the cache."""
+    import gzip
+    import warnings
+    import zlib
+
+    from astropy.io import fits
+    from astropy.utils.exceptions import AstropyUserWarning
+
+    decoded = None
+
+    def check(body):
+        nonlocal decoded
+        try:
+            if body[:2] == b"\x1f\x8b":
+                body = gzip.decompress(body)
+            if not body.startswith(b"SIMPLE") or len(body) % 2880:
+                return "invalid GALEX FITS block"
+            with warnings.catch_warnings():
+                warnings.filterwarnings("error", "File may have been truncated", AstropyUserWarning)
+                with fits.open(io.BytesIO(body), memmap=False) as f:
+                    h = f[0]
+                    if len(h.shape) != 2 or min(h.shape) <= 0:
+                        return "missing GALEX image"
+                    info = h.fileinfo()
+                    if info["datLoc"] + info["datSpan"] > len(body):
+                        return "short GALEX image"
+                    decoded = (np.array(h.data, copy=True), h.header.copy())
+        except (OSError, EOFError, ValueError, TypeError, IndexError, KeyError, OverflowError,
+                AstropyUserWarning, fits.verify.VerifyError, zlib.error) as e:
+            return f"invalid GALEX FITS: {e}"
+        return ""
+
+    body = query.fetch("https://mast.stsci.edu/api/v0.1/Download/file", {"uri": uri}, check,
+                       suffix="fits.gz", timeout=600)
+    if decoded is None:  # A custom fetch implementation may return bytes directly.
+        err = check(body)
+        if err:
+            raise query.SourceDown(err)
+    return decoded
+
+
+def _galex_grid(cnt, hdr, response, other):
+    """Do not divide arrays if their pixel centres refer to different parts of the sky."""
+    from .imphot import _wcs
+    if cnt.ndim != 2 or cnt.shape != response.shape or not cnt.size:
+        raise query.SourceDown("GALEX count and response grid dimensions differ")
+    try:
+        w, r = _wcs(hdr), _wcs(other)
+        if any(not a.has_celestial or a.wcs.lng != 0 or a.wcs.lat != 1 or a.has_distortion for a in (w, r)):
+            raise ValueError("need standard RA, Dec axes without additional distortion")
+        h, width = cnt.shape
+        x, y = np.meshgrid(np.linspace(0., width - 1., 3), np.linspace(0., h - 1., 3))
+        u, v = r.world_to_pixel_values(*w.pixel_to_world_values(x, y))
+        offset = np.hypot(u - x, v - y)
+        scales = np.linalg.norm(w.pixel_scale_matrix, axis=0) * 3600.
+        if (not np.isfinite(offset).all() or offset.max() > .001 or not np.isfinite(scales).all()
+                or scales.min() <= 0. or not np.isclose(scales[0], scales[1], rtol=1.e-5, atol=0.)
+                or abs(np.dot(*w.pixel_scale_matrix.T)) * 3600.**2 > 1.e-5 * scales.prod()):
+            raise ValueError("need registered square pixels")
+        return w, float(scales[1])
+    except (ValueError, TypeError, ArithmeticError, RuntimeError) as e:
+        raise query.SourceDown(f"invalid GALEX image grid: {e}") from e
 
 
 def galex_tile(ra, dec, band, half_width, pixscale):
@@ -525,40 +647,31 @@ def galex_tile(ra, dec, band, half_width, pixscale):
     Why: the pipeline's -intbgsub images (the viewer's galex layer) carry a background map that absorbs the diffuse light of
     big galaxies (M101 NUV: 0.5 mag lost; the map under the galaxy was 15 x the sky).  Returns dict like cutout() (image in
     counts/s per output pixel; 0 = outside the usable field), plus tile, exptime, coverage; None if no tile has the band."""
-    from astropy.io import fits
     obs = _mast("Mast.Caom.Filtered.Position", {"columns": "obsid,obs_id,target_name,project,filters,t_exptime,s_ra,s_dec",
                                                   "filters": [{"paramName": "obs_collection", "values": ["GALEX"]}, {"paramName": "filters", "values": [band]}],
                                                   "position": f"{ra:.6f}, {dec:.6f}, {GALEX_FOV:.3f}"})
     if not obs:
         return None
     t = pd.DataFrame(obs)
+    for key in ("s_ra", "s_dec", "t_exptime"):
+        t[key] = pd.to_numeric(t[key], errors="coerce").astype(float)
+    t = t[t.s_ra.between(0., 360., inclusive="left") & t.s_dec.abs().le(90.)
+          & np.isfinite(t.t_exptime) & t.t_exptime.gt(0.)].copy()
     t["sep_deg"] = sky.separation(ra, dec, t.s_ra.to_numpy(float), t.s_dec.to_numpy(float)) / 3600.0
     hw_deg = half_width / 3600.0
     t["cover"] = np.clip((GALEX_FOV - t.sep_deg) / hw_deg, 0, 1)
     t = t[t.cover > 0.5].sort_values(["cover", "t_exptime"], ascending=False)
-    t = t[t.cover >= t.cover.max() - 1e-6].sort_values("t_exptime", ascending=False)
-    if not len(t):
+    # A grism exposure or an incomplete product set cannot provide a direct image.
+    for skipped, r in enumerate(t.itertuples()):
+        uri = _galex_products(_mast("Mast.Caom.Products", {"obsid": str(r.obsid)}), band)
+        if uri:
+            break
+    else:
         return None
-    r = t.iloc[0]
-    prods = _mast("Mast.Caom.Products", {"obsid": str(r.obsid)})
-    tag = {"FUV": "-fd-", "NUV": "-nd-"}[band]
-    uri = {k: next((x["dataURI"] for x in prods if "01-main" in x["dataURI"] and x["productFilename"].endswith(tag + k + ".fits.gz")), None) for k in ("cnt", "rrhr")}
-    if not all(uri.values()):
-        return None
-    arr = {}
-    for k, u in uri.items():
-        b = query.fetch("https://mast.stsci.edu/api/v0.1/Download/file", {"uri": u}, lambda x: "" if x[:2] == b"\x1f\x8b" or x[:6] == b"SIMPLE" else "not a FITS file",
-                        suffix="fits.gz", timeout=600)
-        if b[:2] == b"\x1f\x8b":
-            import gzip
-            b = gzip.decompress(b)
-        with fits.open(io.BytesIO(b)) as h:
-            arr[k] = (h[0].data.astype(np.float64), h[0].header)
-    cnt, hdr = arr["cnt"]
-    rr = arr["rrhr"][0]
+    cnt, hdr = _galex_image(uri["cnt"])
+    rr, rrhdr = _galex_image(uri["rrhr"])
     from .imphot import _wcs
-    w = _wcs(hdr)
-    tps = abs(float(hdr.get("CDELT2", 1.5 / 3600))) * 3600
+    w, tps = _galex_grid(cnt, hdr, rr, rrhdr)
     f = max(1, int(round(pixscale / tps)))
     x0, y0 = (float(v) for v in w.world_to_pixel_values(ra, dec))
     n = int(np.ceil(half_width / tps / f)) * f
@@ -571,7 +684,9 @@ def galex_tile(ra, dec, band, half_width, pixscale):
     rbig[ys.start - ya:ys.stop - ya, xs.start - xa:xs.stop - xa] = rr[ys, xs]
     yy, xx = np.mgrid[0:2 * n, 0:2 * n]
     cx, cy = (W - 1) / 2, (H - 1) / 2
-    usable = (np.hypot(xx + xa - cx, yy + ya - cy) * tps / 3600 < GALEX_FOV) & (rbig > 0.05 * np.nanmax(rr))
+    usable = np.isfinite(big) & (big >= 0.) & np.isfinite(rbig) & (rbig > 0.)
+    usable &= np.hypot(xx + xa - cx, yy + ya - cy) * tps / 3600 < GALEX_FOV
+    usable &= rbig > 0.05 * np.max(rr, initial=0., where=np.isfinite(rr))
     with np.errstate(divide="ignore", invalid="ignore"):
         inten = np.where(usable, big / np.where(rbig > 0, rbig, 1.0), 0.0)
     m = 2 * n // f
@@ -580,21 +695,28 @@ def galex_tile(ra, dec, band, half_width, pixscale):
     h2 = hdr.copy()
     for ax, start in ((1, xa), (2, ya)):            # binned grid: new FITS pixel P <-> old 0-based centre start + f (P - 1) + (f - 1) / 2
         h2[f"CRPIX{ax}"] = (float(hdr[f"CRPIX{ax}"]) - 1 - start - (f - 1) / 2) / f + 1
-        h2[f"CDELT{ax}"] = float(hdr[f"CDELT{ax}"]) * f
+        if w.wcs.has_cd():
+            for j in (1, 2):
+                h2[f"CD{ax}_{j}"] = float(w.wcs.cd[ax - 1, j - 1]) * f
+        else:
+            h2[f"CDELT{ax}"] = float(w.wcs.cdelt[ax - 1]) * f
     h2["NAXIS1"] = h2["NAXIS2"] = m
     wsl = _wcs(h2)
     return dict(image=np.where(good, img, 0.0)[None], cov=good, bands=[{"FUV": "f", "NUV": "n"}[band]], wcs=wsl, pixscale=tps * f, layer="galex-tile",
-                tile=str(r.target_name), exptime=float(r.t_exptime), coverage=float(r.cover))
+                tile=str(getattr(r, "target_name", "") or ""), exptime=float(r.t_exptime), coverage=float(r.cover),
+                obsid=str(r.obsid), skipped_observations=skipped)
 
 
 def gaia_stars(ra, dec, radius, gmax=19.0):
-    """Gaia DR3 sources (ra, dec, g, plx_snr, pm_snr) within radius arcsec, G < gmax: ESA archive, else VizieR."""
+    """Gaia DR3 sources within radius arcsec, G < gmax. plx_snr is signed. pm_snr is a magnitude."""
     def esa():
         q = (f"SELECT ra, dec, phot_g_mean_mag, parallax_over_error, pmra, pmra_error, pmdec, pmdec_error FROM gaiadr3.gaia_source WHERE "
              f"1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {query._ra(ra)}, {dec:.6f}, {radius / 3600:.6f})) AND phot_g_mean_mag < {gmax:g}")
         t = query.tap("https://gea.esac.esa.int/tap-server/tap/sync", q, "ra", timeout=120)
-        return pd.DataFrame({"ra": t.ra, "dec": t.dec, "g": t.phot_g_mean_mag, "plx_snr": t.parallax_over_error.abs(),
-                             "pm_snr": np.hypot(t.pmra / t.pmra_error, t.pmdec / t.pmdec_error)})
+        x = _astrometry.significance(t.pmra, t.pmra_error)
+        y = _astrometry.significance(t.pmdec, t.pmdec_error)
+        return pd.DataFrame({"ra": t.ra, "dec": t.dec, "g": t.phot_g_mean_mag, "plx_snr": _astrometry.finite(t.parallax_over_error),
+                             "pm_snr": _astrometry.motion(x, y)})
 
     def viz():
         t = query.gaia(ra, dec, radius)

@@ -3,7 +3,6 @@ import json
 import os
 import sys
 import tempfile
-import time
 import unittest
 from multiprocessing import get_context
 from pathlib import Path
@@ -105,10 +104,12 @@ class Cards(unittest.TestCase):
         self.assertAlmostEqual(seen["salt"][2], 0.2 / 3.92)
         self.assertEqual((d.get("host_logm_pz"), d.get("host_p_logm_above_10_pz"), seen["same"]), (9.9, 0.4, True))
         self.assertAlmostEqual(d.err("host_logm_pz"), 0.3)
+        self.assertNotIn("host_logm_pz_photometry_hash", d.values)
+        self.assertTrue(any("input digest" in note for note in d.notes))
         self.assertEqual(d.get("host_log_sfr_pz_rejected"), 0.1)                       # a grade 'bad' keeps the number out of its own key
         q, w = seen["q"], seen["w"]
-        self.assertEqual(q[np.argmax(w)], 0.30)
-        np.testing.assert_allclose(np.interp([0.22, 0.42], q, w), np.exp(-0.5 * 1.96 ** 2), rtol=0.1)      # the 95 % limits
+        # The catalogue reports a median, so the two sides have equal probability even with unequal widths.
+        np.testing.assert_allclose([w[q < edge].sum() for edge in (.22, .30, .42)], [.025, .50, .975], atol=.0003)
         for lang in ("en", "zh"):
             self.assertIn("0.33", d.card(lang))
         json.dumps(d.as_dict())
@@ -192,9 +193,17 @@ class CandidateMasses(unittest.TestCase):
 def _claim(folder, n, out):
     os.environ["SNCANDLER_CACHE"] = folder
     from sncandler import query
+    clock = query._shared_clock
+
+    def noted(host, change):                 # the moment of the claim, inside the lock: a clock read after the return is late by as long as a busy machine likes
+        def claim(t):
+            free = change(t)
+            out.put(free - 0.15)
+            return free
+        clock(host, claim)
+    query._shared_clock = noted
     for _ in range(n):
         query.shared_wait("SYNTHETIC.host", 0.15)
-        out.put(time.time())
 
 
 class SeveralProcesses(unittest.TestCase):
@@ -206,19 +215,30 @@ class SeveralProcesses(unittest.TestCase):
             [p.start() for p in ps]
             t = sorted(q.get(timeout=60) for _ in range(12))
             [p.join() for p in ps]
-        self.assertGreater(min(np.diff(t)), 0.10)                                       # never closer than one process alone would come
+        self.assertGreater(min(np.diff(t)), 0.149)                                      # never closer than one process alone would come; the file holds milliseconds
 
     def test_a_rate_limit_stops_everybody(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"SNCANDLER_CACHE": folder}):
-            Q.shared_until("SYNTHETIC.host", time.time() + 0.4)
-            Q.shared_until("SYNTHETIC.host", time.time() + 0.1)                            # an earlier time does not shorten it
-            t0 = time.time()
-            Q.shared_wait("SYNTHETIC.host")
-            self.assertGreater(time.time() - t0, 0.3)
-            (Path(folder) / "SYNTHETIC.host" / ".next_call").write_text("9e12")             # a broken clock is ignored
-            t0 = time.time()
-            Q.shared_wait("SYNTHETIC.host")
-            self.assertLess(time.time() - t0, 0.3)
+            # File I/O can consume most of a short real timeout. Check the absolute
+            # deadline even when the second caller arrives after a slow first write.
+            with mock.patch.object(Q, "time") as clock:
+                def advance(delay):
+                    clock.time.return_value += delay
+                clock.time.return_value = 100.
+                clock.sleep.side_effect = advance
+                Q.shared_until("SYNTHETIC.host", 100.4)
+                clock.time.return_value = 100.17
+                Q.shared_until("SYNTHETIC.host", 100.27)
+                Q.shared_wait("SYNTHETIC.host")
+                self.assertAlmostEqual(clock.sleep.call_args[0][0], .23)
+                self.assertAlmostEqual(clock.time(), 100.4)
+                record = Path(folder) / "SYNTHETIC.host" / ".next_call"
+                self.assertAlmostEqual(float(record.read_text()), 101.4)
+                record.write_text("9e12")  # a broken clock is ignored
+                Q.shared_wait("SYNTHETIC.host")
+                self.assertEqual(clock.sleep.call_count, 2)
+                clock.sleep.assert_called_with(0.)
+                self.assertAlmostEqual(float(record.read_text()), 101.4)
 
     def test_a_list_with_workers_equals_one_without(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"SNCANDLER_CACHE": folder + "/cache"}):

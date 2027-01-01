@@ -271,7 +271,11 @@ class CloseOut(_Project):
             self.assertRaises(SystemExit, run, "clear", "exp/lane_one"); self.assertTrue((self.root / "exp/lane_one/a.txt").exists())   # clear never walks up
             (self.root / "exp/lane_one/a.txt").unlink(); run("restore", "exp/lane_one"); self.assertTrue((self.root / "exp/lane_one/a.txt").exists())
             os.chdir(Path(self.t.name) / "away")                        # elsewhere: reading falls back to the package's project, restoring does not
-            with mock.patch.object(cli, "__file__", str(self.root / "packages/cli.py")):
+            # TMPDIR may itself live below a real archive. Limit discovery to our synthetic project.
+            archives = cli._archives
+            def lookup(d):
+                return archives(d) if Path(d).is_relative_to(self.root.resolve()) else []
+            with mock.patch.object(cli, "__file__", str(self.root / "packages/cli.py")), mock.patch.object(cli, "_archives", lookup):
                 o, e = run("find", "b.bin"); self.assertIn("lane_one", o); self.assertIn("no archive here", e)
                 self.assertRaises(SystemExit, run, "restore", "exp/lane_one")
         finally: os.chdir(was)
@@ -443,6 +447,39 @@ if __name__ == "__main__":
         env = {**os.environ, "PYTHONPATH": str(Path(C.__file__).resolve().parents[1]), "LC_ALL": "en_US.ISO8859-1", "PYTHONUTF8": "0"}
         r = subprocess.run([sys.executable, "-c", "import sys; from sncandler import closeout as C; C.pack(*sys.argv[1:4])", str(self.root), "exp/lane_one", str(self.out)], capture_output=True, text=True, timeout=60, env=env)
         self.assertEqual(r.returncode, 0, r.stderr[-500:]); self.assertEqual(C.find("b.bin", self.out), [("exp/lane_one", "sub/空 b.bin")])
+
+    @unittest.skipUnless(os.name == "posix", "Unix file names are byte strings")
+    def test_restore_from_a_different_locale(self):
+        import subprocess
+        src = self.root / "exp/lane_one"
+        (src / "café").mkdir()
+        os.symlink("sub/空 b.bin", src / "unicode-link")
+        original = (src / "unicode-link").read_bytes()
+        C.pack(self.root, "exp/lane_one", self.out, threads=0)
+        env = {**os.environ, "PYTHONPATH": str(Path(C.__file__).resolve().parents[1]),
+               "LC_ALL": "en_US.ISO8859-1", "PYTHONUTF8": "0"}
+        program = """import sys
+from sncandler import closeout as C
+root, out = sys.argv[1:]
+assert C.clear(root, "exp/lane_one", out) == []
+assert C.restore("exp/lane_one", out, root) == (6, [])
+"""
+        r = subprocess.run([sys.executable, "-c", program, str(self.root), str(self.out)],
+                           capture_output=True, timeout=60, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        self.assertEqual(os.readlink(src / "unicode-link"), "sub/空 b.bin")
+        self.assertEqual((src / "unicode-link").read_bytes(), original)
+        self.assertIn("café", os.listdir(src))
+
+    @unittest.skipUnless(os.name == "posix", "Unix file names are byte strings")
+    def test_file_name_bytes_round_trip(self):
+        from unittest.mock import patch
+        # ISO-8859-1 is not installed on every test machine. Exercise its filesystem mapping here too.
+        with patch("os.fsencode", lambda s: s.encode("latin1")), patch("os.fsdecode", lambda b: b.decode("latin1")):
+            for raw in ("sub/空.txt".encode(), b"sub/\xff.txt"):
+                stored = C._archive_text(os.fsdecode(raw))
+                self.assertEqual(stored, raw.decode("utf-8", "surrogateescape"))
+                self.assertEqual(os.fsencode(C._disk_text(stored)), raw)
 
 
 if __name__ == "__main__": unittest.main()

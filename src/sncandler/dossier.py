@@ -50,7 +50,7 @@ import numpy as np
 import pandas as pd
 
 from . import frames, query, sky
-from ._redshifts import Z_MIN, host_spec_mask
+from ._redshifts import Z_MIN, host_spec_mask, spectrum_columns, spectrum_review
 from .query import SourceDown
 
 POSITION_NOTICE = ("note: the position is sent to public archives (CDS, TNS, WISeREP, ALeRCE, IRSA, Legacy Surveys, SDSS, NOIRLab, MAST, VizieR, NED); "
@@ -192,8 +192,8 @@ class Dossier:
             return
         num = isinstance(value, (float, np.floating)) and not isinstance(value, bool)
         v, e = value, err
-        # Keep inputs to fits, distances and phase calculations at full precision until the card is printed.
-        if num and key not in ("z", "z_cmb", "host_zspec", "ebv_sfd", "ebv_sf11") and not key.startswith("salt_"):
+        # Format these only on the card. Rounding log M or P(host) in a saved row can move it across a cut.
+        if num and key not in ("z", "z_cmb", "z_phot", "ra", "dec", "ebv_sfd", "ebv_sf11") and not key.startswith(("salt_", "host_", "sn_")):
             if _f(err) is not None:
                 v, e = round_err(value, err)
             elif unit not in ("deg", "MJD"):
@@ -685,7 +685,8 @@ def choose_redshift(sn, host=None, user=None):
         return given, dis
     h = dict(host or {})
     h.update(zspec=_zvalue(h.get("zspec")), zspec_err=_zerr(h.get("zspec_err")))
-    usable = h.get("klass") == "firm" and h["zspec"] is not None and "sn_" not in str(h.get("src", ""))
+    review = spectrum_review(h["zspec"], h.get("src"), h.get("state"), h.get("zspec_review"))
+    usable = h.get("klass") == "firm" and h["zspec"] is not None and not review and "sn_" not in str(h.get("src", ""))
     glade = str(h.get("src", "")).startswith(CATALOGUE_Z)
     if usable and glade and sn:
         usable = False           # GLADE+ is a compilation; nearby, its zhelio can be flow-corrected (M101: 0.00156 against 0.00080 measured)
@@ -1037,16 +1038,34 @@ def _independent_spectra(t, direct):
     return t[keep]
 
 
+def _record_spectrum_review(d, hd):
+    """Do not equate a firm position with a usable source of redshift."""
+    review = spectrum_review(hd["zspec"], hd.get("src"), hd.get("state"), hd.get("zspec_review"))
+    hd["zspec_review"] = review
+    old = d.values.pop("host_zspec_review", {}).get("note")
+    if old and old in d.notes:
+        d.notes.remove(old)
+    if not review:
+        return
+    message = ("Very low 6dFGS redshift. Check the spectrum and distance independently before use."
+               if review == "nearby_6df" else f"Check the host spectrum before use ({review}).")
+    d.put("host_zspec_review", review, source=hd.get("src", ""), note=message)
+    if message not in d.notes:
+        d.notes.append(message)
+
+
 def _host(d, ra, dec, z, z_err, pos_err, refresh):
+    opts = {k: d.input[k] for k in ("ls_layer", "southern_spectra") if d.input.get(k)}
     try:
         r, bad, T = query.find_host(ra, dec, z if _f(z) is not None else np.nan, z_err if _f(z_err) is not None else np.nan,
-                                    refresh=refresh)
+                                    refresh=refresh, **opts)
     except Exception as e:          # a bug or an unwrapped network error must not stop the dossier
         d.ask("host", "find_host", FAILED, f"{type(e).__name__}: {e}")
         return None
-    services_checked = ("ls", "ps1", "sga", "sdss", "desi", "ned", "glade", "leda", "gaia", "nsc", "xsc")
+    services_checked = ("ls", "ps1", "sga", "sdss", "desi", "sixdf", "twodf", "ned", "glade", "leda", "gaia", "nsc", "xsc")
     for k in services_checked:
         name = {"ls": "Legacy Surveys", "ps1": "Pan-STARRS1", "sga": "Siena Galaxy Atlas", "sdss": "SDSS spectra", "desi": "DESI DR1 spectra",
+                "sixdf": "6dFGS spectra", "twodf": "2dFGRS spectra",
                 "ned": "NED", "glade": "GLADE+", "leda": "HyperLEDA (galaxy sizes)", "gaia": "Gaia DR3 (stars)",
                 "nsc": "NOIRLab Source Catalog DR2", "xsc": "2MASS extended sources"}[k]
         if k in bad:
@@ -1068,6 +1087,8 @@ def _host(d, ra, dec, z, z_err, pos_err, refresh):
         return None
     h = r.host
     ph = _f(getattr(r, "p_host", None))
+    if h.catalog in ("PS1", "LS") and isinstance(getattr(h, "source_id", None), (int, np.integer)):
+        d.put(f"host_requested_{h.catalog.lower()}_id", str(h.source_id), source="find_host", note="profile selected by the host search")
     d.put("host_class", r.klass, source="find_host", note=(f"p_host {ph:.2f}, " if ph is not None else "") + f"score {r.score:g}/10")
     if ph is not None:
         d.put("host_p_host", ph, None, "", "find_host", "probability that the named galaxy is the host (calibrated on planted positions; firm >= 0.95)")
@@ -1086,7 +1107,10 @@ def _host(d, ra, dec, z, z_err, pos_err, refresh):
     d.put("host_d_dlr_catalogue", r.d_dlr, None, "", "find_host", "catalogue ellipse; see sn_d_dlr for the error")
     if _f(r.x_d25) is not None:
         d.put("host_x_d25", r.x_d25, None, "", "find_host", "distance in units of the galaxy's isophotal radius D25 / 2 (HyperLEDA)")
-    if (fr := _f(getattr(h, "flux_r", None))) is not None and fr > 0:
+    if getattr(h, "r_proxy", ""):
+        d.put("host_r_proxy", h.r_proxy, source="find_host",
+              note="bands used to estimate missing r for the image vote only. No measured r for a magnitude-based chance estimate.")
+    elif (fr := _f(getattr(h, "flux_r", None))) is not None and fr > 0:
         rm = 22.5 - 2.5 * math.log10(fr)
         d.put("host_p_chance", bloom_chance(r.sep_arcsec, getattr(h, "r_half", None), rm), None, "", "dossier.bloom_chance",
               f"chance alignment with a galaxy this bright (r {rm:.1f}), Bloom+02 with the mean sky counts")
@@ -1098,33 +1122,31 @@ def _host(d, ra, dec, z, z_err, pos_err, refresh):
         d.put("host_runner_up", dict(name=u.name or None, ra=round(float(u.ra), 6), dec=round(float(u.dec), 6), named_by=sorted(set(u.voters)),
                                          light_share=round(s, 2) if (s := _f(r.runner_up_light_share)) is not None else None,
                                          zspec=round(zs, 5) if (zs := _f(u.zspec)) is not None else None), source="find_host")
-    zerr = None
+    # Match once, with exactly the spectrum selection and aperture that supplied the redshift.
+    zerr = _zerr(getattr(h, "zspec_err", None))
     if _f(h.zspec) is not None:
-        key = {"DESI": "desi", "SDSS": "sdss", "GLADE": "glade", "NED": "ned"}.get(str(h.zspec_src).split(":")[0])
-        t = T.get(key) if key else None
-        if t is not None and len(t) and "z_err" in t:
-            from .hosts import RULES
-            t = _independent_spectra(t, key in ("desi", "sdss"))
-            s = sky.separation(h.ra, h.dec, t.ra.to_numpy(float), t.dec.to_numpy(float))
-            t = t[s <= RULES.spec_arcsec]
-            # SpecZ.at can return a median. No individual quoted error belongs to that estimate.
-            if len(t) == 1 and _f(t.z.iloc[0]) == h.zspec:
-                zerr = _zerr(t.z_err.iloc[0])
         d.put("host_zspec", h.zspec, zerr, "", f"{h.zspec_src}", f"heliocentric; against the supernova's: {h.zspec_state}")
-    return dict(decision=r, tables=T, klass=r.klass, zspec=_f(h.zspec), zspec_err=zerr, state=h.zspec_state, src=h.zspec_src)
+    hd = dict(decision=r, tables=T, klass=r.klass, zspec=_f(h.zspec), zspec_err=zerr, state=h.zspec_state, src=h.zspec_src,
+              zspec_review=getattr(h, "zspec_review", ""))
+    _record_spectrum_review(d, hd)
+    return hd
 
 
 def _host_centre_z(d, hd, z_sn, z_sn_err, refresh=False):
-    """A firm host with no matched spectrum: look at its own centre (SDSS, DESI DR1, GLADE+).  The spectra search of find_host
+    """Check the galaxy centre in direct surveys, then GLADE+ if needed. The spectra search of find_host
     is centred on the supernova, so a big galaxy whose centre lies outside it (M101 for SN 2011fe) otherwise has no redshift."""
     from .hosts import RULES, redshift_state
     h = hd["decision"].host
     glade = str(hd.get("src", "")).startswith(CATALOGUE_Z)
-    if hd["klass"] != "firm" or (_f(hd["zspec"]) is not None and not glade):
+    site = "sn_pedigree" in str(hd.get("src", ""))
+    if hd["klass"] != "firm" or (_f(hd["zspec"]) is not None and not (glade or site)):
         return
     matches = []
     leads = getattr(hd["decision"], "nearby_spectra", [])
-    for name, f in (("DESI DR1", query.desi_redshifts), ("SDSS", query.sdss_redshifts), ("GLADE+", query.vizier_redshifts)):
+    sources = [("DESI DR1", query.desi_redshifts), ("SDSS", query.sdss_redshifts)]
+    if d.input.get("southern_spectra"):
+        sources.extend([("2dFGRS", query.twodf_redshifts), ("6dFGS", query.sixdf_redshifts)])
+    for name, f in [*sources, ("GLADE+", query.vizier_redshifts)]:
         # Only use a compilation as fallback. Never let it mask a direct spectrum.
         if name == "GLADE+" and (glade or matches):
             continue
@@ -1135,7 +1157,10 @@ def _host_centre_z(d, hd, z_sn, z_sn_err, refresh=False):
         except SourceDown as e:
             d.ask("host", svc, FAILED, e)
             continue
-        t = _independent_spectra(t, name in ("SDSS", "DESI DR1"))
+        direct = name in ("SDSS", "DESI DR1")
+        if direct:
+            t = spectrum_columns(t.assign(src=name.split()[0]))
+        t = _independent_spectra(t, direct)
         if len(t):
             t = t.assign(z=pd.to_numeric(t.z), sep=pd.to_numeric(t.sep)).sort_values("sep")
         if not len(t):
@@ -1160,12 +1185,16 @@ def _host_centre_z(d, hd, z_sn, z_sn_err, refresh=False):
     if glade and _f(hd["zspec"]) is not None:
         d.put("host_zspec_catalogue", hd["zspec"], hd.get("zspec_err"), "", f"{hd.get('src')} (find_host)", "compilation value")
         conflict |= abs(z - hd["zspec"]) > RULES.spec_tol_min
+    if site and _f(hd["zspec"]) is not None:
+        d.put("host_zspec_site", hd["zspec"], hd.get("zspec_err"), "", hd.get("src"), "transient-related, retained for inspection")
     if conflict:
         state, z, ze = "ambiguous", None, None
         name = "conflicting spectra"
         svc = "host centre"
     h.zspec, h.zspec_src, h.zspec_state = z if z is not None else np.nan, f"{name}, host centre", state
-    hd.update(zspec=z, zspec_err=ze, state=state, src=f"{name}, host centre")
+    h.zspec_err = ze if ze is not None else np.nan
+    hd.update(zspec=z, zspec_err=ze, state=state, src=f"{name}, host centre", zspec_review="")
+    _record_spectrum_review(d, hd)
     if state in ("ambiguous", "inconsistent"):
         decision = hd["decision"]
         d.notes.append(f"{svc}: {state} redshift, review required")
@@ -1186,32 +1215,62 @@ def _host_centre_z(d, hd, z_sn, z_sn_err, refresh=False):
 def _photo_z(d, hd, refresh=False):
     """build(photo_z=True), and no redshift was found: the photometric redshift of a firm host, under z_phot, as (value, lower and upper 95 % limit)
     or None.  It is never copied to z: what is computed with it has keys of its own (salt_pz_*, host_*_pz)."""
+    from . import _astrometry, hostcard, hostsed
+    from ._redshifts import Z_MAX
     h, svc = hd["decision"].host, "photometric redshift"
     if hd["klass"] not in ("firm", "given"):
         d.ask("host", svc, NOT_ASKED, f"the host is {hd['klass']}: only that of a firm host is used")
         return None
     lo, mid, hi, src = *(_f(getattr(h, k, None)) for k in ("zphot_lo", "zphot", "zphot_hi")), h.catalog
+    profile = None
+    if h.catalog == "PS1" or getattr(h, "ps1_id", None) is not None:
+        d.ask("host", svc, NOT_ASKED, "no matched photometric redshift for this PS1 primary")
+        return None
+    if h.catalog == "EUCLID":
+        d.ask("host", svc, NOT_ASKED, "Euclid shortest intervals cannot supply equal-tail quantiles. Use the matched phz_pdf with hostsed.fit_pz.")
+        return None
     if hd["klass"] == "given":               # no host search brought the rows
         try:
             with query._refreshing(refresh):
-                t = query.legacy_surveys(h.ra, h.dec, 5.0, photo_z=True)
+                layer = query._legacy_layer(d.input.get("ls_layer"), getattr(h, "ls_id", None))
+                t = query._legacy_field(h.ra, h.dec, 5.0, layer, photo_z=True)
         except SourceDown as e:
             d.ask("host", svc, FAILED, e)
             return None
         if t.attrs.get("down"):
             d.ask("host", svc, FAILED, t.attrs["down"][0])
             return None
-        r = t[(t.sep <= 1.5) & (t["type"].astype(str).str.strip() != "DUP")].head(1) if len(t) and "z_phot_median" in t else t.head(0)
-        lo, mid, hi, src = *(_f(r[k].iloc[0]) if len(r) else None for k in ("z_phot_l95", "z_phot_median", "z_phot_u95")), "LS"
-    if None in (lo, mid, hi) or not (0 < mid and max(lo, 0) < hi and lo <= mid <= hi):
+        r = t[(t.sep <= 1.5) & (t["type"].astype(str).str.strip() != "DUP")] if len(t) and "z_phot_median" in t else t.head(0)
+        if getattr(h, "ls_id", None) is not None:
+            r = hostsed._pinned(r, h.ls_id)
+        else:
+            r = r.head(1)
+        profile = r.iloc[0] if len(r) and not _astrometry.unfitted_gaia(r)[0] else None
+        lo, mid, hi, src = *(_f(profile.get(k)) if profile is not None else None for k in ("z_phot_l95", "z_phot_median", "z_phot_u95")), "LS"
+    elif h.catalog == "LS" and hd.get("tables", {}).get("ls") is not None:
+        profile = hostcard._tractor_row(hd)
+    if None in (lo, mid, hi) or not (-1 < lo and max(lo, 0) < mid < hi < Z_MAX):
         d.ask("host", svc, NONE, f"{src} has none for the host")
         return None
+    if profile is not None:
+        try:
+            identity = hostsed._exact_ls_id(profile.get("ls_id"))
+        except ValueError:
+            identity = None
+        if identity is not None:
+            d.put("z_phot_ls_id", str(identity), source=src, note="Legacy Surveys profile with the photometric redshift")
+        outer = [_f(profile.get(k)) for k in ("z_phot_l95", "z_phot_median", "z_phot_u95")]
+        a, b = (_f(profile.get(k)) for k in ("z_phot_l68", "z_phot_u68"))
+        if outer == [lo, mid, hi] and a is not None and b is not None and lo < a < mid < b < hi:
+            d.put("z_phot_68", [a, b], source=src, note="catalogue 68 % interval from the same profile before conditioning on positive z")
+    if lo < 0:
+        d.put("z_phot_95_catalogue", [lo, hi], source=src, note="catalogue limits before clipping the lower edge at zero")
     lo = max(lo, 0.0)
     err = (hi - lo) / 3.92
     d.ask("host", svc, FOUND, f"{src}: {mid:.3f}, 95 % {lo:.3f} to {hi:.3f}")
     d.put("z_phot", mid, err, "", f"{src} photometric redshift of the host", f"NOT a measured redshift; error = the 95 % interval ({lo:.3f} to {hi:.3f}) / 3.92"
           + ("" if err <= 0.05 * (1 + mid) else "; wider than 0.05 (1 + z), the widest that fit_salt_photoz was tested with"))
-    d.put("z_phot_95", [round(lo, 4), round(hi, 4)], source=src, note="95 % interval")
+    d.put("z_phot_95", [lo, hi], source=src, note="95 % interval")
     return mid, lo, hi
 
 
@@ -1631,7 +1690,8 @@ def _spectra(d, z, t_peak, download, refresh, at_most=6):
 
 # ------------------------------------------------------------------ the whole thing
 def build(name=None, ra=None, dec=None, z=None, z_err=None, lc=None, band_map=None, spectra=False, templates=None,
-          salt=("salt3", None), host=True, refresh=False, parts=None, host_mode="standard", at_host=False, photo_z=False):
+          salt=("salt3", None), host=True, refresh=False, parts=None, host_mode="standard", at_host=False, photo_z=False, host_ls_id=None, ls_layer=None,
+          host_ps1_id=None, southern_spectra=False):
     """Dossier for one supernova.  name: any form parse_name reads; or ra, dec (degrees, ICRS) with optional z (heliocentric).
     A position given here is used as is; the archives' positions are still listed with their offsets.  lc: a light-curve file
     instead of ZTF alerts.  spectra: download public TNS and WISeREP spectra and measure Si II 6355.  templates: pPXF SPS npz for the
@@ -1640,7 +1700,11 @@ def build(name=None, ra=None, dec=None, z=None, z_err=None, lc=None, band_map=No
     parts: the steps to run (default all of STEPS; hostcard.host runs name, dust, host, hostspec).  host_mode: 'quick' (catalogue
     row only), 'standard' (photometry by position, SED fit, public spectra; a large nearby galaxy takes minutes) or 'full'
     (also a Sersic fit on images, pPXF where installed); see hostcard.  at_host: ra, dec are the GALAXY's centre, not a
-    supernova's: no host search and no supernova-site numbers.
+    supernova's: no host search and no supernova-site numbers. With at_host, host_ls_id requests an exact Legacy Surveys
+    catalogue entry for the photometry and its photometric redshift. Give an integer or digit string.
+    host_ps1_id: with at_host, measure this exact PS1 DR2 objID using Kron photometry. No LS colour mass or photo-z.
+    ls_layer: select one online Legacy Surveys catalogue for the host search and measurements, e.g. "ls-dr11".
+    southern_spectra: also consult 6dFGS and 2dFGRS for host identification and redshift checks.
     photo_z: where nothing gives a redshift, use the photometric one of a firm host (or of the galaxy at_host).  It goes under z_phot, the light-curve
     fit under salt_pz_* (fit_salt_photoz) and the mass under host_*_pz (hostsed.fit_pz); z, salt_* and host_logm stay empty."""
     from . import hostcard
@@ -1649,6 +1713,18 @@ def build(name=None, ra=None, dec=None, z=None, z_err=None, lc=None, band_map=No
         raise ValueError(f"host_mode: one of {hostcard.MODES}")
     if at_host and (ra is None or dec is None):
         raise ValueError("at_host needs ra and dec (the galaxy's centre)")
+    if host_ls_id is not None:
+        if not at_host:
+            raise ValueError("host_ls_id requires at_host=True")
+        from .hostsed import _exact_ls_id
+        host_ls_id = _exact_ls_id(host_ls_id)
+    if host_ps1_id is not None:
+        if not at_host:
+            raise ValueError("host_ps1_id requires at_host=True")
+        if host_ls_id is not None:
+            raise ValueError("give either host_ls_id or host_ps1_id")
+        from .hostsed import _exact_ps1_id
+        host_ps1_id = _exact_ps1_id(host_ps1_id)
     if (ra is None) != (dec is None):
         raise ValueError("give both ra and dec")
     if ra is not None:
@@ -1661,8 +1737,18 @@ def build(name=None, ra=None, dec=None, z=None, z_err=None, lc=None, band_map=No
         given["band_map"] = dict(band_map)
     if at_host:
         given["at_host"] = True
+        if host_ls_id is not None:
+            given["host_ls_id"] = str(host_ls_id)
+        if host_ps1_id is not None:
+            given["host_ps1_id"] = str(host_ps1_id)
     if photo_z:
         given["photo_z"] = True
+    if ls_layer is not None:
+        given["ls_layer"] = query._legacy_layer(ls_layer, host_ls_id)
+    if not isinstance(southern_spectra, (bool, np.bool_)):
+        raise ValueError("southern_spectra: True or False")
+    if southern_spectra:
+        given["southern_spectra"] = True
     d = Dossier(name or f"{ra} {dec}", given)
     if at_host:
         return _build_galaxy(d, name, float(ra), float(dec), z, z_err, templates, host_mode, parts, refresh, photo_z)
@@ -1775,7 +1861,10 @@ def _build_galaxy(d, name, ra, dec, z, z_err, templates, host_mode, parts, refre
     d.ask("name", "resolver", NOT_ASKED, "the position given is the galaxy's own")
     for s in ("lightcurve", "spectra"):
         d.ask(s, "all", NOT_ASKED, "no supernova: the galaxy alone")
-    hd = hostcard.given_host(ra, dec, name)
+    hd = hostcard.given_host(ra, dec, name, ls_id=d.input.get("host_ls_id"), ps1_id=d.input.get("host_ps1_id"))
+    for key in ("ls_id", "ps1_id"):
+        if "host_" + key in d.input:
+            d.put("host_requested_" + key, d.input["host_" + key], source="input")
     d.put("host_class", "given", source="input", note="the position was given as the galaxy's centre: no host search")
     d.put("host_ra", ra, unit="deg", source="input")
     d.put("host_dec", dec, unit="deg", source="input")
@@ -1787,7 +1876,8 @@ def _build_galaxy(d, name, ra, dec, z, z_err, templates, host_mode, parts, refre
         except Exception as e:
             d.ask("host", "redshift at the host centre", FAILED, f"{type(e).__name__}: {e}")
         hd["decision"].klass = hd["klass"] = "given"
-        zh, zer = hd.get("zspec"), hd.get("zspec_err")
+        if not hd.get("zspec_review"):
+            zh, zer = hd.get("zspec"), hd.get("zspec_err")
     zp = _photo_z(d, hd, refresh) if photo_z and zh is None else None
     if zh is not None:
         d.put("z", zh, zer, "", "input" if _f(z) is not None else str(hd.get("src")), "heliocentric")
@@ -1826,7 +1916,7 @@ def _code():
 
 def _list_signature(row, kw):
     """Record the effective inputs without persisting local configuration or credentials."""
-    from . import _env
+    from . import _env, sedgrids
     from .hosts import NEARBY
     options = {k: v for k, v in kw.items() if k != "refresh"}
     options.update(row)
@@ -1839,12 +1929,36 @@ def _list_signature(row, kw):
                 files.append((p, stat.st_size, stat.st_mtime_ns))
             except OSError:
                 files.append((p, None, None))
+    # Follow sedgrids.find's search order without opening, downloading or requiring valid
+    # templates for a job that might not even get as far as a fit. Only the digest is saved.
+    if options.get("host_mode") != "quick" and (options.get("parts") is None or {"host", "hostspec"}.intersection(options["parts"])):
+        dirs = [Path(_env("SED")).expanduser()] if _env("SED") else []
+        try:
+            dirs.append(sedgrids.cache_folder())
+        except OSError:
+            return None
+        for filename in (sedgrids.SSP, sedgrids.INDEX):
+            for folder in dirs:
+                try:
+                    path, stamp = sedgrids._file_key(folder / filename)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return None
+                files.append((path, [v.hex() if isinstance(v, bytes) else v for v in stamp]))
+                break
     return query._batch_signature((options, files, tns_ready(), NEARBY, _code()))
 
 
-def _list_record(out, name, used):
+def _list_checksum(record):
+    # Top-level free-form user notes and formatting can change independently of the results.
+    return query._result_checksum({k: record.get(k) for k in ("input", "sncandler", "steps", "asked", "values")})
+
+
+def _list_record(out, name, used, signature=None):
     """Keep separate rows for duplicate names, case variants and filename sanitisation collisions."""
     stem = _safe(name)
+    rebuilding = False
     n = 1
     while True:
         js = out / (stem + (f"__{n}" if n > 1 else "") + ".json")
@@ -1860,6 +1974,14 @@ def _list_record(out, name, used):
         if isinstance(old, dict) and isinstance(old.get("input"), dict) and old["input"].get("list_name") != name:
             continue
         used.add(key)
+        if isinstance(old, dict):
+            inputs = old.get("input")
+            same_run = signature and isinstance(inputs, dict) and inputs.get("list_key") == signature
+            if ("list_checksum" in old or same_run) and old.get("list_checksum") != _list_checksum(old):
+                # Preserve edits without taking the next candidate's numbered slot.
+                if not rebuilding:
+                    stem, n, rebuilding = js.stem + "__rebuilt", 1, True
+                continue
         return js, old
 
 
@@ -1867,7 +1989,8 @@ def _resume_record(old, signature):
     if not signature or not isinstance(old, dict):
         return None
     try:
-        if old["input"].get("list_key") == signature and not any(a["status"] == FAILED for a in old["asked"]):
+        if (old["input"].get("list_key") == signature and old.get("list_checksum") == _list_checksum(old)
+                and not any(a["status"] == FAILED for a in old["asked"])):
             return flat(old)
     except (AttributeError, KeyError, TypeError, ValueError):
         pass  # partial or obsolete output
@@ -1886,16 +2009,21 @@ def _list_one(job):
         except Exception as e:                      # also without matplotlib: one picture must not cost the list its numbers
             d.notes.append(f"picture not drawn: {type(e).__name__}: {e}")
     record = d.as_dict()
+    record["list_checksum"] = _list_checksum(record)
     tmp = js.with_suffix(f".tmp{os.getpid()}")
     tmp.write_text(json.dumps(record, indent=1, ensure_ascii=False))
     tmp.replace(js)
     return flat(record), " ".join(f"{s}={d.status(s)}" for s in STEPS)
 
 
-def run_list(path, outdir, picture_too=False, theme="light", workers=1, **kw):
+def run_list(path, outdir, picture_too=False, theme="light", workers=1, *, return_summary=False, **kw):
     """One JSON per row (and with picture_too a .png in the theme, light or dark). Resume successful rows while
-    inputs, options and the package's own code are unchanged, unless refresh=True.
+    inputs, options, saved measurements and the package's own code are unchanged, unless refresh=True.
+    Editing the measurements in a checked JSON preserves that copy under its original name.
+    Use list_file to identify the rebuilt row. Adding top-level notes alone allows reuse.
 
+    Returns (number built, number of rows). With return_summary=True, also return the current summary
+    DataFrame as a third element, preserving floating point values and exact IDs without rereading CSV.
     The summary covers only the current list in input order. The list_file column identifies each JSON even when
     several rows have the same name. A row's z replaces both the default z and its uncertainty. A list-wide
     z_err supplied without a default z applies to individual redshifts with no quoted error.
@@ -1920,9 +2048,9 @@ def run_list(path, outdir, picture_too=False, theme="light", workers=1, **kw):
     out.mkdir(parents=True, exist_ok=True)
     used, rows_out, jobs = set(), [], []
     for r in rows:
-        js, old = _list_record(out, r["name"], used)
-        png = js.with_suffix(".png")
         signature = _list_signature(r, kw)
+        js, old = _list_record(out, r["name"], used, signature)
+        png = js.with_suffix(".png")
         previous = None if kw.get("refresh") else _resume_record(old, signature)
         if previous is not None and (not picture_too or (old["input"].get("list_picture") in ((True, theme) if theme == "light" else (theme,)) and png.is_file())):
             rows_out.append(dict(previous, list_file=js.name))
@@ -1945,11 +2073,12 @@ def run_list(path, outdir, picture_too=False, theme="light", workers=1, **kw):
     summary = pd.DataFrame(rows_out) if rows_out else pd.DataFrame(columns=["input", "list_file"])
     summary.to_csv(tmp, index=False)
     tmp.replace(out / "summary.csv")
-    return done, len(rows_out)
+    return (done, len(rows_out), summary) if return_summary else (done, len(rows_out))
 
 
 def table_rows(path):
-    """Rows of a user table: name plus optional ra, dec (degrees, or 14:03:05.7 +54:16:25), z and z_err; comma- or tab-separated with
+    """Rows of a user table: name plus optional ra, dec (degrees, or 14:03:05.7 +54:16:25), z, z_err and
+    host_ls_id or host_ps1_id (at_host only); comma- or tab-separated with
     a 'name' header.  An empty cell means 'not given'; one that cannot be read raises ValueError.  Plain text: one name per line."""
     lines = [x for x in Path(path).read_text(encoding="utf-8-sig").splitlines() if x.strip() and not x.lstrip().startswith("#")]
     if not lines:
@@ -1978,6 +2107,14 @@ def table_rows(path):
             if "\t" in name:
                 raise ValueError(f"row {i}: tab inside name, check the table delimiter")
             values = {k: v for k in ("ra", "dec", "z", "z_err") if k in row and (v := _cell(row[k], k, name)) is not None}
+            if row.get("host_ls_id", "").strip():
+                from .hostsed import _exact_ls_id
+                values["host_ls_id"] = _exact_ls_id(row["host_ls_id"])
+            if row.get("host_ps1_id", "").strip():
+                if "host_ls_id" in values:
+                    raise ValueError(f"{name}: give either host_ls_id or host_ps1_id")
+                from .hostsed import _exact_ps1_id
+                values["host_ps1_id"] = _exact_ps1_id(row["host_ps1_id"])
             if ("ra" in values) != ("dec" in values):
                 raise ValueError(f"{name}: give both ra and dec")
             rows.append(dict(name=name, **values))
@@ -2006,12 +2143,18 @@ WORDS = {
 LABELS = {
     "zh": dict(ra="赤经", dec="赤纬", pos_err_arcsec="位置误差", position_offsets_arcsec="各来源位置差", iau_name="IAU 名", other_names="别名",
                type="类型", z="采用的红移", z_phot="宿主的测光红移（不是测得的红移）", z_phot_95="测光红移 95 % 区间", host_logm_pz="恒星质量（用测光红移）", host_logm_pz_rejected="恒星质量（用测光红移，不能用）", host_logm_pz_grade="质量评级（测光红移）",
-               host_p_logm_above_10_pz="质量 > 10 的概率（测光红移）", host_log_sfr_pz="恒星形成率（用测光红移）", host_log_sfr_pz_rejected="恒星形成率（测光红移，不能用）", host_log_sfr_pz_grade="恒星形成率评级（测光红移）", salt_pz_quality="SALT 质量标记（测光红移）", salt_pz_model="SALT 模型（测光红移）",
+               host_p_logm_above_10_sed="P(log M > 10)（SED，含距离误差）", host_p_logm_above_10_sed_sys="P(log M > 10)（SED，加模型系统误差）",
+               host_p_logm_above_10_pz_sys="P(log M > 10)（测光红移，加模型系统误差）",
+               host_p_logm_above_10_pz="P(log M > 10)（测光红移）", host_log_sfr_pz="恒星形成率（用测光红移）", host_log_sfr_pz_rejected="恒星形成率（测光红移，不能用）", host_log_sfr_pz_grade="恒星形成率评级（测光红移）", salt_pz_quality="SALT 质量标记（测光红移）", salt_pz_model="SALT 模型（测光红移）",
                **{f"salt_pz_{k}{r}": f"{n}（测光红移{w}）" for k, n in (("z", "光变加测光得到的红移"), ("t0", "SALT t0"), ("x1", "x1"), ("c", "c"), ("mB", "mB"), ("cov_z_mB_x1_c", "协方差 (z, mB, x1, c)")) for r, w in (("", ""), ("_rejected", "，不能用"))}, z_supernova_side="解析器给的红移", tns_hostname="TNS 记的宿主名", discovery_mjd="发现日期",
                ebv_sfd="E(B-V) SFD", ebv_sf11="E(B-V) SF11", z_cmb="CMB 红移", host_class="宿主可信度", host_name="宿主名", host_x_d25="几倍 D25 半径", host_ra="宿主赤经", host_dec="宿主赤纬",
                host_named_by="哪些来源指认", host_reasons="扣分理由", host_sep_arcsec="与宿主中心距离", host_sep_kpc="投影距离",
                host_d_dlr_catalogue="d_DLR（星表椭圆）", host_p_chance="偶然重合概率", host_p_chance_local="附近源的拥挤程度", host_runner_up="次选", host_zspec="宿主光谱红移",
-               host_logm="恒星质量", host_logm_w1="W1 质量（核对）", host_p_logm_above_10="质量 > 10 的概率", host_model="宿主模型",
+               host_zspec_review="红移待核对", host_zspec_site="瞬变位置光谱红移（仅供核对）",
+               host_logm_grid_upper="模板质量上限（固定距离）", host_log_sfr_grid_upper="模板恒星形成率上限（固定距离）",
+               host_logm_upper="质量上限", host_logm_upper_tot="质量上限（含系统项）", host_logm_pz_upper="测光红移下的质量上限", host_logm_pz_upper_tot="测光红移下的质量上限（含系统项）",
+               host_log_sfr_upper="恒星形成率上限", host_log_sfr_upper_tot="恒星形成率上限（含系统项）", host_log_sfr_pz_upper="测光红移下的恒星形成率上限", host_log_sfr_pz_upper_tot="测光红移下的恒星形成率上限（含系统项）",
+               host_logm="恒星质量", host_logm_w1="W1 质量（核对）", host_p_logm_above_10="P(log M > 10)（摘要与离群模型）", host_model="宿主模型",
                host_re_kpc="半光半径", host_re_arcsec="半光半径（角）", host_q="轴比", sn_d_dlr="d_DLR", sn_r_kpc="超新星离中心", sn_light_inside="内侧光比例",
                sn_angle_major_deg="与长轴夹角", host_inclination_deg="倾角", v_esc_sn="超新星处逃逸速度", v_esc_re="半光半径处逃逸速度",
                ztf_name="ZTF 名", rubin_ids="Rubin 编号", alerce_lc_class="ALeRCE 光变分类", alerce_rubin_class="ALeRCE 图像分类（Rubin）", lc_source="光变来源", lc_points="点数", lc_zpsys="星等系统", salt_model="SALT 模型", salt_t0="SALT t0", salt_t0_other="其他可能的极大日期",
@@ -2024,7 +2167,7 @@ LABELS = {
                host_p_host="是宿主的概率", host_p_none="宿主太暗没被收录的概率", host_zspec_catalogue="汇编表里的红移", host_photometry="测光方式", host_folded="测的是旁边更亮的星系", host_bands="用到的波段",
                host_distance_mpc="距离", host_logm_rejected="恒星质量（不能用）", host_logm_grade="质量评级", host_logm_colour="颜色质量（核对）",
                host_log_sfr="恒星形成率", host_log_sfr_rejected="恒星形成率（不能用）", host_log_sfr_grade="恒星形成率评级", host_log_ssfr="比恒星形成率",
-               host_p_passive="不形成恒星的概率", host_log_sfr_uvir="紫外+红外恒星形成率", host_log_sfr_halpha="Hα 恒星形成率（整个星系）",
+               host_p_passive="不形成恒星的概率", host_p_young_light="超过年轻恒星主导阈值的概率", host_log_sfr_uvir="紫外+红外恒星形成率", host_log_sfr_halpha="Hα 恒星形成率（整个星系）",
                host_log_age_lw="恒星年龄（光加权）", host_log_age_lw_rejected="恒星年龄（不能用）", host_log_age_lw_grade="年龄评级",
                host_re_sersic_arcsec="半光半径（图像拟合）", host_size_source="大小来自", hostspec_list="公开光谱", hostspec_cubes="积分视场数据",
                hostspec_class="光谱分类", hostspec_hda="Hδ 吸收", hostspec_mgfe="[MgFe]'", hostspec_log_sfr_ha_ap="光纤内 Hα 恒星形成率",
@@ -2034,13 +2177,19 @@ LABELS = {
                hostspec_log_age_lw_fibre="中心年龄（光纤测光+谱指数）", hostspec_log_age_lw_fibre_rejected="中心年龄（不能用）", hostspec_log_age_lw_fibre_grade="中心年龄评级"),
     "en": dict(ra="RA", dec="Dec", pos_err_arcsec="position error", position_offsets_arcsec="offsets of other sources", iau_name="IAU name",
                other_names="other names", z="adopted redshift", z_phot="photometric redshift of the host", z_phot_95="its 95 % interval", host_logm_pz="stellar mass (photo-z)", host_logm_pz_rejected="stellar mass (photo-z, NOT usable)",
+               host_p_logm_above_10_sed="P(log M > 10) (SED, incl. distance)", host_p_logm_above_10_sed_sys="P(log M > 10) (SED + model scatter)",
+               host_p_logm_above_10_pz_sys="P(log M > 10) (photo-z + model scatter)",
                host_logm_pz_grade="mass grade (photo-z)", host_p_logm_above_10_pz="P(log M > 10) (photo-z)", host_log_sfr_pz="star formation rate (photo-z)", host_log_sfr_pz_rejected="star formation rate (photo-z, NOT usable)",
                host_log_sfr_pz_grade="star formation grade (photo-z)", salt_pz_quality="SALT quality flags (photo-z)", salt_pz_model="SALT model (photo-z)",
                **{f"salt_pz_{k}{r}": f"{n} (photo-z{w})" for k, n in (("z", "redshift from light curve and photo-z"), ("t0", "SALT t0"), ("x1", "x1"), ("c", "c"), ("mB", "mB"), ("cov_z_mB_x1_c", "cov (z, mB, x1, c)")) for r, w in (("", ""), ("_rejected", ", NOT usable"))}, z_supernova_side="redshifts from resolvers", tns_hostname="host named in TNS",
                discovery_mjd="discovery", ebv_sfd="E(B-V) SFD", ebv_sf11="E(B-V) SF11", z_cmb="CMB redshift", host_class="host class", host_name="host name", host_x_d25="in D25 radii",
                host_named_by="named by", host_reasons="points lost", host_sep_arcsec="SN to host centre", host_sep_kpc="projected distance",
                host_d_dlr_catalogue="d_DLR (catalogue)", host_p_chance="chance alignment", host_p_chance_local="local crowding", host_runner_up="runner-up", host_zspec="host spec-z",
-               host_logm="stellar mass", host_logm_w1="W1 mass (check)", host_p_logm_above_10="P(log M > 10)", host_model="host model",
+               host_zspec_review="redshift needs review", host_zspec_site="transient site redshift (review only)",
+               host_logm_grid_upper="mass grid upper limit (fixed distance)", host_log_sfr_grid_upper="SFR grid upper limit (fixed distance)",
+               host_logm_upper="mass upper limit", host_logm_upper_tot="mass upper limit (incl. systematics)", host_logm_pz_upper="photo-z mass upper limit", host_logm_pz_upper_tot="photo-z mass upper limit (incl. systematics)",
+               host_log_sfr_upper="SFR upper limit", host_log_sfr_upper_tot="SFR upper limit (incl. systematics)", host_log_sfr_pz_upper="photo-z SFR upper limit", host_log_sfr_pz_upper_tot="photo-z SFR upper limit (incl. systematics)",
+               host_logm="stellar mass", host_logm_w1="W1 mass (check)", host_p_logm_above_10="P(log M > 10) (summary + tail)", host_model="host model",
                host_re_kpc="half-light radius", host_re_arcsec="half-light radius", host_q="axis ratio", host_inclination_deg="inclination",
                sn_d_dlr="d_DLR", sn_r_kpc="SN radius", sn_light_inside="light inside SN", sn_angle_major_deg="angle to major axis",
                v_esc_sn="escape speed at SN", v_esc_re="escape speed at R_e", ztf_name="ZTF name", rubin_ids="Rubin objects", alerce_lc_class="ALeRCE class", alerce_rubin_class="ALeRCE class (Rubin)",
@@ -2053,7 +2202,7 @@ LABELS = {
                host_p_host="P(this is the host)", host_p_none="P(host not catalogued)", host_zspec_catalogue="compilation redshift", host_photometry="photometry from", host_folded="a brighter neighbour was measured",
                host_bands="bands fitted", host_distance_mpc="distance", host_logm_rejected="stellar mass (NOT usable)", host_logm_grade="mass grade",
                host_logm_colour="colour mass (check)", host_log_sfr="log SFR", host_log_sfr_rejected="log SFR (NOT usable)", host_log_sfr_grade="SFR grade",
-               host_log_ssfr="log sSFR", host_p_passive="P(passive)", host_log_sfr_uvir="log SFR, UV + IR", host_log_sfr_halpha="log SFR, Halpha (whole galaxy)",
+               host_log_ssfr="log sSFR", host_p_passive="P(passive)", host_p_young_light="P(above young-light threshold)", host_log_sfr_uvir="log SFR, UV + IR", host_log_sfr_halpha="log SFR, Halpha (whole galaxy)",
                host_log_age_lw="age (light-weighted)", host_log_age_lw_rejected="age (NOT usable)", host_log_age_lw_grade="age grade",
                host_re_sersic_arcsec="half-light radius (image fit)", host_size_source="size from", hostspec_list="public spectra", hostspec_cubes="IFU cubes",
                hostspec_class="spectral class", hostspec_dn4000="Dn4000", hostspec_hda="HdA", hostspec_mgfe="[MgFe]'", hostspec_log_sfr_ha_ap="log SFR in the aperture",
@@ -2067,11 +2216,12 @@ ORDER = {"name": ("name", "iau_name", "name_parsed", "ra", "dec", "pos_err_arcse
                   "other_names", "tns_hostname", "discovery_mjd"),
          "dust": ("ebv_sfd", "ebv_sf11", "z_cmb"),
          "host": ("#which", "host_class", "host_p_host", "host_p_none", "host_name", "host_ra", "host_dec", "host_named_by", "host_reasons", "host_sep_arcsec", "host_sep_kpc",
-                  "host_review_flags", "host_nearby_spectra", "host_d_dlr_catalogue", "host_x_d25", "host_p_chance", "host_p_chance_local", "host_runner_up", "host_zspec", "host_zspec_catalogue",
+                  "host_review_flags", "host_nearby_spectra", "host_d_dlr_catalogue", "host_x_d25", "host_p_chance", "host_p_chance_local", "host_runner_up", "host_zspec", "host_zspec_review", "host_zspec_site", "host_zspec_catalogue",
                   "#phot", "host_photometry", "host_folded", "host_bands", "host_distance_mpc",
-                  "#mass", "host_logm", "host_logm_rejected", "host_logm_grade", "host_logm_scale", "host_p_logm_above_10", "host_logm_colour", "host_logm_w1",
-                  "host_logm_pz", "host_logm_pz_rejected", "host_logm_pz_grade", "host_p_logm_above_10_pz",
-                  "#sfr", "host_log_sfr", "host_log_sfr_rejected", "host_log_sfr_grade", "host_log_ssfr", "host_p_passive", "host_log_sfr_uvir", "host_log_sfr_halpha", "host_log_sfr_pz", "host_log_sfr_pz_rejected", "host_log_sfr_pz_grade",
+                  "#mass", "host_logm", "host_logm_upper", "host_logm_upper_tot", "host_logm_grid_upper", "host_logm_rejected", "host_logm_grade", "host_logm_scale", "host_p_logm_above_10",
+                  "host_p_logm_above_10_sed", "host_p_logm_above_10_sed_sys", "host_logm_colour", "host_logm_w1",
+                  "host_logm_pz", "host_logm_pz_upper", "host_logm_pz_upper_tot", "host_logm_pz_rejected", "host_logm_pz_grade", "host_p_logm_above_10_pz", "host_p_logm_above_10_pz_sys",
+                  "#sfr", "host_log_sfr", "host_log_sfr_upper", "host_log_sfr_upper_tot", "host_log_sfr_grid_upper", "host_log_sfr_rejected", "host_log_sfr_grade", "host_log_ssfr", "host_p_passive", "host_p_young_light", "host_log_sfr_uvir", "host_log_sfr_halpha", "host_log_sfr_pz", "host_log_sfr_pz_upper", "host_log_sfr_pz_upper_tot", "host_log_sfr_pz_rejected", "host_log_sfr_pz_grade",
                   "#age", "host_log_age_lw", "host_log_age_lw_rejected", "host_log_age_lw_grade",
                   "#size", "host_model", "host_re_arcsec", "host_re_kpc", "host_re_sersic_arcsec", "host_size_source", "host_q", "host_inclination_deg",
                   "#site", "sn_d_dlr", "sn_r_kpc", "sn_light_inside", "sn_angle_major_deg", "v_esc_sn", "v_esc_re"),
@@ -2469,6 +2619,8 @@ def _numbers(d):
     if _f(d.get("host_logm", None)) is not None:
         e = _f(d.err("host_logm"))
         out.append(("Host mass, log $M/M_\\odot$", f"{d.get('host_logm'):.2f}", f"± {e:.2f} dex, stars only" if e else "stars only, no error given"))
+    elif host and _f(d.get("host_logm_upper", None)) is not None:
+        out.append(("Host mass upper limit", f"< {d.get('host_logm_upper'):.2f}", "log mass, 97.5th percentile"))
     elif host and "host_logm_rejected" in d.values:
         out.append(("Host mass, log $M/M_\\odot$", "not usable", "see the text output"))
     if _f(d.get("ebv_sf11", None)) is not None:

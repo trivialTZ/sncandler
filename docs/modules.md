@@ -12,18 +12,22 @@ Find what you want to do; the second column is what to call. Every module's docs
 |---|---|---|
 | Everything about one host | `hostcard.host`, `sncandler host` | Which galaxy, mass, star formation, age, size, spectra, with grades |
 | Which galaxy is the host | `query.find_host`, `query.find_hosts`, `sncandler hosts` | Asks public catalogues; gives P(host), a class and the runner-up |
-| The same from tables on disk | `hosts.decide` | No network; you pass the catalogues and the votes |
+| The same from tables on disk | `query.tractor_rows`, `query.local_tables`, `query.decide_tables`, `hosts.decide` | [Local cutouts](local-hosts.md) and optional votes |
 | Hosts of many supernovae from one deep catalogue | `hosts.candidates_from_lsst`, `candidates_from_euclid`, `candidates_from_profiles`, `decide_many` | Rubin Object rows, Euclid DR1 or your own table; no network |
 | Every galaxy that may be the host, for a population fit | `hosts.candidate_table`, `hostcard.candidate_masses`, `hosts.alternatives` | Gives the `alt=` of `popfit.fit`; you state what stands for a host nobody saw |
+| Probability outside the listed galaxies | `hosts.candidate_table`, `_candidate_weights` | Read `p_not_listed` once per transient. See [host weights](rubin-roman.md). |
 | Hosts of many transients from one deep catalogue | `hosts.candidates_from_profiles`, `hosts.decide_many` | Rubin, Roman or your own table of fitted profiles; about 5 ms each |
 | To settle two catalogues that disagree | `hosts.adjudicate` | Can answer `undecided` |
 | To check hosts by eye, blind | `look.montage` | Candidates are lettered at random; the key is a separate file |
+| Fixed profiles in a blended image | `forced.templates`, `forced.solve` | [Fit signed fluxes together](local-hosts.md#joint-photometry-of-neighbours). Check estimability, covariance and the total |
 | Photometry of a large nearby galaxy | `bigphot.assemble`, `fit`, `distance` | One ellipse from ultraviolet to infrared, on images; called by itself when needed |
+| Evidence for foreground stars | `query.gaia`, `hosts.mark_gaia_stars`, `_astrometry` | Positive parallax and proper motion of either sign count. See [catalogue checks](local-hosts.md). |
 | Mass, star formation, age and dust | `hostsed.assemble`, `hostsed.fit` | GALEX to WISE, Bayesian, systematic errors included |
 | A mass with a photometric redshift | `hostsed.fit_pz`, `pz_from_quantiles` | Takes the p(z) of the Rubin and Euclid catalogues as it is |
 | Masses from optical bands alone above z 0.5 | `hostsed.fit`, default `prior="auto"` | Priors stand in for the missing red light; near-infrared bands are better |
 | Do the masses of a sample mean the same at every redshift? | `hostsed.same_footing` | False shift of log M with redshift, and how much of a mass step is left |
 | Rubin, Euclid and other photometry for the fit | `hostsed.lsst_measurements`, `euclid_measurements`, `add_band` | LSST, Euclid and Roman bands are built in |
+| DESI DR1 Iron FastSpecFit v3.0 metadata | `hostsed.fastspecfit_measurements` | [Corrected broad-band photometry](local-hosts.md#desi-dr1-fastspecfit) using the native Legacy Surveys filters |
 | The same with a photometric redshift; Rubin and Roman bands | `hostsed.fit_pz`, `lsst_measurements`, `add_band` | P(log M > 10) over p(z); an optical band set alone is not enough above z 0.5 |
 | A quick mass from one catalogue row | `measure.mass_from_tractor`, `prob_above`, `convert_mass` | Colour mass after Taylor et al. 2011; wrong for large galaxies |
 | Size and shape from images | `morph.from_legacy`, `fit_sersic`, `star_psf` | Measures the seeing from stars in the image; small galaxies become upper limits |

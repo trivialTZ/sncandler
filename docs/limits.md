@@ -19,6 +19,8 @@ What the tests showed the tool does badly, or does not do. The tests themselves 
 
 ## Host identification
 
+- **Rebuild old Legacy Surveys joins.** Versions through 0.12.0 could miss DR10 and DR11 photometric redshifts. See [ID migration and redshift provenance](local-hosts.md). Recheck results before comparing confidence rates between versions.
+
 - **`doubtful` means that a person must look at the image** (`look.montage`).
 - **Read `firm` as a rule-based grade.** It names the published galaxy in 653 of 660 cases. Some objects informed the matching rules. The rate needs a separate check for each survey and for the revised rules. Close pairs and small galaxies beside big ones remain difficult.
 - **Catalogues can repeat the same spectrum.** For an independent comparison check the origins of redshifts and positions, and keep the host choice independent of the label used to score it.
@@ -43,6 +45,8 @@ What the tests showed the tool does badly, or does not do. The tests themselves 
 - **Choose hosts from position and redshift only.** Never from the supernova's brightness, colour, width or Hubble residual.
 
 ## Mass, star formation and age
+
+- **A single optical band plus W1 and W2 gives little information on optical colour.** At heliocentric redshift up to 0.10, a stellar fit using both WISE bands with fewer than two other bands detected above 3 sigma receives at best `weak`. The flag leaves the posterior unchanged. Check the choice of galaxy and the aperture before adding colours from another survey.
 
 - **The stellar grid approximates the mass integral near its positive best fit.** Weak detections, a fit close to zero mass and dominant upper limits need a more complete likelihood. A signed forced flux can constrain the fit even if it was never a detection.
 - **Birth clouds are a sensitivity check.** The default gas factors assume a common attenuation screen. When `GridSpec.eta` differs from 1, the young bins receive a different attenuation. The stellar indices approximate attenuation as constant across each narrow feature and separately in the two Dn4000 bands. Host attenuation does not give the extinction of the supernova.

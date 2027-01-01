@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
 
-from ._arrays import floats
+from ._arrays import check_float_ids, floats, unsafe_float_id
 from .sky import chord, chord_to_arcsec, unit_vectors
 
 NO_NAME = {"nan", "none", "null", "n/a", "na", "<na>", "nat", "unknown", "anonymous", "anon", "-1", "-9", "-99", "-999", "-9999"}
@@ -22,7 +22,7 @@ def _text(x):
     # One catalogue may have cast integer IDs to float to accommodate missing
     # cells. Keep leading zeroes and all other characters in textual IDs.
     if isinstance(x, (float, np.floating)) and np.isfinite(x) and x.is_integer():
-        if abs(x) >= 2**53:        # neighbouring 64-bit ids are already the same number: they would become one supernova or one host
+        if unsafe_float_id(x):     # neighbouring ids can already be the same number
             raise ValueError(f"id {x:.17g} is a floating-point number too large to be exact. Read ids as strings or integers "
                              "(in pandas a missing cell turns an integer column into floats: use dtype 'string' or 'Int64')")
         return str(int(x))
@@ -37,6 +37,7 @@ def is_missing(name):
 
 def row_labels(labels, n, name):
     """Check one survey or fold label per row before casting labels to text."""
+    check_float_ids(labels, name)
     raw = np.asarray(labels, object)
     if raw.shape != (n,):
         raise ValueError(f"{name} has shape {raw.shape}, need ({n},)")
@@ -57,8 +58,9 @@ def host_key(host, n=None, *, zero_is_missing=None):
     table that writes 0 for "no host", as SNANA files do in HOSTGAL_OBJID.  Set zero_is_missing explicitly
     if the catalogue convention is known. With False a zero ID gets a reserved group label so that a later
     resampling step cannot mistake it for missing. Pass large IDs as strings or integers to preserve every digit: a
-    float of 2^53 or more, such as a 64-bit survey id that went through a table with missing cells, is a ValueError."""
+    float of magnitude 2^24 (float32) or 2^53 (float64) or larger raises ValueError."""
     # Converting pandas nullable Int64 or [int, nan] to a plain numpy array first rounds long IDs.
+    check_float_ids(host, "host id")
     h = np.asarray(host, dtype=object)
     if h.ndim != 1 or (n is not None and len(h) != n):
         raise ValueError(f"host ids have shape {h.shape}, the sample has {n if n is not None else 'one id per'} rows")
@@ -183,7 +185,10 @@ def merge_supernovae(t, names=("name",), ra="ra", dec="dec", z="z", radius=2.0, 
 
     seen, by = {}, {"name": 0, "position": 0}
     sv = t[survey] if survey else None
+    if sv is not None:
+        check_float_ids(sv, "survey")
     for col in ((names,) if isinstance(names, str) else names):
+        check_float_ids(t[col], col)
         for i, v in enumerate(t[col]):
             if is_missing(v):
                 continue
@@ -264,6 +269,7 @@ def validation_groups(sn_id, host, *, zero_is_missing=None):
     assignments keep both hosts together. Missing IDs create no links. Zero is a valid
     sn_id. This does not remove the extra weight of duplicate measurements in a fit.
     """
+    check_float_ids(sn_id, "sn_id")
     sn = np.asarray(sn_id, dtype=object)
     if sn.ndim != 1:
         raise ValueError("give one sn_id per row")

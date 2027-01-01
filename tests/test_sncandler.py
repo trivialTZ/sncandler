@@ -65,7 +65,7 @@ class Hosts(unittest.TestCase):
         self.assertEqual((far.klass, far.n_dropped_far_votes), ("no_host", 1))
 
     def test_big_ids_survive(self):
-        i = (10000 << 40) | (123456 << 16) | 4321
+        i = (10000 << 40) | (123456 << 20) | 4321
         d = pd.DataFrame(dict(ra=[1.0, 1.1], dec=[1.0, 1.0], release=10000, brickid=123456, objid=[4321, 4322]))
         self.assertEqual(int(tractor(d).source_id[0]), i)
 

@@ -336,7 +336,28 @@ class LineGaps(unittest.TestCase):
         t = line_spectrum(dict(Halpha=60.0, NII6584=20.0), 0.05, 4100.0, 7200.0)
         m = HS.measure(t.assign(ivar=np.where(np.abs(t.wave_vac / 1.05 - 4880.0) < 90, 0.0, t.ivar)), z=0.05, **self.kw).iloc[0]
         self.assertTrue(np.isnan(m["f_Hbeta"]) and np.isfinite(m["hda_raw"]) and np.isfinite(m["hda"]))
+        self.assertEqual(m["hda_infill_status"], "unconstrained")
+        self.assertTrue(np.isnan(m["dn4000_hda_raw_cov"]))
         self.assertIn("Hbeta not covered", " ".join(f["text"] for f in m["flags"]))
+
+    def test_flat_continuum_reports_metal_limits_and_coverage(self):
+        for hi, state in ((7200., "upper_limit"), (5300., "missing")):
+            t = line_spectrum({}, .05, 3900., hi, draw=False)
+            m = HS.measure(t, z=.05, **self.kw).iloc[0]
+            self.assertEqual(m["mgfe_raw_status"], state)
+            if state == "upper_limit":
+                self.assertEqual(m["mgfe_raw_lower95"], 0.)
+                self.assertGreater(m["mgfe_raw_upper95"], 0.)
+                self.assertTrue(np.isfinite(m["mgfe_raw_product_debiased"]))
+                self.assertEqual(m["mgfe_raw_flag"], "check")
+
+    def test_raw_index_covariance_and_local_balmer_warning(self):
+        t = line_spectrum(dict(Halpha=60., Hbeta=15.), .05, 3900., 7300., draw=False)
+        row = HS.measure(t, z=.05, **self.kw).iloc[0]
+        self.assertEqual(row["hda_infill_status"], "unreliable")
+        self.assertGreater(abs(row["dn4000_hda_raw_cov"]), 0.)
+        self.assertLess(abs(row["dn4000_hda_raw_cov"]), row["dn4000_raw_err"] * row["hda_raw_err"])
+        self.assertEqual(row["hda_raw_flag"], "check")
 
     def test_line_ratios_have_errors_and_are_combined(self):
         lines = dict(Halpha=60.0, NII6584=20.0, Hbeta=19.0, OIII5007=10.0)

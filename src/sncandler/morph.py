@@ -7,8 +7,9 @@ Conventions
 - re = half-light SEMI-MAJOR axis (Tractor's shape_r); re_circ = re sqrt(q).  q = b/a.  theta: major axis in the pixel frame,
   from +x toward +y; pa_deg (north through east) when a WCS is given.  Tractor ellipticity |e| = (1 - q) / (1 + q).
 - PSF: the image of a point source (it already holds the detector pixel), odd stamp, centred.  The model is drawn in
-  Fourier space: the Sersic as 28 Gaussians (half-light radius exact), times the PSF's transform, i.e.
-  point samples of galaxy * pixel PSF.  An oversampled PSF is accepted (psf_oversample, psf_has_pixel).
+  Fourier space, using a positive mixture fitted to enclosed light. Broad, well-sampled wings are
+  evaluated at their true spatial offsets before convolution. An oversampled PSF is accepted
+  (psf_oversample, psf_has_pixel).
 - Flux and sky are linear (one each per band); centre, ln re, n (logistic within n_range), softened ellipticity are not.
 
 Why small galaxies came out too large (a plain fit: +0.031 dex at R_e = 0.3-0.5 FWHM).  SYNTHETIC GalSim galaxies (Moffat PSF,
@@ -114,9 +115,15 @@ MIN_DCHI2 = 25.0                   # extent significance below which no size is 
 
 
 # ------------------------------------------------------------------ Sersic as a mixture of Gaussians
-NSIG = 28
-LSIG = np.linspace(np.log(2e-4), np.log(12.0), NSIG)
-NGRID = np.exp(np.linspace(np.log(0.5), np.log(8.0), 61))
+# A Gaussian contains exactly half its light inside R_e at this dispersion.
+_SIG_HALF = 1. / np.sqrt(2. * np.log(2.))
+# Low n needs a dense grid around that one component. High n needs both a
+# compact core and broad wings extending well beyond the image.
+LSIG = np.log(_SIG_HALF) + np.r_[np.arange(-20, 0) * .4, -.30, -.20, -.10, -.05,
+                                0., .05, .10, .15, .20, .25, .30, .35, .40, .50, .60, .70,
+                                np.arange(2, 16) * .4]
+NSIG = len(LSIG)
+NGRID = np.geomspace(.5, 8., 121)
 
 
 def b_n(n):
@@ -124,34 +131,57 @@ def b_n(n):
     return gammaincinv(2 * np.asarray(n, float), 0.5)
 
 
-def _mog_for_n(n):
-    r = np.exp(np.linspace(np.log(1e-4), np.log(30.0), 900))
-    I = np.exp(-b_n(n) * (r ** (1.0 / n) - 1.0))
+@lru_cache(maxsize=1)
+def _mog_basis():
+    """Gaussian enclosed light on a log-radius grid and two normalization constraints."""
     s = np.exp(LSIG)
-    A = np.exp(-0.5 * (r[:, None] / s[None, :]) ** 2) / (2 * np.pi * s[None, :] ** 2) * r[:, None]
-    nrm = np.linalg.norm(A, axis=0)
-    a, _ = nnls(A / nrm, I * r, maxiter=50000)
-    a = a / nrm
-    rr = np.exp(np.linspace(np.log(1e-4), np.log(60), 4000))
-    cum = (a[None, :] * (1 - np.exp(-0.5 * (rr[:, None] / s[None, :]) ** 2))).sum(1)
-    return a / a.sum(), s / np.interp(0.5 * cum[-1], cum, rr)
+    r = np.geomspace(1.e-5, 2.e3, 561)
+    half = -np.expm1(-.5 / s**2)
+    cdf = -np.expm1(-.5 * (r[:, None] / s)**2)
+    anchor = 16.
+    basis = np.vstack((cdf, anchor * half, np.full_like(s, anchor)))
+    scale = np.linalg.norm(basis, axis=0)
+    return r, s, basis / scale, scale, anchor
+
+
+def _mog_for_n(n):
+    from scipy.special import gammainc
+    r, s, basis, scale, anchor = _mog_basis()
+    if n == .5:
+        a = np.zeros_like(s)
+        a[np.argmin(abs(s - _SIG_HALF))] = 1.
+    else:
+        target = np.r_[gammainc(2.*n, b_n(n) * r**(1./n)), .5 * anchor, anchor]
+        try:
+            v = nnls(basis, target, maxiter=4 * NSIG)[0]
+        except (RuntimeError, np.linalg.LinAlgError):
+            # The most closely spaced columns can stall an active-set solve.
+            from scipy.optimize import lsq_linear
+            result = lsq_linear(basis, target, bounds=(0., np.inf), method="bvls", tol=2.e-11, max_iter=200)
+            if not result.success:
+                raise RuntimeError(f"could not fit the Sersic mixture at n={n}")
+            v = result.x.clip(min=0.)
+        a = v / scale
+    return a / a.sum(), s.copy()
 
 
 @lru_cache(maxsize=1)
 def _mog_table():
-    t = [_mog_for_n(n) for n in NGRID]
-    return np.array([x[0] for x in t]), np.array([x[1] for x in t])
+    return np.array([_mog_for_n(n)[0] for n in NGRID])
 
 
 def mog(n):
-    """(amplitudes, widths in units of R_e) of the Gaussian mixture for index n (0.5-8): 28 fixed log-spaced widths, NNLS
-    amplitudes fitted with weight r out to 30 R_e, widths rescaled so that the mixture's half-light radius is exactly R_e;
-    linear interpolation in ln n between 61 tabulated indices."""
-    amp, sig = _mog_table()
+    """Nonnegative weights and dispersions in R_e units for a unit-flux Sersic (n from 0.5 to 8).
+
+    Fit enclosed light on a common grid of widths, anchor the half-light fraction and total, and
+    interpolate the weights linearly in ln n. A common basis preserves the mass constraints between
+    nodes. A single component represents the exact Gaussian at n=0.5.
+    """
+    amp = _mog_table()
     x = np.interp(np.log(np.clip(n, 0.5, 8.0)), np.log(NGRID), np.arange(NGRID.size))
     k = int(np.clip(np.floor(x), 0, NGRID.size - 2))
     f = x - k
-    return (1 - f) * amp[k] + f * amp[k + 1], np.exp((1 - f) * np.log(sig[k]) + f * np.log(sig[k + 1]))
+    return (1 - f) * amp[k] + f * amp[k + 1], _mog_basis()[1].copy()
 
 
 # ------------------------------------------------------------------ ellipticity conventions
@@ -179,47 +209,100 @@ def _unsoft(e1, e2):
 
 
 # ------------------------------------------------------------------ one image and its model
+def _unit_psf(psf):
+    """Normalise a centred PSF, preserving negative sidelobes of a sampled response."""
+    p = floats(psf)
+    if p.ndim != 2 or any(n % 2 == 0 for n in p.shape) or not np.isfinite(p).all():
+        raise ValueError("PSF must be an odd-sized finite 2-D stamp with positive sum")
+    total = p.sum()
+    if not np.isfinite(total) or total <= 0:
+        raise ValueError("PSF must be an odd-sized finite 2-D stamp with positive sum")
+    return p / total
+
+
+def _sampling_factor(k):
+    if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)) or k < 1:
+        raise ValueError("psf_oversample must be a positive integer")
+    return int(k)
+
+
 class Band:
     """One image with inverse variance (0 = masked) and PSF, ready to draw models on.
 
     psf: image of a point source (odd stamp, centred, any normalisation).  psf_oversample k > 1: the PSF is given on a grid
     k times finer than the image; psf_has_pixel says whether it already holds the detector pixel (an 'effective' PSF);
     if not, the model is integrated over the pixel.  sampling (diagnosis only; keep 'fourier'): 'pixel' integrates the model
-    over the pixel AS WELL (counts the pixel twice with a pixel PSF), 'point' samples the profile at pixel centres in real space.
+    over the pixel AS WELL (counts the pixel twice with a pixel PSF), 'point' samples the profile on the model grid in real space.
+    pad is the minimum Fourier expansion on each axis. The grid always leaves room for the full PSF on both sides
+    of the image, including when the PSF is replaced. Check convergence for extended or very thin sources.
     """
 
     def __init__(self, data, ivar, psf, pad=1.5, psf_oversample=1, psf_has_pixel=True, sampling="fourier"):
-        self.data, self.ivar = np.asarray(data, float), np.asarray(ivar, float)
+        self.data, self.ivar = floats(data), floats(ivar)
         if self.data.ndim != 2 or self.ivar.shape != self.data.shape:
             raise ValueError("image and inverse variance must be matched 2-D arrays")
-        if not isinstance(psf_oversample, (int, np.integer)) or psf_oversample < 1:
-            raise ValueError("psf_oversample must be a positive integer")
+        good = np.isfinite(self.data) & np.isfinite(self.ivar) & (self.ivar > 0.)
+        self.data, self.ivar = np.where(good, self.data, 0.), np.where(good, self.ivar, 0.)
         if sampling not in ("fourier", "pixel", "point"):
             raise ValueError("sampling must be 'fourier', 'pixel' or 'point'")
         self.ny, self.nx = self.data.shape
-        self.k, self.sampling = int(psf_oversample), sampling
-        Ny, Nx = sfft.next_fast_len(int(np.ceil(self.ny * pad))), sfft.next_fast_len(int(np.ceil(self.nx * pad)))
-        self.N = (Ny * self.k, Nx * self.k)
-        self.set_psf(psf, psf_has_pixel)
-        self.vy = sfft.fftfreq(self.N[0])[:, None] * self.k          # cycles per IMAGE pixel
-        self.vx = sfft.rfftfreq(self.N[1])[None, :] * self.k
+        self.k, self.sampling = _sampling_factor(psf_oversample), sampling
+        if (min(self.ny, self.nx) == 0 or isinstance(pad, (bool, np.bool_)) or
+                not isinstance(pad, (int, float, np.integer, np.floating)) or not 1 <= pad < np.inf):
+            raise ValueError("need a nonempty image and a finite pad factor of at least one")
+        self.pad = float(pad)
         self.sw = np.sqrt(np.clip(self.ivar, 0, None))
-        self.box = np.sinc(self.vx) * np.sinc(self.vy) if not psf_has_pixel or sampling == "pixel" else None
+        self.set_psf(psf, psf_has_pixel)
 
     def set_psf(self, psf, psf_has_pixel=True):
+        """Replace both the PSF and the detector integration convention."""
+        if not isinstance(psf_has_pixel, (bool, np.bool_)):
+            raise ValueError("psf_has_pixel must be boolean")
+        p = _unit_psf(psf)
+        # Linear convolution over the reported image needs a halo on *both*
+        # sides. Work in detector pixels until rounding up to a fast FFT size.
+        def length(size, stamp):
+            halo = (stamp - 1 + self.k - 1) // self.k
+            return self.k * sfft.next_fast_len(max(int(np.ceil(size * self.pad)), size + halo))
+
+        self.N = length(self.ny, p.shape[0]), length(self.nx, p.shape[1])
+        self.vy = sfft.fftfreq(self.N[0])[:, None] * self.k          # cycles per IMAGE pixel
+        self.vx = sfft.rfftfreq(self.N[1])[None, :] * self.k
+        self.psf_has_pixel = bool(psf_has_pixel)
         P = np.zeros(self.N)
-        p = np.asarray(psf, float)
-        if p.ndim != 2 or any(n % 2 == 0 for n in p.shape) or not np.isfinite(p).all() or not p.sum() > 0:
-            raise ValueError("PSF must be an odd-sized finite 2-D stamp with positive sum")
-        p = p / p.sum()
         hy, hx = p.shape[0] // 2, p.shape[1] // 2
         iy, ix = np.arange(-hy, hy + 1) % self.N[0], np.arange(-hx, hx + 1) % self.N[1]
-        np.add.at(P, (iy[:, None], ix[None, :]), p)
+        P[iy[:, None], ix[None, :]] = p
         self.psf, self.Pf = p, sfft.rfft2(P)
+        self.box = np.sinc(self.vx) * np.sinc(self.vy) if not psf_has_pixel or self.sampling == "pixel" else None
 
-    def profile_ft(self, re, n, q, theta):
-        """Transform of a unit-flux Sersic at the origin, R_e in image pixels."""
+    def _copy(self, data=None, psf=None):
+        """Preserve sampling and padding in width derivatives and simulated refits."""
+        return Band(self.data if data is None else data, self.ivar, self.psf if psf is None else psf,
+                    pad=self.pad, psf_oversample=self.k, psf_has_pixel=self.psf_has_pixel, sampling=self.sampling)
+
+    def profile_ft(self, re, n, q, theta, split=False):
+        """Transform of the intrinsic profile. Optionally set broad, resolved wings aside."""
+        if re == 0.:
+            point = np.ones(self.Pf.shape)
+            return (point, ()) if split else point
         a, s = mog(n)
+        wings = ()
+        if split:
+            # A frequency-domain Gaussian spans the *periodic* image. Render broad,
+            # well sampled components in real space before applying the same PSF.
+            # Smooth transitions keep the likelihood differentiable in size and q.
+            def blend(t):
+                y = np.clip(t, 0., 1.)
+                return y*y*(3. - 2.*y)
+            sigma = s * re
+            fine = self.k * sigma
+            broad = blend((fine / min(self.N) - .06) / .035) * blend((fine*q - 1.2) / .4)
+            weight = a * broad
+            use = weight > 0.
+            if use.any():
+                wings = tuple(zip(weight[use], sigma[use]))
+                a = a - weight
         c, sn = np.cos(theta), np.sin(theta)
         u, v = self.vx, self.vy
         quad = (c * c + q * q * sn * sn) * u * u + 2 * c * sn * (1 - q * q) * u * v + (sn * sn + q * q * c * c) * v * v
@@ -228,7 +311,22 @@ class Band:
         for ak, sk in zip(a, s):
             if ak > 0:
                 g += ak * np.exp(t * sk * sk)
-        return g
+        return (g, wings) if split else g
+
+    def _wings_ft(self, x0, y0, q, theta, wings):
+        """Evaluate the outer light at its true offsets in the padded image, without wrapping."""
+        def axis(length, size, center):
+            idx = np.arange(length)
+            stop = (length + (size-1)*self.k) // 2
+            return np.where(idx > stop, idx - length, idx) / self.k - center
+        u = axis(self.N[1], self.nx, x0)[None, :]
+        v = axis(self.N[0], self.ny, y0)[:, None]
+        c, sn = np.cos(theta), np.sin(theta)
+        d = -.5 * ((c*u + sn*v)**2 + ((-sn*u + c*v)/q)**2)
+        field = np.zeros(self.N)
+        for weight, sigma in wings:
+            field += (weight / sigma**2) * np.exp(d / sigma**2)
+        return sfft.rfft2(field) / (2*np.pi*q*self.k**2)
 
     def phase(self, x0, y0):
         """Transform of a shift to (x0, y0)."""
@@ -238,26 +336,20 @@ class Band:
         """Unit-flux Sersic convolved with the PSF, centred at (x0, y0) image pixels, R_e in image pixels, on the image grid.
         part(method name, band, arguments): where to get profile_ft and phase from (_Problem keeps them)."""
         k = self.k
-        if self.sampling == "point":
-            return self._render_point(x0, y0, re, n, q, theta)
-        part = part or (lambda what, b, *a: getattr(b, what)(*a))
-        F = part("profile_ft", self, re, n, q, theta) * part("phase", self, x0, y0) * self.Pf
+        if self.sampling == "point" and re > 0.:
+            a, s = mog(n)
+            F = self._wings_ft(x0, y0, q, theta, ((w, sk * re) for w, sk in zip(a, s) if w > 0.))
+        else:
+            part = part or (lambda what, b, *a: getattr(b, what)(*a))
+            core, wings = part("profile_ft", self, re, n, q, theta, True)
+            F = core * part("phase", self, x0, y0)
+            if wings:
+                F += self._wings_ft(x0, y0, q, theta, wings)
+        F *= self.Pf
         if self.box is not None:
             F = F * self.box
         im = sfft.irfft2(F, s=self.N)
         return im[:self.ny * k:k, :self.nx * k:k] * k ** 2 if k > 1 else im[:self.ny, :self.nx]     # per image pixel, not per fine cell
-
-    def _render_point(self, x0, y0, re, n, q, theta):
-        a, s = mog(n)
-        Ny, Nx = self.N
-        yy, xx = np.mgrid[0:Ny, 0:Nx]
-        dx, dy = (xx - x0 + Nx / 2) % Nx - Nx / 2, (yy - y0 + Ny / 2) % Ny - Ny / 2
-        c, sn = np.cos(theta), np.sin(theta)
-        u, w = dx * c + dy * sn, (-dx * sn + dy * c) / q
-        r2 = u * u + w * w
-        im = sum(ak / (2 * np.pi * (sk * re) ** 2 * q) * np.exp(-0.5 * r2 / (sk * re) ** 2) for ak, sk in zip(a, s) if ak > 0)
-        out = sfft.irfft2(sfft.rfft2(im) * self.Pf, s=self.N)
-        return out[:self.ny, :self.nx]
 
 
 def _lsq(A, y):
@@ -385,13 +477,17 @@ def _per_band(x, names, what):
 
 
 def scale_psf(psf, s):
-    """The PSF stretched by factor s in width (unit sum, same stamp): P_s(x) = P(x / s) / s^2, cubic interpolation."""
+    """Stretch the signed PSF by s in width. Cubic interpolation with zero extension, same stamp, unit sum."""
     from scipy.ndimage import map_coordinates
-    p = np.asarray(psf, float)
+    if not np.isscalar(s) or not np.isfinite(s) or s <= 0:
+        raise ValueError("PSF scale must be positive and finite")
+    p = _unit_psf(psf)
+    if s == 1:
+        return p
     hy, hx = p.shape[0] // 2, p.shape[1] // 2
     yy, xx = np.mgrid[-hy:hy + 1, -hx:hx + 1]
-    out = np.clip(map_coordinates(p, [yy / s + hy, xx / s + hx], order=3, mode="constant"), 0, None)
-    return out / out.sum()
+    # grid-constant interpolates across the boundary. A tiny shrink should not drop a whole row.
+    return _unit_psf(map_coordinates(p, [yy / s + hy, xx / s + hx], order=3, mode="grid-constant"))
 
 
 def _bands(images, ivars, psfs, masks, k, has_pixel, sampling, bands=None):
@@ -403,11 +499,9 @@ def _bands(images, ivars, psfs, masks, k, has_pixel, sampling, bands=None):
     for im, iv, p, m in zip(*(_per_band(x, names, w) for x, w in ((images, "images"), (ivars, "ivars"), (psfs, "psfs"), (masks, "masks")))):
         if np.shape(iv) != np.shape(im) or (m is not None and np.shape(m) != np.shape(im)):
             raise ValueError("image, inverse variance and mask must have the same shape in each band")
-        im, iv = floats(im), floats(iv)                         # entries hidden by a masked array are missing pixels
-        iv = np.where(np.isfinite(im) & np.isfinite(iv) & (iv > 0), iv, 0.0)
         if m is not None:
-            iv = np.where(m, 0.0, iv)
-        out.append(Band(np.where(iv > 0, im, 0.0), iv, p, psf_oversample=k, psf_has_pixel=has_pixel, sampling=sampling))
+            iv = np.where(np.ma.filled(m, True), 0.0, floats(iv))
+        out.append(Band(im, iv, p, psf_oversample=k, psf_has_pixel=has_pixel, sampling=sampling))
     return out
 
 
@@ -421,7 +515,8 @@ def _start_re(prob, x0, y0, n0, fwhm_pix):
 def psf_fwhm(psf, oversample=1, up=16):
     """FWHM in image pixels from the area above half maximum, on the stamp Fourier-interpolated `up` times finer (round
     Gaussian or Moffat: exact to < 0.5 %; elliptical PSF: the geometric mean of the two axes)."""
-    p = np.asarray(psf, float)
+    oversample = _sampling_factor(oversample)
+    p = _unit_psf(psf)
     h = min(p.shape[0] // 2, p.shape[1] // 2, 20 * oversample)
     p = p[p.shape[0] // 2 - h:p.shape[0] // 2 + h + 1, p.shape[1] // 2 - h:p.shape[1] // 2 + h + 1]
     p = p / p.sum()
@@ -559,9 +654,7 @@ def _flux_var_shape(s):
 
 def _psf_response(bands, s, kw, h=0.01):
     """Derivative of every fitted parameter with respect to ln(PSF width), by linearisation."""
-    sb = [Band(b.data, b.ivar, scale_psf(b.psf, 1 + h), psf_oversample=b.k, sampling=b.sampling) for b in bands]
-    for b, b0 in zip(sb, bands):
-        b.box = b0.box
+    sb = [b._copy(psf=scale_psf(b.psf, 1 + h)) for b in bands]
     prob = _Problem(sb, **{a: c for a, c in kw.items() if a in _PKEYS})
     dr = (prob.resid(s["p"]) - s["prob"].resid(s["p"])) / h
     return -np.linalg.lstsq(s["jac"], dr, rcond=None)[0]
@@ -599,12 +692,7 @@ def _profile_upper(bands, x0, y0, fw, kw, chi2_min, dchi2, max_nfev, r_lo):
 
 
 def _rebanded(bands, scale):
-    out = []
-    for b in bands:
-        nb = Band(b.data, b.ivar, scale_psf(b.psf, scale) if scale != 1 else b.psf, psf_oversample=b.k, sampling=b.sampling)
-        nb.box = b.box
-        out.append(nb)
-    return out
+    return [b._copy(psf=scale_psf(b.psf, scale) if scale != 1 else b.psf) for b in bands]
 
 
 def noise_kernel(resid, ivar, use, half=4, clip=4.0):
@@ -655,9 +743,7 @@ def _bootstrap(bands, s, fw, kw, psf_fwhm_err, n_sim, seed, max_nfev, n_starts, 
             if kernels is not None and kernels[i].size > 1:
                 e = fftconvolve(e, kernels[i], mode="same")
             d = np.where(ok, d + e / np.sqrt(np.where(ok, b.ivar, 1)), 0.0)
-            nb = Band(d, b.ivar, b.psf, psf_oversample=b.k, sampling=b.sampling)
-            nb.box = b.box
-            sims.append(nb)
+            sims.append(b._copy(data=d))
         try:
             r = _measure(sims, s["x0"], s["y0"], fw, kw, max_nfev, n_starts)
             if not r["success"] or r["dof"] <= 0:
@@ -891,7 +977,8 @@ def render(shape, x0, y0, re, n, q=1.0, theta=0.0, flux=1.0, psf=None, oversampl
     `oversample` times finer than the pixels (centre_sub x centre_sub in the 3 x 3 fine cells round the centre: the cusp),
     convolved with the PSF interpolated onto that grid, then point-sampled at pixel centres (psf_has_pixel=True: an
     effective pixel PSF already holds the pixel) or summed over each pixel (False).  No PSF: the profile integrated over
-    pixels.  Total flux normalised analytically (light outside the stamp is lost).  Checked against GalSim: see
+    pixels.  The input PSF is a centred finite odd-sized stamp. Signed sidelobes and interpolation
+    ringing are retained. Total flux normalised analytically (light outside the stamp is lost). Checked against GalSim: see
     docs/VALIDATION.md.  Any output is SYNTHETIC."""
     from scipy.special import gamma
     k = int(oversample) | 1
@@ -918,12 +1005,13 @@ def render(shape, x0, y0, re, n, q=1.0, theta=0.0, flux=1.0, psf=None, oversampl
     G *= norm / k ** 2                                          # flux per fine cell
     if psf is None:
         return G.reshape(ny, k, nx, k).sum(axis=(1, 3))
-    p = np.asarray(psf, float)
+    p = _unit_psf(psf)
     from scipy.signal import fftconvolve
     py, px = p.shape[0] * (k - 1) // 2, p.shape[1] * (k - 1) // 2   # odd stamp times odd k: zero frequency stays central
-    P = np.real(sfft.fftshift(sfft.ifft2(sfft.ifftshift(np.pad(sfft.fftshift(sfft.fft2(sfft.ifftshift(p / p.sum()))), ((py, py), (px, px)))))))
-    P = np.clip(P, 0, None)                                     # the PSF on the fine grid (band-limited interpolation)
-    P /= P.sum()
+    # Fourier padding preserves DC. Rectifying the fine grid and normalising again
+    # would lower the core, even for strictly positive native Moffat samples.
+    ft = sfft.fftshift(sfft.fft2(sfft.ifftshift(p)))
+    P = np.real(sfft.fftshift(sfft.ifft2(sfft.ifftshift(np.pad(ft, ((py, py), (px, px)))))))
     C = fftconvolve(G, P, mode="same")
     if psf_has_pixel:
         return C[(k - 1) // 2::k, (k - 1) // 2::k] * k * k        # value of (galaxy * pixel PSF) at the pixel centre
@@ -965,7 +1053,7 @@ def degrade(image, var, psf_in, fwhm_out, pixscale_in, pixscale_out, x0, y0, bet
     rng = rng or np.random.default_rng(0)
     img = np.asarray(image, float)
     ratio = pixscale_out / pixscale_in
-    K = moffat_psf(fwhm_out / pixscale_in, beta) if kernel is None else np.asarray(kernel, float) / np.sum(kernel)
+    K = moffat_psf(fwhm_out / pixscale_in, beta) if kernel is None else _unit_psf(kernel)
     conv = _box_sum(fftconvolve(img, K, mode="same"), ratio)
     nout = size_out or (int(np.floor(min(img.shape) / ratio)) | 1)
     ic = nout // 2
@@ -977,17 +1065,17 @@ def degrade(image, var, psf_in, fwhm_out, pixscale_in, pixscale_out, x0, y0, bet
     s_tot = s_exist if sigma_out is None else max(float(sigma_out), s_exist)
     if sigma_out is not None and sigma_out > s_exist:
         out = out + rng.normal(0, np.sqrt(sigma_out ** 2 - s_exist ** 2), out.shape)
-    p = np.asarray(psf_in, float)
-    H = int(np.ceil(4 * fwhm_out / pixscale_in + ratio)) + p.shape[0] // 2
+    p = _unit_psf(psf_in)
+    H = max(K.shape) // 2 + int(np.ceil(ratio)) + max(p.shape) // 2
     big = np.zeros((2 * H + 1, 2 * H + 1))
-    h = p.shape[0] // 2
-    big[H - h:H + h + 1, H - h:H + h + 1] = p / p.sum()
+    hy, hx = p.shape[0] // 2, p.shape[1] // 2
+    big[H - hy:H + hy + 1, H - hx:H + hx + 1] = p
     pc = _box_sum(fftconvolve(big, K, mode="same"), ratio)
     nps = int(np.floor((2 * H + 1) / ratio)) | 1
     g = H + (np.arange(nps) - nps // 2) * ratio
     PY, PX = np.meshgrid(g, g, indexing="ij")
-    psf_out = np.clip(map_coordinates(pc, [PY, PX], order=3), 0, None)
-    return dict(image=out, ivar=np.full(out.shape, 1 / s_tot ** 2), psf=psf_out / psf_out.sum(), x0=float(ic), y0=float(ic),
+    psf_out = _unit_psf(map_coordinates(pc, [PY, PX], order=3))
+    return dict(image=out, ivar=np.full(out.shape, 1 / s_tot ** 2), psf=psf_out, x0=float(ic), y0=float(ic),
                 sigma_existing=s_exist, kernel_fwhm_arcsec=float(fwhm_out), SYNTHETIC_noise=sigma_out is not None)
 
 
@@ -1115,7 +1203,8 @@ def _moffat(xx, yy, x0, y0, fwhm, beta, g1, g2):
     return (beta - 1) / (np.pi * a * a) * (1 + (u * u + v * v) / a ** 2) ** (-beta)
 
 
-def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, max_dev=0.12, core=True):
+def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, max_dev=0.12, core=True,
+             psf_oversample=1):
     """PSF of an image from its own stars: one elliptical Moffat (width, beta, two shears) fitted to all stars (x, y) at
     once, each with its own centre, flux and constant sky.  It is the PSF of the image as delivered: detector pixel,
     stacking and resampling included.  floor: share of each star's peak added to the noise, so that a bright star does not
@@ -1123,13 +1212,26 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
     Moffats: without it n = 4 galaxies come out 0.03-0.07 dex too large).  Stars within `half` pixels of the edge or with masked cores are left out, and so is, one at
     a time, any object whose own width is more than max_dev from the median width of the others (a galaxy or a blend that
     the catalogue calls a star); two objects that disagree by more than that decide nothing.
-    Returns None below min_stars, else dict(psf (unit sum), fwhm_pix, beta, shear, scales (width of each star relative to
-    the common one), width_sd (their SD: how much the PSF varies between these stars), n_stars, n_dropped)."""
+    psf_oversample=k evaluates the fitted effective response at k samples per detector pixel. Pass the same
+    k and psf_has_pixel=True to the renderer. This assumes that one continuous response describes all the
+    stars. Check the measured phases and widths or use independent calibration stars to test this assumption.
+    Returns None below min_stars, else dict(psf (unit sum), fwhm_pix (detector pixels), beta, shear, scales
+    (width of each star relative to the common one), width_sd, n_stars, n_dropped, psf_oversample,
+    psf_has_pixel, star_indices (indices into xys), star_xy (fitted image coordinates, aligned with scales),
+    phase_resultant). The last pair is the mean resultant length of the fitted fractional
+    pixel coordinates on each axis. Near one means little phase diversity on that axis."""
+    k = _sampling_factor(psf_oversample)
     yy, xx = np.mgrid[:2 * half + 1, :2 * half + 1]
     image, ivar = floats(image), floats(ivar)
-    st = []
-    for x, y in xys:
+    seen = set()
+    st, origins, indices = [], [], []
+    for index, (x, y) in enumerate(xys):
+        if not (np.isfinite(x) and np.isfinite(y)):
+            continue
         ix, iy = int(round(x)), int(round(y))
+        if (ix, iy) in seen:
+            continue
+        seen.add((ix, iy))
         if min(ix, iy) < half or ix + half >= image.shape[1] or iy + half >= image.shape[0]:
             continue
         sl = (slice(iy - half, iy + half + 1), slice(ix - half, ix + half + 1))
@@ -1143,6 +1245,8 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
             continue
         w = np.where(valid, 1 / np.sqrt(1 / np.where(valid, iv, 1.0) + (floor * pk) ** 2), 0.0)
         st.append((np.where(valid, d, 0.0), w, x - ix + half, y - iy + half))
+        origins.append((ix - half, iy - half))
+        indices.append(index)
     if len(st) < min_stars:
         return None
 
@@ -1163,7 +1267,7 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
         if len(st) <= max(min_stars, 2):
             return None
         j = int(np.argmax(dev))
-        st.pop(j), alone.pop(j)
+        st.pop(j), alone.pop(j), origins.pop(j), indices.pop(j)
         n_dropped += 1
     p0 = np.r_[np.median(alone), np.log(1.8), 0.0, 0.0, np.ravel([a[2:4] for a in st])]
     r = least_squares(lambda p: np.concatenate([one(j, p[4 + 2 * j], p[5 + 2 * j], *p[:4]) for j in range(len(st))]), p0,
@@ -1173,7 +1277,8 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
     lf, lb, g1, g2 = r.x[:4]
     sc = [float(np.exp(least_squares(lambda q: one(j, q[1], q[2], lf + q[0], lb, g1, g2), [0.0, *r.x[4 + 2 * j:6 + 2 * j]], x_scale="jac").x[0]))
           for j in range(len(st))]
-    Y, X = np.mgrid[-stamp_half:stamp_half + 1, -stamp_half:stamp_half + 1]
+    half_grid = k * stamp_half
+    Y, X = np.mgrid[-half_grid:half_grid + 1, -half_grid:half_grid + 1] / k
     P = _moffat(X, Y, 0.0, 0.0, np.exp(lf), 1.5 + np.exp(lb), g1, g2)
     if core:                              # what the Moffat misses: round Gaussians of fixed widths, shared by all stars (linear)
         sig = np.exp(lf) * FWHM_TO_SIGMA * np.array([0.45, 0.65, 0.95, 1.4, 2.0, 3.0])
@@ -1194,9 +1299,89 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
         co = np.linalg.lstsq(np.vstack([A, ridge]), np.r_[b, np.zeros(sig.size)], rcond=None)[0][:sig.size]
         R2 = X ** 2 + Y ** 2
         P = np.clip(P + sum(a * np.exp(-0.5 * R2 / q ** 2) / (2 * np.pi * q ** 2) for a, q in zip(co, sig)), 0, None)
-    return dict(psf=P / P.sum(), fwhm_pix=float(np.exp(lf)), beta=float(1.5 + np.exp(lb)), shear=(float(g1), float(g2)),
+    phase = np.abs(np.mean(np.exp(2j * np.pi * r.x[4:].reshape(-1, 2)), axis=0))
+    return dict(psf=_unit_psf(P), fwhm_pix=float(np.exp(lf)), beta=float(1.5 + np.exp(lb)), shear=(float(g1), float(g2)),
+                psf_oversample=k, psf_has_pixel=True, phase_resultant=tuple(map(float, phase)),
                 scales=np.array(sc), width_sd=float(np.std(sc, ddof=1)) if len(sc) > 1 else np.nan, n_stars=len(st),
-                n_dropped=n_dropped)
+                n_dropped=n_dropped, star_indices=np.array(indices),
+                star_xy=np.asarray(origins) + r.x[4:].reshape(-1, 2))
+
+
+def local_psf(calibration, x, y):
+    """Optional width interpolation for an effective PSF returned by star_psf.
+
+    Supply the target (x, y) in the same zero-based detector coordinates as star_xy. Fit a
+    plane to log(scales) using at least six distinct retained stars. Require the target in
+    their convex hull, lower leave-one-out RMS than both a fitted constant and the unscaled
+    PSF, and the same sign of the adjustment after leaving out any one star. This tests
+    the width interpolation conditional on the common fitted shape. It cannot validate
+    spatial changes in the core, ellipticity or wings. Check on independent stars.
+
+    Returns a dict with psf, psf_oversample, psf_has_pixel, fwhm_pix, scale (applied width
+    ratio), supported, status, proposed_scale (before the predictive checks), gradient
+    (natural log width per detector pixel), loo_range (extrema of omitted-star predictions
+    of the target scale), and loo_rms, constant_rms, common_rms (log widths). Unavailable
+    diagnostics are None. If unsupported, psf and fwhm_pix retain their common values.
+    """
+    from scipy.spatial import ConvexHull, QhullError
+
+    p = _unit_psf(calibration["psf"])
+    k = _sampling_factor(calibration["psf_oversample"])
+    xy, s = floats(calibration["star_xy"]), floats(calibration["scales"])
+    fw = floats(calibration["fwhm_pix"])
+    pos = np.array([floats(x), floats(y)])
+    if pos.shape != (2,) or not np.isfinite(pos).all():
+        raise ValueError("Target (x, y) must be finite scalar detector coordinates")
+    if (s.ndim != 1 or xy.shape != (s.size, 2) or calibration["n_stars"] != s.size
+            or not np.isfinite(xy).all() or not np.isfinite(s).all() or np.any(s <= 0)):
+        raise ValueError("Need aligned finite star_xy and positive scales for all n_stars")
+    if fw.ndim or not np.isfinite(fw) or fw <= 0 or not calibration["psf_has_pixel"]:
+        raise ValueError("Need an effective PSF with positive finite fwhm_pix")
+    n = len(s)
+    out = dict(psf=p, psf_oversample=k, psf_has_pixel=True, fwhm_pix=float(fw), n_stars=n,
+               scale=1., supported=False, status="too_few", proposed_scale=None, gradient=None,
+               loo_range=None, loo_rms=None, constant_rms=None, common_rms=None)
+    if n < 6:
+        return out
+    out["status"] = "geometry"
+    if len(np.unique(xy, axis=0)) < n:
+        return out
+    centre, extent = xy.mean(axis=0), np.ptp(xy, axis=0).max()
+    z = (xy - centre) / extent
+    design = np.column_stack([np.ones(n), z])
+    u, sv, vt = np.linalg.svd(design, full_matrices=False)
+    gap = 1. - np.sum(u*u, axis=1)
+    if sv[-1] <= 1.e-6 * sv[0] or gap.min() <= 1.e-8:
+        return out
+    try:
+        edges = ConvexHull(z).equations
+    except QhullError:
+        return out
+    target = (pos - centre) / extent
+    if np.any(edges[:, :2] @ target + edges[:, 2] > 1.e-12):
+        return dict(out, status="outside")
+    log_s = np.log(s)
+    inverse = (vt.T / sv) @ u.T
+    coef = inverse @ log_s
+    at = np.r_[1., target]
+    proposal = at @ coef
+    # Deleting row i subtracts column i of the pseudoinverse times its PRESS residual.
+    residual = (log_s - design @ coef) / gap
+    omitted = proposal - (at @ inverse) * residual
+    rms = float(np.sqrt(np.mean(residual**2)))
+    constant = float(np.std(log_s) * n / (n - 1))
+    common = float(np.sqrt(np.mean(log_s**2)))
+    lo, hi = float(omitted.min()), float(omitted.max())
+    out.update(loo_rms=rms, constant_rms=constant, common_rms=common, gradient=tuple(map(float, coef[1:] / extent)))
+    if max(abs(proposal), abs(lo), abs(hi)) > np.log(np.finfo(float).max):
+        return dict(out, status="unstable")
+    scale = float(np.exp(proposal))
+    out.update(proposed_scale=scale, loo_range=(float(np.exp(lo)), float(np.exp(hi))))
+    if rms + 1.e-12 >= min(constant, common):
+        return dict(out, status="no_gain")
+    if min(lo, proposal) <= 1.e-12 and max(hi, proposal) >= -1.e-12:
+        return dict(out, status="unstable")
+    return dict(out, status="ok", supported=True, scale=scale, fwhm_pix=float(fw)*scale, psf=scale_psf(p, scale))
 
 
 def psf_stars(cat, wcs, shape, band="r", half=20, mag=(17.5, 21.5), snr_min=100.0, isolation_arcsec=5.0, dmag=3.0):
@@ -1238,7 +1423,9 @@ def psf_from_stars(ra, dec, bands="griz", size_arcsec=120.0, layer="ls-dr10", ca
             p = star_psf(cut["image"][i], cut["ivar"][i], xy, min_stars=min_stars, **kw) if len(xy) >= min_stars else None
             if p is not None:
                 psfs[b] = p["psf"]
-                info[b] = dict(n_stars=p["n_stars"], fwhm_arcsec=p["fwhm_pix"] * cut["pixscale"], width_sd=p["width_sd"], beta=p["beta"], field_arcsec=size)
+                info[b] = dict(n_stars=p["n_stars"], fwhm_arcsec=p["fwhm_pix"] * cut["pixscale"], width_sd=p["width_sd"],
+                               beta=p["beta"], field_arcsec=size, psf_oversample=p["psf_oversample"],
+                               psf_has_pixel=True, phase_resultant=p["phase_resultant"])
     return psfs, info
 
 
@@ -1254,6 +1441,9 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
              the bands named).  'viewer': always the viewer's.  A flag says when the viewer's r stamp is less than 0.55 of the
              Tractor's psfsize_r wide: then the two are not on one pixel scale and the sizes are wrong.
     psfs     dict band -> PSF stamp to use instead
+    psf_oversample  sampling factor for given stamps or the fitted star model. The viewer only supplies a
+             native effective PSF. At finer sampling bands without enough stars are omitted with a flag.
+             Only explicitly supplied stamps can use psf_has_pixel=False.
     psf_fwhm_err  default: the star-to-star spread of the widths (0.02-0.1); 0.1 as soon as one band uses the viewer's PSF, which is
              right to 2 % in most bands and 14-24 % off in about one in four; 0.03 for given stamps
     The cutout is resampled by the viewer (noise correlated between pixels; ivar does not know): use calibrate=True with
@@ -1263,6 +1453,17 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
     size_arcsec default: max(30, 12 Tractor shape_r), at most 120; 120 at once if the galaxy turns out too large for that.
     Galaxies of R_e above 24" come back 'failed': give a larger size_arcsec."""
     from . import imphot, query
+    k = _sampling_factor(fit_kw.get("psf_oversample", 1))
+    has_pixel = fit_kw.get("psf_has_pixel", True)
+    if not isinstance(has_pixel, (bool, np.bool_)):
+        raise ValueError("psf_has_pixel must be boolean")
+    if not psfs:
+        if psf not in ("stars", "viewer"):
+            raise ValueError("psf must be 'stars' or 'viewer'")
+        if not has_pixel:
+            raise ValueError("PSFs from stars or the viewer already include the detector pixel")
+        if psf == "viewer" and k != 1:
+            raise ValueError("the viewer supplies only a native PSF (psf_oversample=1)")
     cat = query.legacy_surveys(ra, dec, radius=85.0 if psf == "stars" and not psfs else 60.0) if catalogue is None else catalogue
     row = None
     if cat is not None and len(cat):
@@ -1278,21 +1479,24 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
         return dict(status="failed", flags=["no band with data"], layer=cut["layer"])
     psfd, source, info = dict(psfs or {}), "given", {}
     if not psfs and psf == "stars":
-        psfd, info = psf_from_stars(ra, dec, "".join(want), layer=layer, catalogue=cat)
+        psfd, info = psf_from_stars(ra, dec, "".join(want), layer=layer, catalogue=cat, psf_oversample=k)
         source = "stars"
     lack = [] if psfs else [b for b in want if b not in psfd]
+    odd = []
+    if lack and k > 1:
+        odd.append(f"no oversampled PSF in {''.join(lack)}. Omitted those bands")
+        lack = []
     if lack:                                                         # asked for, or too few stars in some band
         source = "viewer" if psf != "stars" else f"stars (viewer: {''.join(lack)})" if len(lack) < len(want) else "viewer (too few stars)"
         got = imphot.legacy_psf(ra, dec, cut["layer"] if cut["layer"] != "ls-dr9-north" else layer, "".join(lack), pixscale=cut["pixscale"])
         psfd.update({b: got[b] for b in lack if b in got})
-    odd = []
     if "r" in lack and "r" in psfd and cat is not None and "psfsize_r" in cat and (cat["psfsize_r"] > 0).any():
         w, size_r = psf_fwhm(psfd["r"]) * cut["pixscale"], float(np.median(cat["psfsize_r"][cat["psfsize_r"] > 0]))
         if w < 0.55 * size_r:
             odd = [f"PSF: the viewer's r stamp is {w:.2f} arcsec wide, the Tractor's psfsize_r {size_r:.2f}: wrong pixel scale?"]
     use = [i for i, b in enumerate(cut["bands"]) if b in want and b in psfd]
     if not use:
-        return dict(status="failed", flags=["no PSF for any band with data"], layer=cut["layer"])
+        return dict(status="failed", flags=["no PSF for any band with data", *odd], layer=cut["layer"])
     ims, ivs = [cut["image"][i] for i in use], [cut["ivar"][i] for i in use]
     x0, y0 = cut["xy"]
     mask = np.zeros(ims[0].shape, bool)
@@ -1302,7 +1506,7 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
             px, py = cut["wcs"].world_to_pixel_values(sx, sy)
             mask |= imphot.disc_mask(mask.shape, px, py, srad / cut["pixscale"])
         other, _ = segment_mask(ims, ivs, x0, y0)
-        fwhm = min(psf_fwhm(psfd[cut["bands"][i]]) for i in use) * cut["pixscale"]
+        fwhm = min(psf_fwhm(psfd[cut["bands"][i]], oversample=k) for i in use) * cut["pixscale"]
         mask |= other | catalogue_mask(cat, cut["wcs"], mask.shape, ra, dec, fwhm, cut["pixscale"])
         yy, xx = np.mgrid[0:mask.shape[0], 0:mask.shape[1]]
         mask &= np.hypot(xx - x0, yy - y0) > fwhm / cut["pixscale"]          # never mask the target's core
@@ -1316,7 +1520,8 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
         g.update(psf_source=source, psf_info=info, flags=g["flags"] + odd)
         return g
     f["flags"] += odd
-    f.update(psf_source=source, psf_info=info, psf_fwhm_err=fit_kw["psf_fwhm_err"], bands_used="".join(cut["bands"][i] for i in use), masked_frac=float(mask.mean()), layer=cut["layer"], size_arcsec=size)
+    f.update(psf_source=source, psf_info=info, psf_fwhm_err=fit_kw["psf_fwhm_err"], psf_oversample=k, psf_has_pixel=bool(has_pixel),
+             bands_used="".join(cut["bands"][i] for i in use), masked_frac=float(mask.mean()), layer=cut["layer"], size_arcsec=size)
     rx = next((f.get(k) for k in ("re_arcsec", "re_marginal_arcsec", "re_upper_arcsec") if np.isfinite(f.get(k, np.nan))), np.nan)
     if np.isfinite(rx) and sys_floor:
         x = rx / min(f["fwhm_arcsec"].values())

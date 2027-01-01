@@ -74,11 +74,30 @@ def cache_folder():
     return query.cache_dir() / "templates"
 
 
+def _digest(p, stamp):
+    digest = hashlib.sha256()
+    with p.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            digest.update(chunk)
+    return digest.digest()
+
+
+_stable_digest = lru_cache(maxsize=64)(_digest)
+
+
 def _file_key(filename):
     """Path and inexpensive change indicator for one in-memory template entry."""
     p = Path(filename).expanduser().resolve()
     s = p.stat()
-    return p, (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    stamp = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    # Some shared file systems only record whole seconds. An in-place
+    # rewrite of the same length can then leave every field unchanged.
+    # Once that second has passed (with margin for clock skew), cache
+    # the digest as well so each galaxy need not read the templates.
+    if s.st_mtime_ns % 10**9 == s.st_ctime_ns % 10**9 == 0:
+        recent = time.time_ns() <= max(s.st_mtime_ns, s.st_ctime_ns) + 5 * 10**9
+        stamp += ((_digest if recent else _stable_digest)(p, stamp),)
+    return p, stamp
 
 
 def _grid_key(what, filename=None):
@@ -108,13 +127,16 @@ def _check_cached(what, filename, sha, stamp):
     """Check a copied grid once per file revision. EAZY has no model metadata, so use its pinned file digests."""
     try:
         if what == "eazy":
-            if hashlib.sha256(filename.read_bytes()).hexdigest() != sha:
+            digest = stamp[-1] if isinstance(stamp[-1], bytes) else _digest(filename, stamp)
+            if digest.hex() != sha:
                 raise ValueError("template version or order differs")
         else:
             with np.load(filename, allow_pickle=False) as a:
                 _check_bc03(what, a)
     except (ValueError, OSError, KeyError, TypeError, EOFError, zipfile.BadZipFile, zlib.error) as e:
         from . import query
+        if what == "projected":
+            raise query.SourceDown(f"{filename}: invalid projected template ({e}). Rebuild with sedgrids.build_projected.") from e
         raise query.SourceDown(f"{filename}: invalid {what} template ({e}). Replace this copy or move it aside and run "
                                "`sncandler data --sed --get`") from e
 
@@ -282,6 +304,42 @@ def build(raw, folder):
     _build_verified(raw, folder)
 
 
+def build_projected(folder, *, wheel=None, resolution=400, download=False):
+    """Build a separate, experimental SED library and return its path.
+
+    Use a local Bagpipes 1.3.6 wheel or verified installed grids. Set
+    download=True to allow fetching the pinned wheel when needed. The
+    environment's no-download switch takes precedence. Load the result
+    with hostsed.projected_grid. Standard caches are never replaced.
+    """
+    from . import _env
+
+    if not isinstance(resolution, (int, np.integer)) or resolution not in (400, 800):
+        raise ValueError("resolution must be 400 or 800")
+    if not isinstance(download, bool):
+        raise ValueError("download must be True or False")
+    raw = _installed_grids() if wheel is None else None
+    if raw is None:
+        if wheel is None:
+            if not download or _env("NO_DOWNLOAD"):
+                raise Missing("Supply the Bagpipes 1.3.6 wheel or installed grids, or enable the optional 248 MB download.")
+            archive = io.BytesIO(_get(*WHEEL, 1800))
+        else:
+            archive, stamp = _file_key(wheel)
+            if _digest(archive, stamp).hex() != WHEEL[1]:
+                raise ValueError("Bagpipes wheel checksum differs")
+        with zipfile.ZipFile(archive) as z:
+            raw = {n: z.read(INSIDE + n) for n in GRID_SHA}
+    if not _expected_version(raw):
+        raise ValueError("Bagpipes source grid checksum differs")
+    contents = _projected(_Raw(raw), raw[LINE_WAVES], int(resolution))
+    _check_bc03("projected", contents)
+    dst = Path(folder).expanduser() / f"ssp_bc03_projected_v1_R{resolution}.npz"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _write(dst, lambda t: np.savez_compressed(t, **contents))
+    return dst
+
+
 def _build_verified(raw, folder):
     folder, r = Path(folder), _Raw(raw)
     folder.mkdir(parents=True, exist_ok=True)
@@ -300,6 +358,35 @@ def _ssp_meta(R=200.0, t_bc=1e7):
                 mass="live_frac: mass in LIVING stars per formed mass, 0.46 at 10 Gyr for solar Z; remnants are not included (about 0.1 dex more for an old population)",
                 built="by sncandler.sedgrids")
     return json.dumps(meta)
+
+
+def _projected_meta(resolution):
+    meta = json.loads(_ssp_meta())
+    meta.update(resolution=resolution, sampling=f"projected-v1-R{resolution}",
+                units="stellar, nebular continuum: Lsun per Angstrom per Msun formed in each age bin; "
+                      "line_power: Lsun per Msun formed; lam: rest Angstrom, nonuniform; age: yr; Z: solar units")
+    return meta
+
+
+def _projected(r, line_list, resolution):
+    from . import _projection as P
+
+    lam = P.nodes(_wavelengths(resolution), r.line_lam)
+    m = P.matrix(r.lam, lam)
+    stellar = np.stack([(m @ (r.W @ f).T).T for f in r.flux])
+    n = int((r.edges < 1.e7).sum())
+    share = (1.e7 - r.edges[n-1]) / (r.edges[n] - r.edges[n-1])
+    cont = P.matrix(r.neb_lam, lam)
+    neb = np.stack([(cont @ c[:n].T).T for c in r.continuum])
+    lines = np.stack([v[:n] for v in r.lines])
+    neb[:, -1] *= share
+    lines[:, -1] *= share
+    live = np.stack([np.interp(r.age, r.ages, r.live[:, i]) for i in range(len(METALS))])
+    result = dict(lam=lam, age=r.age, age_edges=r.edges, Z=METALS, stellar=stellar.astype(np.float32),
+                  nebular=neb.astype(np.float32), line_power=lines.astype(np.float32),
+                  line_list=np.frombuffer(line_list, dtype=np.uint8), live_frac=live.astype(np.float32))
+    result["meta"] = json.dumps(dict(_projected_meta(resolution), digest=P.digest(result)))
+    return result
 
 
 def _ssp(r, R=200.0, t_bc=1e7):
@@ -359,19 +446,33 @@ def _check_bc03(what, a):
     age, edges = age_bins()
     axes = dict(age=age, Z=METALS)
     nz, nt = len(METALS), len(age)
-    expected = json.loads(_ssp_meta() if what == "ssp" else _index_meta())
     meta = json.loads(str(a["meta"]))
     if not isinstance(meta, dict):
         raise ValueError("invalid meta")
+    if what == "projected":
+        from . import _projection as P
+        resolution = meta.get("resolution")
+        if not isinstance(resolution, int) or resolution not in (400, 800):
+            raise ValueError("invalid resolution")
+        expected = _projected_meta(resolution)
+        raw = a["line_list"].tobytes()
+        if hashlib.sha256(raw).hexdigest() != GRID_SHA[LINE_WAVES]:
+            raise ValueError("different line list")
+        lines = np.atleast_1d(np.loadtxt(io.BytesIO(raw)))
+    else:
+        expected = json.loads(_ssp_meta() if what == "ssp" else _index_meta())
     # Older index grids have the same values. Their description left the factor c implicit.
     if what == "index" and meta.get("units") == expected["units"].replace(_DN_UNITS, "hostspec's F_nu band means"):
         meta["units"] = expected["units"]
     if any(meta.get(k) != v for k, v in expected.items() if k != "built"):
         raise ValueError("meta differs from the expected model or band definitions")
-    if what == "ssp":
-        axes.update(age_edges=edges, lam=_wavelengths())
-        nw = len(axes["lam"])
-        shapes = dict(stellar=(nz, nt, nw), nebular=(nz, int((edges < 1e7).sum()), nw), live_frac=(nz, nt))
+    if what in ("ssp", "projected"):
+        lam = _wavelengths() if what == "ssp" else P.nodes(_wavelengths(resolution), lines)
+        axes.update(age_edges=edges, lam=lam)
+        nw, ny = len(lam), int((edges < 1e7).sum())
+        shapes = dict(stellar=(nz, nt, nw), nebular=(nz, ny, nw), live_frac=(nz, nt))
+        if what == "projected":
+            shapes["line_power"] = (nz, ny, len(lines))
     else:
         axes["sigma"] = np.asarray(SIGMAS)
         keys = ["dn_b", "dn_r"] + [f"{nm}_{k}" for nm in expected["indices"] for k in ("mb", "mr", "s0", "s1", "s2")]
@@ -386,3 +487,10 @@ def _check_bc03(what, a):
             raise ValueError(f"invalid {key} array")
         if key == "live_frac" and np.any((x < 0) | (x > 1)):
             raise ValueError("invalid live_frac mass fraction")
+        if what == "projected" and (x < 0).any():
+            raise ValueError(f"negative {key}")
+    if what == "projected":
+        if not np.allclose(a["lam"], lam, rtol=4.e-14, atol=0.):
+            raise ValueError("different projected wavelengths")
+        if meta.get("digest") != P.digest(a):
+            raise ValueError("projected grid digest differs")

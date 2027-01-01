@@ -103,13 +103,99 @@ def test_a_centre_inside_the_wider_circle_of_another_redshift_is_kept(archives):
     assert (d.host.flux_r, d.klass) == (e.host.flux_r, e.klass)
 
 
+def test_noirlab_release_keys_are_distinct_and_exact():
+    # Scalar checks against NOIRLab TAP ls_dr{9,10,11}.photo_z. No external queries in tests.
+    t = pd.DataFrame([(9011, 639242, 23), (10000, 318856, 55), (11010, 318856, 53)],
+                     columns=["release","brickid","objid"])
+    assert H._tractor_ids(t).tolist() == [9907741171253271, 10995450622509111, 48423829466251317]
+    for release,bits in ((9011,16),(10000,20),(10002,20),(11010,22)):
+        row = t.iloc[:1].assign(release=release, objid=(1 << bits) - 1)
+        assert H._tractor_ids(row)[0] % (1 << bits) == (1 << bits) - 1
+        with pytest.raises(ValueError):
+            H._tractor_ids(row.assign(objid=1 << bits))
+
+
+def test_ls_reference_redshift_can_be_photometric():
+    # COSMOS2015 (Laigle+16) is a photo-z catalogue. DESI-COSMOS is spectroscopy.
+    t = pd.DataFrame([src(i,0,10,1,i,z_spec=.25,survey=survey,z_phot_l95=.1,z_phot_u95=.4,z_phot_median=.26)
+                      for i,survey in enumerate(["COSMOS2015"," cosmos2015 ",b"COSMOS2015 ", "DESI-COSMOS","SDSS"])])
+    g = H.candidates_from_tractor(t)
+    assert g.zspec.isna().tolist() == [True,True,True,False,False]
+    assert g.zspec_src.iloc[3] == "LS:DESI-COSMOS" and g.zspec.iloc[4] == .25
+    assert g.zphot.eq(.26).all()
+
+
+def test_dr11_uses_the_catalogue_ids_in_host_decisions():
+    """SYNTHETIC rows include adjacent identifiers above the precision of a double."""
+    t = pd.DataFrame([src(1, 0, 30, 1., k, release=release, brickid=345678)
+                      for k,release in ((1, 10000), (1, 11010), (2, 11010), (80000, 11011))]).drop(columns="ls_id")
+    ids = [(10000 << 40) | (345678 << 20) | 1] + [(rel << 42) | (345678 << 22) | n for rel,n in [(11010,1),(11010,2),(11011,80000)]]
+    for table in (t, t.assign(ls_id_dr11=pd.array([pd.NA, *ids[1:]], dtype="Int64"))):
+        cand = H.candidates_from_tractor(table)
+        assert cand.source_id.tolist() == ids and str(cand.source_id.dtype) == "Int64"
+    bad = t.iloc[1:2].assign(ls_id_dr11=ids[2])
+    with pytest.raises(ValueError, match="ls_id_dr11"):
+        H.candidates_from_tractor(bad)
+
+
+def test_dr11_photo_z_uses_the_right_release_per_row(monkeypatch):
+    from astropy.table import Table
+    rows = ls_table(src(1, 0, 100, 2.5, 1, release=11010),
+                    src(2, 0, 70, 1., 2, release=10000), src(3, 0, 80, 1.5, 3, release=9011)).drop(columns="ls_id")
+    buf = io.BytesIO()
+    Table.from_pandas(rows).write(buf, format="fits")
+    monkeypatch.setattr(Q, "fetch", lambda *a, **kw: buf.getvalue())
+    ids = [(11010 << 42) | (1 << 22) | 1, (10000 << 40) | (1 << 20) | 2, (9011 << 40) | (1 << 16) | 3]
+    def redshifts(service, statement, have, **kw):
+        i = next(i for i,v in enumerate(("ls_dr11", "ls_dr10", "ls_dr9")) if v + ".photo_z" in statement)
+        key = "ls_id_dr11" if i==0 else "ls_id"
+        assert f"WHERE {key} IN ({ids[i]})" in statement
+        assert have[0] == key
+        if i==1:
+            raise Q.SourceDown("SYNTHETIC DR10 outage")
+        return pd.DataFrame({key: [ids[i]], "release": [rows.release[i]], "brickid": [1], "objid": [i+1],
+                             "z_phot_median": [.2+i*.1], "z_spec": [-99.0], "survey": ["SYNTHETIC"]})
+    monkeypatch.setattr(Q, "tap", redshifts)
+    with pytest.warns(UserWarning, match="no photo-z"):
+        out = Q.legacy_surveys(RA, DEC, photo_z=True, layers=("ls-dr11",))
+    assert out.ls_id.tolist() == ids
+    np.testing.assert_allclose(out.z_phot_median, [.2,np.nan,.4], equal_nan=True)
+    assert len(out.attrs["down"]) == 1
+
+
+def test_photo_z_does_not_duplicate_or_round_profiles(monkeypatch):
+    from astropy.table import Table
+    rows = ls_table(src(1, 0, 100, 2.5, 1, release=10000)).drop(columns="ls_id")
+    buf = io.BytesIO()
+    Table.from_pandas(rows).write(buf, format="fits")
+    monkeypatch.setattr(Q, "fetch", lambda *a, **kw: buf.getvalue())
+    key = (10000 << 40) | (1 << 20) | 1
+    for ids in ([key, key], [float(key)]):
+        monkeypatch.setattr(Q, "tap", lambda *args, **kw: pd.DataFrame(dict(ls_id=ids, z_phot_median=.3)))
+        with pytest.warns(UserWarning, match="no photo-z"):
+            out = Q.legacy_surveys(RA, DEC, photo_z=True)
+        assert out.ls_id.tolist() == [key] and out.attrs["down"]
+        assert "z_phot_median" not in out or out.z_phot_median.isna().all()
+
+
+def test_reject_a_photo_z_with_the_requested_id_but_a_different_profile(monkeypatch):
+    t = pd.DataFrame([src(1,0,100,2.,7,release=10000)]).drop(columns="ls_id")
+    t["ls_id"] = H._tractor_ids(t)
+    answer = t[["ls_id","release","brickid","objid"]].assign(objid=8,z_phot_median=.1)
+    monkeypatch.setattr(Q, "tap", lambda *args, **kw: answer)
+    with pytest.warns(UserWarning,match="no photo-z"):
+        out = Q._legacy_photo_z(t)
+    assert "z_phot_median" not in out and out.attrs["down"]
+
+
 def test_a_failed_photo_z_is_an_outage_of_the_row(monkeypatch, tmp_path):
     from astropy.table import Table
     rows = ls_table(src(5, 0, 100, 2.5, 1), src(-6, 0, 80, 2.8, 2)).drop(columns="ls_id").assign(brick_primary=True)
     buf = io.BytesIO()
     Table.from_pandas(rows).write(buf, format="fits")
     ids = [(9010 << 40) | (1 << 16) | k for k in (1, 2)]
-    photo = pd.DataFrame(dict(ls_id=ids, z_phot_l95=[.35, .01], z_phot_median=[.45, .06], z_phot_u95=[.55, .12], z_spec=-99.0, survey=""))
+    photo = pd.DataFrame(dict(ls_id=ids, release=9010, brickid=1, objid=[1,2], z_phot_l95=[.35, .01],
+                              z_phot_median=[.45, .06], z_phot_u95=[.55, .12], z_spec=-99.0, survey=""))
     up = []
 
     def fetch(url, params=None, check=None, **kw):
@@ -381,3 +467,33 @@ def test_the_wide_circle_has_limits():
     assert named(.3, 20, 6) and not named(.3, 25, 6)             # 89 and 111 kpc: rules.max_kpc
     assert not named(.05, 45, 10, H.RULES)                       # the original rule keeps its circle
     assert H.in_circle(np.array([5.0]), np.array([9.0]), .05, H.NEARBY).all()
+
+
+def test_truncated_ps1_cannot_prove_no_host_and_fallback_survives_empty_profiles(archives):
+    cut = pd.DataFrame([dict(ps1(0, 0, 18.), ps1_truncated=True)])
+    asked = archives(pd.DataFrame(), ps=cut)
+    d, bad, tables = Q.find_host(RA, DEC, .06)
+    assert "ps1" in bad and "ps1" in tables["down"]
+    assert d.host and "ps1_truncated" in d.review_flags and "gaia" in asked
+    cut["KronRad"] = -999.
+    asked = archives(pd.DataFrame(), ps=cut)
+    d, bad, tables = Q.find_host(RA, DEC, .06)
+    assert {"nsc", "twomass_xsc"} <= set(s for s in asked if isinstance(s, str))
+    assert "ps1" in bad and d.status == "incomplete" and np.isnan(d.p_none)
+
+
+def test_ls_duplicate_and_missing_ps1_size_do_not_suppress_online_fallback(archives):
+    ls = ls_table(src(.5,0,30.,2.,1,kind="DUP"))
+    ps = pd.DataFrame([ps1(.1,0,19.,kron=-999.)])
+    asked = archives(ls, ps=ps)
+    d, bad, _ = Q.find_host(RA, DEC, .06)
+    assert not bad and {"gaia","nsc","twomass_xsc"} <= {s for s in asked if isinstance(s,str)}
+    assert d.status == "incomplete" and any("ps1_geometry" in why for why,_ in d.reasons)
+
+def test_only_a_retained_gaia_position_triggers_fallback_and_remains_in_raw_tables(archives):
+    t = ls_table(src(.1, 0, 15., 0., 1, kind="PSF", ref_cat="GE", flux_ivar_g=0., flux_ivar_r=0., flux_ivar_z=0.))
+    asked = archives(t)
+    d, bad, tables = Q.find_host(RA, DEC, .06)
+    assert not bad and {"gaia","nsc","twomass_xsc"} <= {s for s in asked if isinstance(s,str)}
+    assert d.status == "incomplete" and "unfitted_gaia" in d.review_flags
+    assert tables["ls"].ls_id.tolist() == [1] and len(tables["ls"]) == 1

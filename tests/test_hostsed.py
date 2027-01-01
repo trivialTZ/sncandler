@@ -198,6 +198,52 @@ class Assembly(unittest.TestCase):
                                   flux_g=10., flux_ivar_g=25., mw_transmission_g=.8, flux_r=0., flux_ivar_r=0.,
                                   release=9010, ls_id=9907736875173635, sep=.15)])
 
+    def test_explicit_ls_id_prevents_position_only_folding(self):
+        t = self.tractor()
+        t.loc[0, ["flux_r", "flux_ivar_r"]] = [5., 25.]
+        other = t.assign(ls_id=t.ls_id + 1, flux_r=100., dec=10.0002, sep=.72)
+        rows = pd.concat([t, other], ignore_index=True)
+        with mock.patch.object(H, "_ls_rows", return_value=rows):
+            by_position = H.assemble(30., 10., .2, sources="ls", ebv_sfd=.02)
+            pinned = H.assemble(30., 10., .2, sources="ls", ls_id=str(t.ls_id[0]), ebv_sfd=.02)
+            second = H.assemble(30., 10., .2, sources="ls", ls_id=other.ls_id[0], ebv_sfd=.02)
+        self.assertEqual(by_position.host["ls_id"], other.ls_id[0])
+        self.assertEqual(pinned.host["ls_id"], t.ls_id[0])
+        self.assertEqual(second.host["ls_id"], other.ls_id[0])
+        self.assertNotIn("folded_from_sep_arcsec", pinned.checks)
+        self.assertAlmostEqual(pinned.table.set_index("band").loc["decam_r", "flux"], 5. * 3.631 / (10**(-.4*H.mw_coefficient("decam_r")*.02)))
+
+    def test_explicit_ls_id_requires_one_exact_nearby_source(self):
+        t = self.tractor()
+        for rows in (pd.DataFrame(), t.assign(ls_id=t.ls_id+1), pd.concat([t, t],ignore_index=True), t.assign(type="DUP"),
+                     t.assign(sep=5., dec=10.0014), t.drop(columns="ls_id"), t.assign(ls_id=t.ls_id.astype(float))):
+            with self.subTest(cols=list(rows)), mock.patch.object(H, "_ls_rows", return_value=rows), \
+                    mock.patch.object(H, "galex_catalog", side_effect=AssertionError("must not measure a different galaxy")):
+                p = H.assemble(30., 10., .1, sources=("ls", "galex"), ls_id=t.ls_id[0])
+            self.assertTrue(p.checks["bad"])
+            self.assertFalse(p.table.fit.any())
+            self.assertEqual(p.checks["flags"][0]["code"], "ls_identity")
+            self.assertFalse(p.host)
+        for value in (float(t.ls_id[0]), 2.1, True, "1.4", "nan", -1):
+            with self.assertRaisesRegex(ValueError, "ls_id"), mock.patch.object(H, "_ls_rows", side_effect=AssertionError):
+                H.assemble(30., 10., .1, sources="ls", ls_id=value)
+
+    def test_explicit_ls_id_archive_down(self):
+        with mock.patch.object(H, "_ls_rows", side_effect=H.query.SourceDown("SYNTHETIC")):
+            p = H.assemble(30., 10., .2, sources="ls", ls_id=4)
+        self.assertTrue(p.checks["bad"])
+        self.assertTrue(p.table.status.eq("source_down").all())
+
+    def test_explicit_ls_id_cannot_switch_to_offset_atlas_galaxy(self):
+        from sncandler import bigphot
+        t = self.tractor()
+        g = dict(ra=30., dec=10.005, a25=60.)
+        with mock.patch.object(H, "_ls_rows", return_value=t), mock.patch.object(bigphot, "galaxy", return_value=g), \
+                mock.patch.object(bigphot, "assemble", side_effect=AssertionError("different galaxy")):
+            p = H.assemble(30., 10., .015, sources="ls", ls_id=t.ls_id[0])
+        self.assertEqual(p.host["ls_id"], t.ls_id[0])
+        self.assertTrue(p.checks["warnings"])
+
     def test_forced_images_do_not_silently_switch_to_catalogue_photometry(self):
         from sncandler import bigphot
         with mock.patch.object(bigphot, "galaxy", return_value=None), mock.patch.object(H, "_ls_rows", return_value=self.tractor()):
@@ -207,7 +253,7 @@ class Assembly(unittest.TestCase):
         self.assertFalse(ph.table.fit.any())
 
     def test_partial_optical_and_explicit_fit_switches(self):
-        p = pd.DataFrame([dict(gKronMag=17., gKronMagErr=.02, rKronMag=16.5, rKronMagErr=.02)])
+        p = pd.DataFrame([dict(ra=30., dec=10., gKronMag=17., gKronMagErr=.02, rKronMag=16.5, rKronMagErr=.02)])
         x = pd.DataFrame([{"J.ext": 12., "e_J.ext": .03, "_r": .1}])
         with mock.patch.object(H, "_ls_rows", return_value=self.tractor()), mock.patch.object(H, "ps1_kron", return_value=p), \
                 mock.patch.object(H.query, "vizier", return_value=x):
@@ -219,7 +265,7 @@ class Assembly(unittest.TestCase):
         self.assertFalse(use.ps1_g or use["2mass_j"])
 
     def test_dust_service_failure_preserves_transmissions_and_marks_unusable_bands(self):
-        p = pd.DataFrame([dict(gKronMag=17., gKronMagErr=.02)])
+        p = pd.DataFrame([dict(ra=30., dec=10., gKronMag=17., gKronMagErr=.02)])
         down = H.query.SourceDown("SYNTHETIC service outage")
         with mock.patch.object(H, "_ls_rows", return_value=self.tractor()), mock.patch.object(H, "ps1_kron", return_value=p), \
                 mock.patch.object(H.query, "irsa_ebv", side_effect=down), mock.patch.object(H, "galex_catalog", side_effect=down):
@@ -574,6 +620,30 @@ class Verdicts(unittest.TestCase):
             self.assertLessEqual(r[k + "_p16_tot"], r[k + "_p16"])
             self.assertGreaterEqual(r[k + "_p97.5_tot"], r[k + "_p97.5"])
         self.assertEqual(r["grade_logm"], r["grade"]["logm"])
+
+    def test_sparse_wise_mass(self):
+        """SYNTHETIC. A narrow posterior with only g, W1 and W2 needs another band."""
+        t = self.galaxy()
+        bands = ["decam_g", "wise_w1", "wise_w2"]
+        r = H.fit(t, 0.05, 0.05, bands=bands)
+        self.assertLess(r["logm_p84"] - r["logm_p16"], H.WEAK_MASS_DEX)
+        self.assertEqual(r["grade_logm"], "weak")
+        self.assertEqual(r["grade"]["logm"], "weak")
+        self.assertIn("sparse_wise", [f["code"] for f in r["flags"]])
+        more = H.fit(t, 0.05, 0.05, bands=bands + ["decam_i"])
+        self.assertEqual(more["grade_logm"], "ok")
+        self.assertNotIn("sparse_wise", [f["code"] for f in more["flags"]])
+        bad = H.fit(t, 0.05, 0.05, bands=bands, checks={"bad": True})
+        self.assertEqual(bad["grade_logm"], "bad")
+
+    def test_sparse_wise_keeps_low_signal_flux(self):
+        """SYNTHETIC. A noisy fourth measurement enters the fit without clearing the warning."""
+        t = self.galaxy()
+        t.loc[t.band == "decam_i", "err_total"] = t.loc[t.band == "decam_i", "flux"]
+        r = H.fit(t, 0.05, 0.05, bands=["decam_g", "decam_i", "wise_w1", "wise_w2"])
+        self.assertEqual(r["n_bands"], 4)
+        self.assertIn("sparse_wise", [f["code"] for f in r["flags"]])
+        self.assertEqual(r["grade_logm"], "weak")
 
     def test_broken_band_is_bad(self):
         """SYNTHETIC: one band from another aperture (five times too bright): no model fits; every grade bad."""

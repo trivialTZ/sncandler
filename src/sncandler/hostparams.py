@@ -306,7 +306,7 @@ def escape_terms(logm, re_kpc, n, d_dlr):
 
 
 def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic, z, logm=None,
-                sigma_pos_arcsec=0.0, sigma_logre=0.0, sigma_e=0.0, n_mc=0, seed=0):
+                sigma_pos_arcsec=0.0, sigma_logre=0.0, sigma_e=0.0, n_mc=0, seed=0, *, da_mpc=None):
     """Where the supernova sits in its host, from the Tractor ellipse (PA north through east, sky.tractor_ellipse).
 
     Returns a DataFrame: sep_arcsec, sep_kpc, d_dlr (separation over the fitted half-light ellipse radius toward the SN; no floor
@@ -314,7 +314,8 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
     3-D deprojection; no size enters it, and it is never below sep_kpc), q, measured (ellipse
     fitted), angle_major (0 = along the major axis, 90 = minor; nan unless measured and off-centre), angle_plane (in the
     disc plane, tan = tan(angle)/q; meaningful for discs), n, light_inside (light_fraction at d_DLR) and, with logm,
-    v_sn, v_re, dv.  Everything in kpc or km/s is nan where z <= 0.  With n_mc > 0 adds *_err columns (SD over draws of SN
+    v_sn, v_re, dv.  Everything in kpc or km/s is nan where z <= 0 unless an independent angular-diameter
+    distance da_mpc is given (scalar or column, in Mpc). With n_mc > 0 adds *_err columns (SD over draws of SN
     position, log R_e and e1/e2).  The errors are numbers or one value per supernova, zero by default; sigma(log R_e) is 0.075 dex against Euclid at z < 0.1, and Tractor's ivar is
     ~100 times too small.  The same z sets kpc for every row: use the distance redshift.  When the position error is
     comparable to the DLR, d_DLR near the centre is biased high (it is a length) and its SD error under-covers (tests).
@@ -328,13 +329,19 @@ def sn_position(sn_ra, sn_dec, host_ra, host_dec, type_, shape_r, e1, e2, sersic
     if logm is not None:
         logm = column(logm)
     num = [np.atleast_1d(column(v)) for v in (dx, dy, z, shape_r, e1, e2, sersic)]
-    shape = np.broadcast_shapes(t.shape, *(v.shape for v in num), np.shape(logm))
+    da = None if da_mpc is None else column(da_mpc)
+    shape = np.broadcast_shapes(t.shape, *(v.shape for v in num), np.shape(logm), np.shape(da))
     if len(shape) != 1:
         raise ValueError("sn_position needs scalar or single-column inputs")
     dx, dy, z, r, a1, a2, s = (np.array(np.broadcast_to(v, shape), float) for v in num)
     t = np.broadcast_to(t, shape)
     n = np.where(t == "DEV", 4.0, np.where(np.isin(t, ["EXP", "REX", "PSF"]) | ~(s > 0), 1.0, s))     # = measure.sersic_index
-    kpa = COSMO.kpc_per_arcsec(z)
+    if da is None:
+        kpa = COSMO.kpc_per_arcsec(z)
+    else:
+        if not np.all(np.isfinite(da) & (da > 0)):
+            raise ValueError("da_mpc must be finite and positive")
+        kpa = np.broadcast_to(da, shape) * 1.e3 * np.radians(1 / 3600.)
 
     def one(dx, dy, r, a1, a2, t=t):
         q, pa, meas = tractor_ellipse(t, r, a1, a2)[1:]

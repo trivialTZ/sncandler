@@ -50,13 +50,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from ._arrays import floats, median_nearest
+from ._arrays import floats, median_nearest, unsafe_float_id
 from scipy.optimize import least_squares, lsq_linear
 from scipy.sparse import csr_matrix
 from scipy.special import erf, ndtri
 from scipy.stats import ncx2
 
-from . import dustlaw
+from . import _aperture, dustlaw
 from .frames import air_to_vac, refractive_index, vac_to_air
 from .sky import C_KMS, COSMO
 
@@ -94,7 +94,9 @@ def rest_frame(table, z, *extra):
 
 # ------------------------------------------------------------------ readers -> one table
 def _table(wave_vac, flux, ivar, fwhm, **attrs):
-    t = pd.DataFrame(dict(wave_vac=wave_vac, flux=flux, ivar=np.where(np.isfinite(ivar), ivar, 0.0), fwhm=fwhm))
+    flux, ivar = floats(flux), floats(ivar)
+    good = np.isfinite(flux) & np.isfinite(ivar) & (ivar > 0)
+    t = pd.DataFrame(dict(wave_vac=wave_vac, flux=flux, ivar=np.where(good, ivar, 0.0), fwhm=fwhm))
     t.attrs.update(attrs)
     return t
 
@@ -115,45 +117,104 @@ def read_sdss(path):
                   fibre_radius=FIBRE_RADIUS["boss" if boss else "sdss"], **{k.lower(): v for k, v in meta.items()})
 
 
+def _desi_targetid(value):
+    """Check at the original precision, before int() can truncate or hide lost bits."""
+    if isinstance(value, str):
+        s = value.strip()
+        ok = s.isascii() and (s[1:] if s[:1] in ("+", "-") else s).isdecimal()
+    elif isinstance(value, (float, np.floating)):
+        ok = np.isfinite(value) and not unsafe_float_id(value) and value == np.trunc(value)
+    else:
+        ok = isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
+    if ok and -(2**63) <= int(value) < 2**63:
+        return int(value)
+    raise ValueError("targetid must be an exact signed 64-bit integer. Use integer or decimal text for large IDs.")
+
+
+def _desi_wave(values):
+    w = floats(values)
+    if w.ndim != 1 or len(w) < 2 or not (np.isfinite(w) & (w > 0)).all() or not (np.diff(w) > 0).all():
+        raise ValueError("DESI wavelength must be a finite, positive, strictly increasing vector")
+    return w
+
+
+def _desi_pixels(values, key, w):
+    a = floats(values)
+    if a.shape != w.shape:
+        raise ValueError(f"DESI {key} must have one value per wavelength")
+    return a
+
+
 def read_desi(path, targetid=None, resolution=None):
-    """DESI public (EDR / DR1) spectrum: a healpix coadd FITS (give targetid; B, R, Z arms merged by inverse variance
-    on their common grid, FWHM from the second moment of each resolution-matrix row) or a SPARCL record (a JSON file or
-    the record dict: wavelength, flux, ivar, mask, and wave_sigma when it was asked for).  FWHM = 2.3548 wave_sigma
-    (SPARCL's per-pixel Gaussian sigma in A); without it, from `resolution` R (lambda / R), else nan.  ivar = 0 where MASK != 0."""
+    """DESI public (EDR / DR1) spectrum. For a healpix coadd FITS give the exact targetid. B, R and Z arms
+    are merged by inverse variance on their common grid, FWHM from the second moment of the resolution kernel.
+    For a SPARCL record (JSON file or dict) provide wavelength, flux, ivar, mask and optional wave_sigma.
+    If targetid is requested the record must have that targetid. The separate specid identifies a spectrum.
+    FWHM = 2.3548 wave_sigma (Gaussian sigma in A), else from resolution R (lambda / R), else nan.
+    Masked or invalid flux and non-positive or non-finite inverse variance carry zero weight."""
     p = path if isinstance(path, dict) else Path(path)
     if isinstance(p, dict) or p.suffix == ".json":
         d = p if isinstance(p, dict) else json.loads(p.read_text())
-        w = np.asarray(d["wavelength"], float)
-        iv = np.where(np.asarray(d["mask"]) == 0, np.asarray(d["ivar"], float), 0.0)
+        tid = _desi_targetid(d["targetid"]) if d.get("targetid") is not None else None
+        if targetid is not None:
+            if tid is None:
+                raise ValueError("Cannot confirm targetid in a SPARCL record without targetid")
+            if tid != _desi_targetid(targetid):
+                raise KeyError(f"targetid {targetid} requested, found {tid}")
+        w = _desi_wave(d["wavelength"])
+        f, iv, mask = (_desi_pixels(d[k], k, w) for k in ("flux", "ivar", "mask"))
+        iv = np.where(mask == 0, iv, 0.0)
         if d.get("wave_sigma") is not None:
-            fw = FWHM * np.asarray(d["wave_sigma"], float)
+            sigma = _desi_pixels(d["wave_sigma"], "wave_sigma", w)
+            fw = FWHM * np.where(np.isfinite(sigma) & (sigma > 0), sigma, np.nan)
+        elif resolution is not None:
+            if not np.isscalar(resolution) or not np.isfinite(resolution) or resolution <= 0:
+                raise ValueError("DESI resolution must be a positive finite resolving power")
+            fw = w / resolution
         else:
-            fw = w / resolution if resolution else np.full(w.size, np.nan)
-        return _table(w, np.asarray(d["flux"], float), iv, fw, frame_in="vacuum", flux_unit=1e-17, source="DESI",
-                      fibre_radius=FIBRE_RADIUS["desi"], targetid=d.get("targetid", d.get("specid")), z=d.get("redshift"),
-                      lsf="wave_sigma" if d.get("wave_sigma") is not None else ("nominal R" if resolution else "none"))
+            fw = np.full(w.size, np.nan)
+        return _table(w, f, iv, fw, frame_in="vacuum", flux_unit=1e-17, source="DESI",
+                      fibre_radius=FIBRE_RADIUS["desi"], targetid=tid, specid=d.get("specid"), z=d.get("redshift"),
+                      lsf="wave_sigma" if d.get("wave_sigma") is not None else ("nominal R" if resolution is not None else "none"))
     from astropy.io import fits
+    tid = _desi_targetid(targetid)
     with fits.open(p, memmap=True) as h:
-        r = np.flatnonzero(np.asarray(h["FIBERMAP"].data["TARGETID"], np.int64) == int(targetid))
+        ids = np.asarray(h["FIBERMAP"].data["TARGETID"])
+        if ids.ndim != 1 or ids.dtype.kind not in "iu" or (ids.dtype.kind == "u" and np.any(ids > np.iinfo(np.int64).max)):
+            raise ValueError("FIBERMAP targetid must be a vector of exact 64-bit integers")
+        r = np.flatnonzero(ids.astype(np.int64, copy=False) == tid)
         if r.size != 1:
-            raise KeyError(f"targetid {targetid} found {r.size} times")
+            raise KeyError(f"targetid {tid} found {r.size} times")
         arms = []
         for cam in "BRZ":
-            w = np.asarray(h[f"{cam}_WAVELENGTH"].data, float)
-            R = np.clip(np.asarray(h[f"{cam}_RESOLUTION"].data[r[0]], float), 0, None)
+            w = _desi_wave(h[f"{cam}_WAVELENGTH"].data)
+            if np.any(np.diff(np.round(w, 3)) <= 0):
+                raise ValueError(f"DESI {cam} wavelength grid has duplicates within 0.001 A precision")
+            arrays = []
+            for col in ("FLUX", "IVAR", "MASK"):
+                key = f"{cam}_{col}"
+                a = h[key].data
+                if a.shape != (len(ids), len(w)):
+                    raise ValueError(f"DESI {key} must match FIBERMAP and wavelength dimensions")
+                arrays.append(np.asarray(a[r[0]], float))
+            f, iv, mask = arrays
+            data = h[f"{cam}_RESOLUTION"].data
+            if data.ndim != 3 or data.shape[0] != len(ids) or data.shape[2] != len(w) or data.shape[1] % 2 == 0:
+                raise ValueError(f"DESI {cam}_RESOLUTION must match FIBERMAP and wavelength with an odd number of diagonals")
+            R = np.clip(np.asarray(data[r[0]], float), 0, None)
             off = np.arange(R.shape[0] // 2, -(R.shape[0] // 2) - 1, -1.0)[:, None]
             s0 = R.sum(0)
             m1, m2 = (R * off).sum(0) / np.where(s0 > 0, s0, np.nan), (R * off ** 2).sum(0) / np.where(s0 > 0, s0, np.nan)
-            arms.append((w, np.asarray(h[f"{cam}_FLUX"].data[r[0]], float), np.asarray(h[f"{cam}_IVAR"].data[r[0]], float)
-                         * (np.asarray(h[f"{cam}_MASK"].data[r[0]]) == 0), np.sqrt(np.clip(m2 - m1 ** 2, 0, None)) * np.median(np.diff(w))))
+            arms.append((w, f, np.where(mask == 0, iv, 0.), np.sqrt(np.clip(m2 - m1 ** 2, 0, None)) * np.median(np.diff(w))))
     grid = np.unique(np.round(np.concatenate([a[0] for a in arms]), 3))
     num, den, sg = np.zeros(grid.size), np.zeros(grid.size), np.zeros(grid.size)
     for w, f, iv, s in arms:
-        j, ok = np.searchsorted(grid, np.round(w, 3)), np.isfinite(f) & (iv > 0)
+        j = np.searchsorted(grid, np.round(w, 3))
+        ok = np.isfinite(f) & np.isfinite(iv) & (iv > 0)
         np.add.at(num, j[ok], f[ok] * iv[ok]), np.add.at(den, j[ok], iv[ok]), np.add.at(sg, j[ok], s[ok] * iv[ok])
     v = den > 0
     return _table(grid, np.where(v, num / np.where(v, den, 1), np.nan), den, np.where(v, FWHM * sg / np.where(v, den, 1), np.nan),
-                  frame_in="vacuum", flux_unit=1e-17, source="DESI", fibre_radius=FIBRE_RADIUS["desi"], targetid=int(targetid))
+                  frame_in="vacuum", flux_unit=1e-17, source="DESI", fibre_radius=FIBRE_RADIUS["desi"], targetid=tid)
 
 
 def read_lamost(path):
@@ -965,9 +1026,10 @@ def _prep(flux, var, good, op):
     return f, ok & (S @ (~good).astype(float) == 0), (lambda g: S.T @ g)
 
 
-def dn4000(lam, flux, var, good=None, op=None):
+def dn4000(lam, flux, var, good=None, op=None, *, return_gradient=False):
     """Balogh+99 narrow 4000 A break <F_nu>(4000-4100) / <F_nu>(3850-3950) on rest-air arrays (rest_frame output).
-    F_nu is essential (F_lambda lowers it by about 0.09).  Returns dict(value, err, reason)."""
+    F_nu is essential (F_lambda lowers it by about 0.09).  Returns dict(value, err, reason).
+    With return_gradient=True a successful result includes grad with respect to the original input fluxes."""
     good = np.isfinite(flux) & np.isfinite(var) & (var > 0) & (True if good is None else good)
     f, gd, back = _prep(flux, var, good, op)
     ab, ar = _mean_op(lam, gd, *DN4000[0], fnu=True), _mean_op(lam, gd, *DN4000[1], fnu=True)
@@ -977,14 +1039,18 @@ def dn4000(lam, flux, var, good=None, op=None):
     if not (B > 0 and R > 0):
         return dict(value=np.nan, err=np.nan, reason="non-positive band mean")
     g = back(ar / B - R * ab / B ** 2)
-    return dict(value=R / B, err=float(np.sqrt(np.nansum(g ** 2 * np.where(good, var, 0)))), reason="")
+    out = dict(value=R / B, err=float(np.sqrt(np.nansum(g ** 2 * np.where(good, var, 0)))), reason="")
+    if return_gradient:
+        out["grad"] = g
+    return out
 
 
 def lick(lam, flux, var, name="HdA", good=None, op=None, *, return_gradient=False):
     """Atomic index (A, absorption positive) at the spectrum's own resolution, as MPA-JHU measures them (no broadening to
     Lick/IDS): integral of 1 - F/C over the feature, C a straight line through the side-band means at their midpoints.
     Error by first-order propagation of the pixel variance.  Returns dict(value, err, cont (C at the feature centre), reason).
-    With return_gradient=True a successful measurement includes grad, its derivative with respect to the input fluxes."""
+    With return_gradient=True a successful measurement includes grad and cont_grad, the derivatives
+    of the index and its central pseudo-continuum with respect to the original fluxes."""
     good = np.isfinite(flux) & np.isfinite(var) & (var > 0) & (True if good is None else good)
     f, gd, back = _prep(flux, var, good, op)
     feat, blue, red = INDEX[name]
@@ -1005,21 +1071,96 @@ def lick(lam, flux, var, name="HdA", good=None, op=None, *, return_gradient=Fals
                cont=float(np.interp(np.mean(feat), g, C)), reason="")
     if return_gradient:
         out["grad"] = gn
+        t0 = float(np.interp(np.mean(feat), g, tt))
+        out["cont_grad"] = back((1 - t0) * ab + t0 * ar)
     return out
 
 
-def mgfe_from_indices(r, var):
+def mgfe_from_indices(r, var, *, return_gradient=False):
     """[MgFe]' and error in A from Mgb, Fe5270 and Fe5335 lick(..., return_gradient=True) results.
     Combine derivatives before propagating the input pixel variances: the two iron sidebands overlap.
-    A non-positive Mg b or weighted Fe absorption gives no index."""
+    A non-positive Mg b or weighted Fe absorption gives no index. With return_gradient=True
+    append the derivative with respect to the original fluxes, or None for a missing index."""
     mg, a, b = (r[k] for k in ("Mgb", "Fe5270", "Fe5335"))
     fe = 0.72 * a["value"] + 0.28 * b["value"]
     if not (mg["value"] > 0 and fe > 0):
-        return np.nan, np.nan
+        return (np.nan, np.nan, None) if return_gradient else (np.nan, np.nan)
     v = np.sqrt(mg["value"] * fe)
     grad = (fe * mg["grad"] + mg["value"] * (0.72 * a["grad"] + 0.28 * b["grad"])) / (2 * v)
     used = grad != 0
-    return float(v), float(np.sqrt(grad[used] ** 2 @ np.asarray(var, float)[used]))
+    result = float(v), float(np.sqrt(grad[used] ** 2 @ np.asarray(var, float)[used]))
+    return (*result, grad) if return_gradient else result
+
+
+def _metal_projection(a, b, sx, sy, rho, confidence):
+    """Extrema of sqrt(A B) on the joint ellipse intersected with nonnegative A and B."""
+    # A = a + x cos(t), B = b + y cos(t) + z sin(t). This also covers a
+    # singular covariance (a line segment). A constant coordinate is allowed.
+    radius = np.sqrt(-2. * np.log1p(-confidence))
+    x, w = radius * sx, radius * sy
+    y, z = w * rho, w * np.sqrt(max(0., 1. - rho**2))
+    # d(A B)/dt = -p sin(t) + q cos(t) - r sin(2t) + s cos(2t).
+    # Use the polynomial in tan(t/2) and explicitly include the missing pi.
+    p, q, r, s = a * y + b * x, a * z, x * y, x * z
+    roots = np.roots([s - q, 4*r - 2*p, -6*s, -4*r - 2*p, s + q])
+    angles = [0., .5*np.pi, np.pi, 1.5*np.pi]
+    angles.extend(2. * np.arctan(roots.real[np.abs(roots.imag) < 1.e-7]))
+    # Include crossings of the axes. A tangent can be the only allowed point.
+    for c, width, phi in ((a, x, 0.), (b, w, np.arctan2(z, y))):
+        if width > 0 and abs(c) <= width * (1. + 1.e-14):
+            dt = np.arccos(np.clip(-c / width, -1., 1.))
+            angles.extend((phi - dt, phi + dt))
+    cs = np.cos(angles)
+    u, v = a + x * cs, b + y * cs + z * np.sin(angles)
+    u[np.abs(u) <= 1.e-13 * max(abs(a), x)] = 0.
+    v[np.abs(v) <= 1.e-13 * max(abs(b), w)] = 0.
+    ok = (u >= 0.) & (v >= 0.)
+    if not ok.any():
+        return np.nan, np.nan, "incompatible"
+    values = np.sqrt(u[ok] * v[ok])
+    lo, hi = float(values.min()), float(values.max())
+    return lo, hi, "upper_limit" if lo == 0. else "two_sided"
+
+
+def mgfe_interval(r, var, *, confidence=.95):
+    """Signed Mg b, weighted Fe and an interval for [MgFe]' from native pixel derivatives.
+
+    Supply Mgb, Fe5270 and Fe5335 from lick(..., return_gradient=True). The
+    weighted iron line is 0.72 Fe5270 + 0.28 Fe5335 (Thomas et al. 2003, eq. 12).
+    The projected joint ellipse has at least nominal coverage for nonnegative
+    true absorption with jointly Gaussian index errors of known covariance.
+    Real pixel propagation is first order, especially uncertain at low continuum S/N.
+    value and err retain the conventional positive-only measurement. product_debiased
+    is the signed product less the cross covariance (A^2). It can be negative.
+    status distinguishes two_sided, upper_limit, incompatible and missing.
+    """
+    if not 0. < confidence < 1.:
+        raise ValueError("confidence must be strictly between zero and one")
+    mg, f1, f2 = (r[k] for k in ("Mgb", "Fe5270", "Fe5335"))
+    a = float(mg["value"])
+    b = float(.72 * f1["value"] + .28 * f2["value"])
+    out = dict(mgb=a, fe=b, confidence=float(confidence), status="missing", lower=np.nan, upper=np.nan,
+               value=np.nan, err=np.nan, mgb_err=np.nan, fe_err=np.nan, cov=np.nan, product_debiased=np.nan)
+    if not np.isfinite([a, b]).all():
+        return out
+    var = np.asarray(var, float)
+    if var.ndim != 1 or any("grad" not in k or np.shape(k["grad"]) != var.shape for k in (mg, f1, f2)):
+        raise ValueError("need a pixel gradient for each line, use return_gradient=True")
+    g = np.stack([mg["grad"], .72 * f1["grad"] + .28 * f2["grad"]])
+    if not np.isfinite(g).all():
+        raise ValueError("nonfinite line gradient")
+    used = np.any(g != 0, axis=0)
+    if not np.all(np.isfinite(var[used]) & (var[used] >= 0)):
+        raise ValueError("invalid pixel variance in a measured line")
+    m = (g[:, used] * var[used]) @ g[:, used].T
+    sx, sy = np.sqrt(np.diag(m))
+    cross = float(m[0, 1])
+    rho = float(np.clip(cross / (sx * sy), -1., 1.)) if sx and sy else 0.
+    lo, hi, status = _metal_projection(a, b, sx, sy, rho, confidence)
+    value, err = mgfe_from_indices(r, var)
+    out.update(value=value, err=err, mgb_err=float(sx), fe_err=float(sy), cov=cross, product_debiased=a*b - cross,
+               lower=lo, upper=hi, status=status)
+    return out
 
 
 def hdelta_infill(f_hbeta, ebv, cont_hdelta, law="ccm89"):
@@ -1124,9 +1265,20 @@ def read_cube(path, instrument):
 
 
 def circle_weights(ny, nx, xc, yc, r_pix, ss=None):
-    """Fractional-area weights of a circle (0-based pixel centre xc, yc; pixel i spans i-0.5..i+0.5) by supersampling.
-    Returns (W, geometric coverage = sum W / pi r^2)."""
-    ss = ss or (10 if r_pix < 15 else 6 if r_pix < 40 else 4)
+    """Fractional-area weights of a circle (0-based pixel centre xc, yc, pixel i spans i-0.5..i+0.5).
+    Returns (W, geometric coverage = sum W / pi r^2). The default integrates
+    the actual intersection. Specify a positive integer ss to reproduce an
+    ss by ss subpixel estimate, which can give coverage greater than one.
+    """
+    if ss is None:
+        w = _aperture.circle((ny, nx), xc, yc, r_pix)
+        return w, float(np.clip(w.sum() / (np.pi * r_pix**2), 0., 1.))
+    if not isinstance(ss, (int, np.integer)) or isinstance(ss, bool) or ss <= 0:
+        raise ValueError("ss must be a positive integer")
+    if not 0. < r_pix < np.inf:
+        raise ValueError("aperture radius must be finite and positive")
+    if not np.isfinite([xc, yc]).all():
+        raise ValueError("aperture centre must be finite")
     W = np.zeros((ny, nx))
     x0, x1 = max(int(np.floor(xc - r_pix - 1)), 0), min(int(np.ceil(xc + r_pix + 1)) + 1, nx)
     y0, y1 = max(int(np.floor(yc - r_pix - 1)), 0), min(int(np.ceil(yc + r_pix + 1)) + 1, ny)
@@ -1138,33 +1290,61 @@ def circle_weights(ny, nx, xc, yc, r_pix, ss=None):
     return W, float(W.sum() / (np.pi * r_pix ** 2))
 
 
-def extract_aperture(cube, ra, dec, radius_arcsec, psf_sigma_arcsec=0.0):
+def extract_aperture(cube, ra, dec, radius_arcsec, psf_sigma_arcsec=0.0, *, covariance="approx"):
     """Spectrum in a circle at a sky position: sum w D, variance sum w^2 V; spaxels with bad data or variance drop out per
     wavelength (no filling).  The completeness column gives the fraction of aperture weight retained.  Below 0.95 the
     partial sum is kept with zero inverse variance to exclude the affected wavelength from fits and indices.
-    MaNGA variance is raised by the Law+16 factor
+    Use ICRS ra, dec (degrees). The aperture and Gaussian use the local WCS Jacobian,
+    allowing unequal scales and tilted axes. Assume constant geometry over the aperture.
+    coverage_geometric is the area fraction before the optional Gaussian matching step.
+    coverage uses the full aperture after smoothing, including light lost at the edge.
+    completeness is conditional on being inside the cube and fraction_retained is the
+    product of coverage and completeness. Spatial masks in both input arrays count.
+    covariance="drp" uses the sparse MaNGA GRIZ correlations at each wavelength, with linear
+    interpolation and constant extension outside the anchors. Unsupported channels have zero
+    inverse variance. See cov_factor, covariance_supported and covariance_edge columns.
+    The default covariance="approx" raises MaNGA variance by the Law+16 factor
     (1 + 1.62 log10 n_eff)^2, n_eff = (sum w)^2 / sum w^2 capped at 100, for correlated spaxels.  For MUSE / CALIFA
     scale errors by max(1, sqrt(chi2_nu)) of the line fit instead, as fit_complex does.
     Accept a site only with coverage >= 0.99 and completeness >= 0.95 near the lines.  Check the WCS first."""
-    from scipy.ndimage import gaussian_filter
-    x, y = cube["wcs"].all_world2pix(ra, dec, 0)
-    ps = float(np.sqrt(abs(np.linalg.det(cube["wcs"].pixel_scale_matrix))) * 3600)
-    W, cov = circle_weights(cube["data"].shape[1], cube["data"].shape[2], float(x), float(y), radius_arcsec / ps)
-    W = gaussian_filter(W, psf_sigma_arcsec / ps, mode="constant", truncate=5.0) if psf_sigma_arcsec / ps > 0.05 else W
+    from . import _spatial
+    if covariance not in ("approx", "drp"):
+        raise ValueError("covariance must be approx or drp")
+    if not 0. <= psf_sigma_arcsec < np.inf:
+        raise ValueError("psf_sigma_arcsec must be finite and nonnegative")
+    x, y, j = _spatial.geometry(cube["wcs"], ra, dec)
+    W, geometry, cov = _spatial.weights(cube["data"].shape[1:], x, y, j, radius_arcsec, psf_sigma_arcsec)
     ys, xs = np.nonzero(W)
     if ys.size == 0:
         raise ValueError("position outside the cube")
     sel = W[ys.min():ys.max() + 1, xs.min():xs.max() + 1] > 0
     w = W[ys.min():ys.max() + 1, xs.min():xs.max() + 1][sel]
-    D = np.asarray(cube["data"][:, ys.min():ys.max() + 1, xs.min():xs.max() + 1], float)[:, sel]
-    V = np.asarray(cube["var"][:, ys.min():ys.max() + 1, xs.min():xs.max() + 1], float)[:, sel]
+    D = floats(cube["data"][:, ys.min():ys.max() + 1, xs.min():xs.max() + 1])[:, sel]
+    V = floats(cube["var"][:, ys.min():ys.max() + 1, xs.min():xs.max() + 1])[:, sel]
     ok = np.isfinite(D) & np.isfinite(V) & (V > 0)
     flux, var, comp = np.where(ok, D, 0) @ w, np.where(ok, V, 0) @ w ** 2, ok @ w / w.sum()
+    comp = np.clip(comp, 0., 1.)
     n_eff = w.sum() ** 2 / (w ** 2).sum()
-    fcov = 1 + 1.62 * np.log10(min(n_eff, 100.0)) if cube["instrument"] == "MaNGA" and n_eff > 1 else 1.0
-    iv = np.divide(1., var * fcov ** 2, out=np.zeros_like(var), where=(var > 0) & (comp >= MIN_COMPLETENESS))
+    if covariance == "drp":
+        from . import _mangacov
+        weighted_sigma = np.sqrt(np.where(ok, V, 0.))*w
+        total, support, edge, knots = _mangacov.project(cube, ys, xs, weighted_sigma)
+        fcov, model = None, "drp"
+    else:
+        model = "law16" if cube["instrument"] == "MaNGA" else "diagonal"
+        fcov = float(1 + 1.62 * np.log10(min(n_eff, 100.0))) if model == "law16" and n_eff > 1 else 1.0
+        total = var * fcov**2
+    iv = np.divide(1., total, out=np.zeros_like(var), where=(total > 0) & (comp >= MIN_COMPLETENESS))
     t = _table(cube["wave_vac"], flux, iv, cube["fwhm"], frame_in=cube["frame_in"], flux_unit=cube["unit"],
                source=cube["instrument"], ra=ra, dec=dec, radius_arcsec=radius_arcsec,
-               x_pix=float(x), y_pix=float(y), coverage=cov, n_eff=float(n_eff), cov_factor=float(fcov))
+               x_pix=x, y_pix=y, coverage=cov, coverage_geometric=geometry, psf_sigma_arcsec=float(psf_sigma_arcsec),
+               pixel_area_arcsec2=float(abs(np.linalg.det(j))),
+               n_eff=float(n_eff), cov_factor=fcov, spatial_covariance=model)
+    if model == "drp":
+        t.attrs["covariance_anchors"] = knots
+        t["cov_factor"] = np.sqrt(np.divide(total, var, out=np.full_like(total, np.nan), where=support))
+        t["covariance_supported"] = support
+        t["covariance_edge"] = edge
     t["completeness"] = comp
+    t["fraction_retained"] = comp * cov
     return t

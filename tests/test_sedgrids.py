@@ -16,9 +16,9 @@ from sncandler import query, sedgrids as G
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def synthetic_raw():
+def synthetic_raw(hi=7000.):
     """Seven flat 'metallicity' grids whose flux is Z x (1 + age / Gyr), one emission line, nebular continuum = young bin number."""
-    lam, ages = np.linspace(900.0, 7000.0, 400), np.concatenate([[0.0], np.logspace(5.5, 10.2, 60)])
+    lam, ages = np.linspace(900.0, hi, 400), np.concatenate([[0.0], np.logspace(5.5, 10.2, 60)])
 
     def pack(images):
         b = io.BytesIO()
@@ -95,6 +95,47 @@ def test_a_folder_from_another_machine(copied):
     assert G.path("ssp") == copied / G.SSP
     assert not (copied / "cache").exists()  # a copied grid does not require a writable default cache
     assert G.find("eazy") is None
+
+
+def test_same_second_template_replacement_on_shared_storage(tmp_path, monkeypatch):
+    """Some shared file systems report both modification and change times in whole seconds."""
+    from types import SimpleNamespace
+    p = tmp_path / "model.npz"
+    p.write_bytes(b"model-1")
+    stat = p.stat()
+    whole_second = (stat.st_mtime_ns // 10**9) * 10**9
+    stamp = SimpleNamespace(st_dev=stat.st_dev, st_ino=stat.st_ino, st_size=stat.st_size,
+                            st_ctime_ns=whole_second, st_mtime_ns=whole_second)
+    original = Path.stat
+    monkeypatch.setattr(Path, "stat", lambda self, *a, **kw: stamp if self == p else original(self, *a, **kw))
+    monkeypatch.setattr(G.time, "time_ns", lambda: whole_second + 100_000_000)
+    first = G._file_key(p)
+    assert G._file_key(p) == first
+    p.write_bytes(b"model-2")
+    second = G._file_key(p)
+    assert second != first
+    monkeypatch.setattr(G.time, "time_ns", lambda: whole_second + 60 * 10**9)
+    assert G._file_key(p) == second
+    with mock.patch.object(Path, "open", side_effect=AssertionError("stable template was read again")):
+        assert G._file_key(p) == second
+
+
+def test_coarse_eazy_key_is_also_the_validation_digest(tmp_path, monkeypatch):
+    """A fresh coarse stamp needs one hash on first check, even when the file also has a known digest."""
+    from types import SimpleNamespace
+    p = tmp_path / "spectrum"
+    raw = b"100 42\n"
+    p.write_bytes(raw)
+    s = p.stat()
+    old = Path.stat
+    stamp = SimpleNamespace(st_dev=s.st_dev, st_ino=s.st_ino, st_size=len(raw), st_ctime_ns=0, st_mtime_ns=0)
+    monkeypatch.setattr(Path, "stat", lambda self, *a, **kw: stamp if self == p else old(self,*a,**kw))
+    monkeypatch.setattr(G.time, "time_ns", lambda: 1)
+    filename,key = G._file_key(p)
+    with mock.patch.object(Path, "open", side_effect=AssertionError("same file hashed twice")):
+        G._check_cached("eazy", filename, hashlib.sha256(raw).hexdigest(), key)
+        with pytest.raises(query.SourceDown):
+            G._check_cached("eazy", filename, "wrong", key)
 
 
 def test_cached_models_follow_the_file_and_folder(copied, monkeypatch):
@@ -181,8 +222,11 @@ def test_eazy_copy_refuses_partial_and_swapped_templates(copied, monkeypatch):
             with pytest.raises(G.Missing):
                 G.path("eazy")
         (d / G.eazy_name(i)).write_bytes(data)
+    # Once the timestamp has settled, a repeated lookup must not even open the files.
+    settled = max((d / G.eazy_name(i)).stat().st_ctime_ns for i in range(1,13)) + 60 * 10**9
+    monkeypatch.setattr(G.time, "time_ns", lambda: settled)
     assert G.path("eazy") == d
-    with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("repeated hash")):
+    with mock.patch.object(Path, "open", side_effect=AssertionError("repeated hash")):
         assert G.path("eazy") == d
     G._write(d / G.eazy_name(1), lambda t: t.write_bytes(b[1]))
     with pytest.raises(query.SourceDown, match=G.eazy_name(1)):

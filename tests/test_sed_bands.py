@@ -284,12 +284,18 @@ def test_redshift_distribution_is_a_weighted_sum(lsst_galaxy):
     each = [H.fit(t, x, x, seed=k, return_draws=True, **FAST)[1].logm for k, x in ((1, 0.3), (4, 0.7))]
     assert out["p_logm_above"][10.0] == pytest.approx(np.mean([(m > 10).mean() for m in each]))
     assert abs((D.z == 0.3).mean() - 0.5) < 0.1 and np.corrcoef(D.z, D.logm)[0, 1] > 0.9          # nearer means less massive
-    assert out["logm_p16"] < each[0].median() + 0.2 < out["logm_p84"] and out["grade_logm"] == "weak"
+    assert out["logm_p16"] < each[0].median() + 0.2 < out["logm_p84"]
+    # Half the posterior is incompatible with the measured colours. Preserve the requested
+    # probabilities for diagnosis, but the mass cannot be used as a weak measurement.
+    low = H.fit(t, .3, .3, **FAST)
+    assert low["grade_logm"] == "bad" and low["chi2_p"] < 1.e-8
+    assert out["grade_logm"] == "bad" and out["pz_bad"]["logm"] == pytest.approx(.5)
     # A distribution that is independent of the fluxes is also weighted with the quality of the fit.
     free = H.fit_pz(t, nodes, density, z_cmb=nodes, same_fluxes=False, **FAST)
     ev = [H.fit(t, x, x, seed=k, **FAST)["log_evidence"] for k, x in ((1, 0.3), (4, 0.7))]
     assert free["z_weights"][-1] == pytest.approx(1 / (1 + np.exp(ev[0] - ev[1])), abs=1e-6) and free["z_weights"][-1] > 0.9
     assert abs(free["logm_p50"] - logm) < 0.15
+    assert free["grade_logm"] == "ok" and free["pz_bad"]["logm"] < .025
 
 
 def test_redshift_distribution_with_systematic_terms(lsst_galaxy):
@@ -533,3 +539,95 @@ def test_same_footing_takes_fits_and_says_what_it_leaves_out(lsst_galaxy):
         H.same_footing(pd.DataFrame(dict(logm_p50=[10.0], z_hel=[0.1])))
     with pytest.raises(ValueError, match="edges"):
         H.same_footing(fits, edges=[0.5, 0.1])
+
+def test_independent_redshift_may_promote_a_rare_prior_mode(lsst_galaxy):
+    t, z, _ = lsst_galaxy
+    nodes = [.3, z]
+    options = dict(discrete=True, z_cmb=nodes, **FAST)
+    w = [.9999, .0001]
+    independent = H.fit_pz(t, nodes, w, same_fluxes=False, **options)
+    reference = H.fit_pz(t, nodes, w, same_fluxes=False, min_share=0., step=0., **options)
+    assert reference["z_weights"][1] > .99
+    assert independent["z_nodes"] == nodes and independent["pz_pruned"] == 0.
+    np.testing.assert_allclose(independent["z_weights"], reference["z_weights"])
+    assert independent["logm_p50"] == pytest.approx(reference["logm_p50"], abs=1.e-10)
+    assert independent["grade_logm"] == "ok"
+    shared = H.fit_pz(t, nodes, w, same_fluxes=True, **options)
+    assert shared["z_nodes"] == [.3] and shared["pz_pruned"] == pytest.approx(.0001)
+    assert shared["grade_logm"] == "bad"
+
+
+def test_prior_tails_keep_their_redshift_resolution(lsst_galaxy):
+    t, z, _ = lsst_galaxy
+    nodes = [.3, .65, z]
+    kw = dict(same_fluxes=False, discrete=True, z_cmb=nodes, min_share=0., **FAST)
+    out = H.fit_pz(t, nodes, [1., .0002, .0003], **kw)
+    np.testing.assert_allclose(out["z_nodes"], nodes)
+    assert out["pz_pruned"] == 0.
+    full = H.fit_pz(t, nodes, [1., .0002, .0003], step=0., **kw)
+    np.testing.assert_allclose(out["z_weights"], full["z_weights"])
+
+
+def test_deliberate_prior_pruning_reports_conditional_fit(lsst_galaxy):
+    t, z, _ = lsst_galaxy
+    nodes = [.3, z]
+    out = H.fit_pz(t, nodes, [.000001, 1.], same_fluxes=False, discrete=True, z_cmb=nodes, min_share=.001, **FAST)
+    assert out["n_z"] == 1 and out["z_nodes"] == [z]
+    assert "pz_incomplete" in {flag["code"] for flag in out["flags"]}
+    assert out["pz_pruned"] == pytest.approx(1.e-6/1.000001)
+    assert out["grade_logm"] == "weak"
+
+
+def test_prior_and_evidence_combine_before_exponentiation(lsst_galaxy, monkeypatch):
+    # A deliberately extreme likelihood ratio. Normalizing in linear space erases the second mode.
+    t, z, _ = lsst_galaxy
+    original = H.fit
+    def fit(*args, **kw):
+        result = original(*args, **kw)
+        out = result[0] if isinstance(result, tuple) else result
+        out["log_evidence"] = 0. if args[1] < .5 else 600. * np.log(10.)
+        return result
+    monkeypatch.setattr(H, "fit", fit)
+    a = H.fit_pz(t, [.3, z], [1.e300, 1.e-300], z_cmb=[.3, z], same_fluxes=False, discrete=True, **FAST)
+    np.testing.assert_allclose(a["z_weights"], [.5, .5], rtol=1.e-10)
+    assert a["pz_pruned"] == 0.
+
+
+def test_unequal_node_widths_enter_the_independent_prior_once(lsst_galaxy):
+    t, z, _ = lsst_galaxy
+    nodes = np.array([.62, .64, z])
+    opts = dict(same_fluxes=False, step=0., z_cmb=nodes, **FAST)
+    a = H.fit_pz(t, nodes, [1., 1., 1.], **opts)
+    b = H.fit_pz(t, nodes, [1., 4., 3.], discrete=True, **opts)
+    np.testing.assert_allclose(a["z_weights"], b["z_weights"], rtol=1.e-10)
+    assert a["pz_pruned"] == b["pz_pruned"] == 0.
+
+
+def test_tiny_zero_redshift_mass_is_accounted_for(lsst_galaxy):
+    t, z, _ = lsst_galaxy
+    out = H.fit_pz(t, [0., z], [1.e-9, 1.], same_fluxes=False, z_cmb=[0., z], discrete=True, **FAST)
+    assert out["n_z"] == 1 and out["pz_pruned"] == pytest.approx(1.e-9)
+    assert "pz_incomplete" in {flag["code"] for flag in out["flags"]}
+    with pytest.raises(ValueError, match="z 0"):
+        H.fit_pz(t, [0., z], [1., 1.], same_fluxes=False, z_cmb=[0., z], discrete=True, **FAST)
+
+def test_precompressed_stellar_band_coverage(lsst_galaxy):
+    t, _, _ = lsst_galaxy
+    g = H.grid()
+    w, tr = g.filter(H.BANDS["lsst_u"].filt)
+    # The positive support starts at the left end of the first rising segment.
+    limit = w[max(0, np.flatnonzero(tr > 0)[0] - 1)] / g.lam[0] - 1.
+    nodes = [limit - .001, limit + .0001]
+    assert g.covers("lsst_u", np.mean(nodes)) and not g.covers("lsst_u", nodes[1])
+    a = H.fit_pz(t, nodes, [1., 1.], z_cmb=nodes, same_fluxes=False, **FAST)
+    assert "lsst_u" not in a["bands"] and "outside_grid" in {v["code"] for v in a["flags"]}
+    b = H.fit_pz(t, nodes, [1., 1.], z_cmb=nodes, same_fluxes=False, bands=LSST[:3], **FAST)
+    assert b["grade_logm"] == "bad" and b["n_z"] == 0
+    assert {"outside_grid", "too_few_bands"} <= {v["code"] for v in b["flags"]}
+
+
+def test_outside_grid_explained_even_if_all_fits_fail(lsst_galaxy):
+    t, _, _ = lsst_galaxy
+    a = H.fit_pz(t, [2.4, 2.8], [1., 1.], z_cmb=[2.4, 2.8], same_fluxes=False, bands=LSST[:3], **FAST)
+    assert a["n_z"] == 0 and a["grade_logm"] == "bad"
+    assert {"outside_grid", "too_few_bands"} <= {v["code"] for v in a["flags"]}

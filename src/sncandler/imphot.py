@@ -31,6 +31,7 @@ import io
 
 import numpy as np
 import pandas as pd
+from . import _aperture, _astrometry
 from ._arrays import floats, median_nearest
 from scipy.signal import fftconvolve
 
@@ -192,11 +193,32 @@ def sdss_variance(img_nmgy, calib_row, sky_counts, gain, dark_variance):
 
 
 # ------------------------------------------------------------------ apertures
+def _offsets(sub):
+    if not isinstance(sub, (int, np.integer)) or isinstance(sub, bool) or sub <= 0:
+        raise ValueError("sub must be a positive integer or None")
+    return (np.arange(sub) + 0.5) / sub - 0.5
+
+
 def ellipse_weights(shape, x0, y0, a, q=1.0, theta=0.0, sub=5):
-    """Fraction of each pixel inside an ellipse (semi-major a pixels, axis ratio q, major axis at theta from +x), sub x sub sampling."""
+    """Fraction of each pixel in an ellipse with semi-major a pixels, axis ratio q and theta radians from +x.
+
+    sub=None computes the actual intersection for 0 < q <= 1. An integer
+    sub retains sub x sub sampling and the historical q clip to [0.05, 1].
+    """
+    if sub is None:
+        if not 0. < q <= 1.:
+            raise ValueError("axis ratio must be in (0, 1]")
+        if not np.isfinite([x0, y0, theta, a]).all() or a < 0:
+            raise ValueError("finite centre, angle and nonnegative semi-major axis required")
+        if a == 0.:
+            return np.zeros(shape)
+        if q == 1.:
+            return _aperture.circle(shape, x0, y0, a)
+        c, s = np.cos(theta), np.sin(theta)
+        return _aperture.ellipse(shape, x0, y0, [[a*c, -a*q*s], [a*s, a*q*c]])
+    off = _offsets(sub)
     if not a > 0 or not np.isfinite([x0, y0]).all():
         return np.zeros(shape)
-    off = (np.arange(sub) + 0.5) / sub - 0.5
     c, s, q = np.cos(theta), np.sin(theta), float(np.clip(q, 0.05, 1.0))
     full = np.zeros(shape)
     box = tuple(slice(int(np.clip(m - a - 1, 0, n)), int(np.clip(m + a + 2, 0, n))) for m, n in ((y0, shape[0]), (x0, shape[1])))
@@ -241,15 +263,19 @@ def aperture_flux(image, ivar, weights, kernel=None, filled=None):
 
 def curve_of_growth(image, x0, y0, a, q, theta, radii, sub=5):
     """Flux inside ellipses of semi-major axis radii (pixels), same q and theta. Fill missing pixels first if their
-    flux is to count. Process one subpixel offset at a time to keep the working arrays image-sized."""
+    flux is to count. sub=None integrates exact ellipse areas, one radius at a time, with the same q
+    convention as ellipse_weights. Integer sub keeps the faster shared histogram for long curves."""
     image = floats(image)
-    off = (np.arange(sub) + 0.5) / sub - 0.5
-    yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
-    c, s, q = np.cos(theta), np.sin(theta), float(np.clip(q, 0.05, 1.0))
     r = np.asarray(radii, float)
     if not np.all(np.isfinite(r) & (r >= 0)) or np.any(np.diff(r) < 0):
         raise ValueError("radii must be finite, non-negative and sorted")
-    val = np.where(np.isfinite(image), image, 0.0).ravel() / sub ** 2
+    image = np.where(np.isfinite(image), image, 0.0)
+    if sub is None:
+        return np.array([np.sum(image*ellipse_weights(image.shape, x0, y0, v, q, theta, sub=None)) for v in r])
+    off = _offsets(sub)
+    yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
+    c, s, q = np.cos(theta), np.sin(theta), float(np.clip(q, 0.05, 1.0))
+    val = image.ravel() / sub ** 2
     h = np.zeros(len(r) + 1)
     for dy in off:
         for dx in off:
@@ -355,9 +381,8 @@ def stars_to_mask(cat, ra0, dec0):
         return np.zeros(0), np.zeros(0), np.zeros(0)
     star = (cat.type.astype(str).str.strip() == "PSF").to_numpy() & cat.ref_cat.astype(str).str.strip().isin(["G2", "GE", "G3"]).to_numpy()
 
-    def snr(c):
-        return np.abs(cat[c].to_numpy(float)) * np.sqrt(np.clip(cat[c + "_ivar"].to_numpy(float), 0, None)) if c + "_ivar" in cat else np.zeros(len(cat))
-    moving = (snr("parallax") > 3) | (snr("pmra") > 3) | (snr("pmdec") > 3)
+    x, y, plx = _astrometry.tractor_significance(cat)
+    moving = (plx > 3) | (np.abs(x) > 3) | (np.abs(y) > 3)
     from .sky import separation
     star &= ~((separation(ra0, dec0, cat.ra.to_numpy(float), cat.dec.to_numpy(float)) <= 1.0) & ~moving)
     return cat.ra.to_numpy(float)[star], cat.dec.to_numpy(float)[star], star_radius_arcsec(cat.gaia_phot_g_mean_mag.to_numpy(float)[star])

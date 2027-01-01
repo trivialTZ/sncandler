@@ -6,6 +6,7 @@
 - [Install](install.md): optional parts, templates, clusters without network
 - [One supernova, by name](supernova.md): `sncandler sn`
 - [The host galaxy](host-galaxy.md): `sncandler host`, grades, and how to read a match
+- [Local Legacy Surveys catalogues](local-hosts.md) for unpublished targets and migrating old host IDs
 
 **Build your own**
 - [Python recipes](python.md), among them: is a host step grey or dust?

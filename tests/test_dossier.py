@@ -1352,6 +1352,19 @@ class Output(Env):
         with self.assertRaises(ValueError):
             D._cell("12h30m00s", "dec", "SYNTHETIC")
 
+    def test_host_inputs_preserve_threshold_sides_and_errors_in_json_and_csv(self):
+        d = D.Dossier("SYNTHETIC")
+        for x in (10.004, 9.996):
+            d.put("host_logm", x, .11301, "log10 Msun", "TEST")
+            d.put("host_p_host", .94999961, source="TEST")
+            self.assertEqual(d.get("host_logm"), x)
+            self.assertEqual(d.err("host_logm"), .11301)
+            dd = json.loads(json.dumps(d.as_dict(), allow_nan=False))
+            self.assertEqual(D.flat(dd)["host_logm"] > 10., x > 10.)
+            self.assertEqual(D.flat(dd)["host_logm"] >= 10., x >= 10.)
+            self.assertLess(D.flat(dd)["host_p_host"], .95)
+            self.assertEqual(D.fmt(x, .11301), "10.00 ± 0.11")
+
     def test_json_card_row_and_resume(self):
         d = D.Dossier("SN test")
         d.put("ra", 10.123456789, None, "deg", "TEST")
@@ -1360,11 +1373,11 @@ class Output(Env):
         d.ask("host", "NED", D.FAILED, "SIMULATED timeout")
         d.ask("host", "Legacy Surveys", D.FOUND, "")
         dd = json.loads(json.dumps(d.as_dict(), allow_nan=False))
-        self.assertEqual(dd["values"]["host_logm"], {"value": 10.5, "err": 0.11, "unit": "log10 Msun", "source": "TEST", "note": ""})
+        self.assertEqual(dd["values"]["host_logm"], {"value": 10.4987, "err": 0.113, "unit": "log10 Msun", "source": "TEST", "note": ""})
         self.assertNotIn("bad", dd["values"])
         self.assertEqual(dd["steps"]["host"], D.FOUND)
         r = D.flat(dd)
-        self.assertEqual((r["host_logm"], r["host_logm_err"], r["failed_services"]), (10.5, 0.11, "NED"))
+        self.assertEqual((r["host_logm"], r["host_logm_err"], r["failed_services"]), (10.4987, 0.113, "NED"))
         self.assertIn("10.123457", D.card(dd, "zh"))
         self.assertIn("NED", D.card(dd, "en"))
         self.assertEqual(D.card(dd), D.card(dd, "en"))

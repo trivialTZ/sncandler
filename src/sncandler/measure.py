@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
+from numbers import Real
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ from scipy.optimize import nnls
 from scipy.special import expit, gamma, gammainc, gammaincc, gammaincinv, ndtr, roots_genlaguerre
 from scipy.stats import ncx2
 
+from . import _aperture
 from ._arrays import column, floats
 from .sky import C_KMS, COSMO, LS_NORTH_RELEASES
 
@@ -156,6 +158,11 @@ def bell03(g_r, M_r):
     return -0.306 + 1.097 * g_r - 0.15 - 0.4 * (M_r - 4.67)
 
 
+def _mass_bands(flux, flux_err, system):
+    return [b for b in "griz" if b in BANDS[system] and np.isfinite(flux.get(b, np.nan))
+            and np.isfinite(flux_err.get(b, np.nan)) and flux_err[b] > 0]
+
+
 def stellar_mass(flux, flux_err, z_hel, z_cmb=None, z_err=0.0, system="south", n_mc=200, seed=0, lib=None):
     """Stellar mass from Legacy Surveys fluxes.
 
@@ -182,7 +189,7 @@ def stellar_mass(flux, flux_err, z_hel, z_cmb=None, z_err=0.0, system="south", n
     flux = {b: floats(flux[b]).item() for b in ("g", "r", "i", "z", "w1") if b in flux}
     flux_err = {b: floats(flux_err[b]).item() for b in "griz" if b in flux_err}
     out = dict.fromkeys(("logm", "logm_bell", "logm_w1", "rest_g_i", "M_i", "rest_g_r", "M_r", "sig_phot", "sig_templ", "sig_dist", "sig_total"), np.nan)
-    use = [b for b in "griz" if b in BANDS[system] and np.isfinite(flux.get(b, np.nan)) and np.isfinite(flux_err.get(b, np.nan)) and flux_err[b] > 0]
+    use = _mass_bands(flux, flux_err, system)
     out["bands"] = "".join(use)
     if "g" not in use or len(use) < 3 or not (np.isfinite(z_hel) and np.isfinite(z_cmb) and z_cmb > 0):
         return out
@@ -243,17 +250,37 @@ def stellar_mass(flux, flux_err, z_hel, z_cmb=None, z_err=0.0, system="south", n
     return out
 
 
-def mass_from_tractor(row, z_hel, z_cmb=None, **kw):
-    """stellar_mass for one Tractor row (Series or dict) as released: removes Milky Way dust with mw_transmission, once."""
+def _tractor_fluxes(row):
     f, e = {}, {}
     for b in ("g", "r", "i", "z", "w1"):
         try:
             v, iv, t, n = (floats(row[k]).item() for k in (f"flux_{b}", f"flux_ivar_{b}", f"mw_transmission_{b}", f"nobs_{b}"))
         except (KeyError, TypeError, ValueError):
             continue
-        if iv > 0 and t > 0 and n > 0 and np.isfinite([v, iv, t, n]).all():
+        if iv > 0 and 0 < t <= 1 and n > 0 and np.isfinite([v, iv, t, n]).all():
             f[b], e[b] = v / t, 1 / np.sqrt(iv) / t
-    return stellar_mass(f, e, z_hel, z_cmb, system="north" if int(row["release"]) in LS_NORTH_RELEASES else "south", **kw)
+    return f, e, "north" if int(row["release"]) in LS_NORTH_RELEASES else "south"
+
+
+def tractor_photometry_hash(row):
+    """Summarise the optical fluxes and errors used by the quick colour mass.
+
+    The filter system and dereddened nanomaggies matter. Redshift, distance,
+    job settings, and the independent W1 cross-check are kept separate.
+    Returns None without enough bands for the colour mass.
+    """
+    from ._photometry import digest
+    f, e, system = _tractor_fluxes(row)
+    use = _mass_bands(f, e, system)
+    if "g" not in use or len(use) < 3:
+        return None
+    return digest("colour", [system, {b: [(f[b] or 0.).hex(), float(e[b]).hex()] for b in use}])
+
+
+def mass_from_tractor(row, z_hel, z_cmb=None, **kw):
+    """stellar_mass for one Tractor row (Series or dict) as released: removes Milky Way dust with mw_transmission, once."""
+    f, e, system = _tractor_fluxes(row)
+    return stellar_mass(f, e, z_hel, z_cmb, system=system, **kw)
 
 
 # The mass a system calls 10.0, expressed on one Bagpipes scale (continuity history, Kroupa IMF; 'bagpipes').
@@ -272,13 +299,52 @@ def convert_mass(logm, source, target):
     return floats(logm) + MASS_SCALES[source] - MASS_SCALES[target]
 
 
+def _thresholds(values):
+    """Do not silently turn a missing cut into P=0 or lose repeated dictionary keys."""
+    try:
+        seq = tuple(values)
+        if any(not isinstance(v, Real) or isinstance(v, (bool, np.bool_)) for v in seq):
+            raise ValueError
+        out = tuple(float(v) for v in seq)
+        if len(set(out)) != len(out) or not np.isfinite(out).all():
+            raise ValueError
+        return out
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("thresholds must be an iterable of distinct finite real numbers") from None
+
+
+def posterior_above(logm, threshold=10., *, weights=None, extra_logsd=0.):
+    """P(log M > threshold) from one galaxy's posterior log10 stellar mass draws.
+
+    Use a common mass scale. Pass a vector of finite draws with optional nonnegative
+    probability weights (not densities). extra_logsd analytically integrates an
+    independent Gaussian scatter in dex. Do not include terms already in the draws.
+    This adds no prior or empirical outlier tail. Check grade_logm before use.
+    """
+    threshold, = _thresholds((threshold,))
+    x = column(logm)
+    if x.ndim != 1 or not len(x) or not np.isfinite(x).all():
+        raise ValueError("logm needs a nonempty vector of finite log mass draws")
+    if not isinstance(extra_logsd, Real) or isinstance(extra_logsd, (bool, np.bool_)) or not 0 <= extra_logsd < np.inf:
+        raise ValueError("extra_logsd must be a finite nonnegative scalar")
+    with np.errstate(over="ignore"):
+        p = ndtr((x - threshold) / extra_logsd) if extra_logsd else x > threshold
+    if weights is None:
+        return float(np.mean(p))
+    w = column(weights)
+    if w.shape != x.shape or not np.isfinite(w).all() or w.min() < 0 or w.max() <= 0:
+        raise ValueError("weights need one finite nonnegative mass per draw and a positive sum")
+    return float(np.average(p, weights=w / w.max()))
+
+
 def prob_above(logm, sigma, threshold=10.0, tail=True, prior=None):
     """P(true log M > threshold).
 
+    For posterior draws use posterior_above instead.
     tail     adds the wide component measured on held-out galaxies: 4 % at 0.4 dex, or 5 % at 0.8 dex below measured 9.5.
     prior    (mean, sd) of a Gaussian prior on true log mass. Each error component is updated separately,
              including its probability given the measurement. None uses a flat prior.
-    Invalid mass or uncertainty (including sigma <= 0) gives nan. Replace survey missing-mass codes with nan first.
+    Non-finite mass, threshold or uncertainty or sigma <= 0 gives nan. Replace survey missing-mass codes with nan first.
     A single-column table paired with a vector is matched row by row. To evaluate a grid give both axes explicitly,
     for example masses of shape (n, 1) and thresholds of shape (1, k).
     Use this instead of a hard cut: hosts near the threshold otherwise dilute a step.  Values below .05 or above .95
@@ -290,6 +356,7 @@ def prob_above(logm, sigma, threshold=10.0, tail=True, prior=None):
     m, s, threshold, *hyper = args
     m = np.where(np.isfinite(m), m, np.nan)
     s = np.where(np.isfinite(s) & (s > 0), s, np.nan)
+    threshold = np.where(np.isfinite(threshold), threshold, np.nan)
 
     def component(err):
         if prior is None:
@@ -347,25 +414,30 @@ def sersic_index(type_, sersic):
 def _sampled_sigma(sk):
     """Width at which a Gaussian sampled at integer pixels has the variance sk^2.  Below about half a pixel the samples miss most
     of it: sk = 0.3 taken as it stands gives a variance of 0.008 instead of 0.09, a kernel that hardly blurs."""
-    if sk >= 1:
-        return sk                                      # right to 1e-7
+    if sk >= 1.5:
+        return sk                                      # Fourier aliases below double precision here
     from scipy.optimize import brentq
-    j2 = np.arange(1, 9) ** 2
+    j2 = np.arange(1, 14) ** 2
 
     def excess(s):
         g = np.exp(-0.5 * j2 / s ** 2)
         return 2 * np.sum(j2 * g) / (1 + 2 * np.sum(g)) - sk ** 2
-    return brentq(excess, 0.03, 1.5) if excess(0.03) < 0 else sk
+    return brentq(excess, 0.03, 2.) if excess(0.03) < 0 else sk
 
 
 def aperture_weights(r_pix, sigma_pix, dx=0.0, dy=0.0):
     """Weights equal to 'smooth the image with a Gaussian, then sum inside the circle', without resampling the image."""
-    h = int(np.ceil(r_pix + 5 * sigma_pix + 3))
-    ss = 10 if r_pix < 20 else 4
-    o = (np.arange((2 * h + 1) * ss) + 0.5) / ss - 0.5 - h
-    X, Y = np.meshgrid(o, o)
-    w = (((X - dx) ** 2 + (Y - dy) ** 2) <= r_pix ** 2).reshape(2 * h + 1, ss, 2 * h + 1, ss).mean(axis=(1, 3))
-    return (gaussian_filter(w, _sampled_sigma(sigma_pix), mode="constant", truncate=8.0) if sigma_pix > 1e-3 else w), h
+    if not 0. < r_pix < np.inf:
+        raise ValueError("aperture radius must be finite and positive")
+    if not 0. <= sigma_pix < np.inf:
+        raise ValueError("sigma_pix must be finite and nonnegative")
+    if not np.isfinite([dx, dy]).all():
+        raise ValueError("aperture centre must be finite")
+    sigma = _sampled_sigma(sigma_pix) if sigma_pix > 1.e-3 else 0.
+    # Keep the whole kernel even if the disc reaches a fractional edge.
+    h = max(int(np.ceil(r_pix + 5 * sigma_pix + 3)), int(np.ceil(r_pix + max(abs(dx), abs(dy)) + .5)) + int(8*sigma+.5))
+    w = _aperture.circle((2*h+1, 2*h+1), h+dx, h+dy, r_pix)
+    return (gaussian_filter(w, sigma, mode="constant", truncate=8.0) if sigma else w), h
 
 
 def local_flux(image, variance, x, y, radius_arcsec, pixscale, fwhm, fwhm_target):

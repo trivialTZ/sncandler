@@ -8,7 +8,7 @@
 **Give it a supernova's name. Get its host galaxy, spectra and ZTF light curve, with errors and sources.**
 
 [![CI](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml/badge.svg)](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.12.0-D97706)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.13.0-D97706)](CHANGELOG.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-2563EB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0D9488)](LICENSE)
 
@@ -82,11 +82,11 @@ Each picture is made by a script in [`examples/`](examples/README.md), from publ
 
 - **Mass, star formation and age are graded** `ok`, `weak` or `bad`. A `bad` value is left out of its column, and the reason is kept beside it.
 - **Large nearby galaxies are measured on images**, because catalogues cut them into pieces.
-- **Check the data before fitting.** Search 226 documented pitfalls with `sncandler traps` and 71 curated dataset records with `sncandler data`. Some records have access restrictions. Read the policy for the data release you use.
+- **Check the data before fitting.** Search 236 documented pitfalls with `sncandler traps` and 71 curated dataset records with `sncandler data`. Some records have access restrictions. Read the policy for the data release you use.
 
 ## Tested against published data
 
-Hosts, masses, light-curve fits and line velocities were run again with version 0.12.0. The rows on large galaxies and on ZTF images are from 0.9.0; the [validation record](docs/VALIDATION.md) says what was repeated.
+The table reports version 0.12.0 for hosts, masses, light-curve fits and line velocities, and 0.9.0 for large galaxies and ZTF images. Version 0.13.0 changes host searches and stellar masses. See the [validation record](docs/VALIDATION.md) and [upgrade notes](CHANGELOG.md#upgrading-from-012).
 
 | Question | Test | Result |
 |---|---|---|

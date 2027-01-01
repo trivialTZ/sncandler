@@ -15,7 +15,7 @@ def tractor_rows(rows):
                      mw_transmission_r=1.0, mw_transmission_z=1.0, galdepth_r=1e3, release=10000, brickid=1, brick_primary=True).items():
         d[k] = d[k].fillna(v) if k in d else v
     d["objid"] = np.arange(len(d))
-    d["ls_id"] = pd.array([(10000 << 40) | (1 << 16) | i for i in range(len(d))], dtype="Int64")
+    d["ls_id"] = pd.array([(10000 << 40) | (1 << 20) | i for i in range(len(d))], dtype="Int64")
     return d
 
 

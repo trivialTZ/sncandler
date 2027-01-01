@@ -14,13 +14,36 @@ from functools import lru_cache
 import numpy as np
 
 from ._arrays import floats
-from .sky import C_KMS, unit_vectors
+from .sky import C_KMS, _arc, unit_vectors
 
 V_SUN, L_APEX, B_APEX = 369.82, 264.021, 48.253      # Planck 2018 solar dipole
 SF11_SCALE = 0.86
 _R_GAL = np.array([[-0.0548755604162154, -0.8734370902348850, -0.4838350155487132],
                    [+0.4941094278755837, -0.4448296299600112, +0.7469822444972189],
                    [-0.8676661490190047, -0.1980763734312015, +0.4559837761750669]])
+
+
+@lru_cache(maxsize=1)
+def _b1950_pole():
+    """B1950 north in J2000. Only the rotation of the axes is relevant here."""
+    from astropy.coordinates import FK4NoETerms, FK5, SkyCoord
+
+    north = SkyCoord(0., 90., unit="deg", frame=FK4NoETerms(equinox="B1950"))
+    pole = north.transform_to(FK5(equinox="J2000"))
+    return float(pole.ra.deg), float(pole.dec.deg)
+
+
+def b1950_axis(ra, dec, pa_b1950):
+    """Galaxy major axis in J2000, given its J2000 centre and B1950 angle in degrees.
+
+    Angles run north through east modulo 180. Add the local bearing of the old
+    pole in the new frame. A position angle at either frame's poles is undefined.
+    No precession of the centre or elliptic aberration of the axes is needed.
+    """
+    _, norm, east, north = _arc(*_b1950_pole(), ra, dec)
+    pa = floats(pa_b1950)
+    defined = (norm > 1.e-12) & (np.abs(floats(dec)) < 90.) & np.isfinite(pa)
+    return (np.where(defined, pa, np.nan) + np.degrees(np.arctan2(east, north))) % 180.
 
 
 def galactic(ra, dec):

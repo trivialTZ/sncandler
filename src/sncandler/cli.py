@@ -189,6 +189,10 @@ def _sn(a):
     _numbers(ra=a.ra, dec=a.dec, z=a.z, z_err=a.z_err)
     kw = dict(lc=a.lc, spectra=a.spectra, templates=a.templates, salt=_salt(a.salt), host=not a.no_host, refresh=a.refresh,
               band_map=_band_map(a.band_map), photo_z=a.photo_z)
+    if a.southern_spectra:
+        if a.no_host:
+            raise SystemExit("--southern-spectra requires the host step")
+        kw["southern_spectra"] = True
     if a.list:
         if not a.out:
             raise SystemExit("--list needs --out FOLDER (one JSON per supernova; rerun to resume)")
@@ -239,6 +243,21 @@ def _host(a):
     _numbers(z=a.z, z_err=a.z_err)
     mode = "quick" if a.quick else "full" if a.full else "standard"
     kw = dict(templates=a.templates, refresh=a.refresh, parts=("name", "dust", "host", "hostspec"), host_mode=mode, at_host=a.at_host, photo_z=a.photo_z)
+    if a.ls_layer:
+        kw["ls_layer"] = a.ls_layer
+    if a.southern_spectra:
+        kw["southern_spectra"] = True
+    if a.ls_id is not None or a.ps1_id is not None:
+        if a.list:
+            raise SystemExit("with --list give host_ls_id or host_ps1_id in the table")
+        if not a.at_host:
+            raise SystemExit("--ls-id and --ps1-id require --at-host")
+        if a.ps1_id is not None:
+            if a.ls_layer:
+                raise SystemExit("--ls-layer selects Legacy Surveys, incompatible with --ps1-id")
+            kw["host_ps1_id"] = a.ps1_id
+        else:
+            kw["host_ls_id"] = a.ls_id
     if a.list:
         if not a.out:
             raise SystemExit("--list needs --out FOLDER (one JSON per row; rerun to resume)")
@@ -269,7 +288,8 @@ def _host(a):
                 raise SystemExit(f"no position found for {name!r}: give RA DEC")
             if a.z is None and q.get("z", None) is not None:
                 a.z, a.z_err = q.get("z"), q.err("z", None)
-        r, bad, _ = query.find_host(ra, dec, a.z if a.z is not None else nan, a.z_err if a.z_err is not None else nan, refresh=a.refresh, euclid=a.euclid)
+        r, bad, _ = query.find_host(ra, dec, a.z if a.z is not None else nan, a.z_err if a.z_err is not None else nan, refresh=a.refresh, euclid=a.euclid,
+                                    **{k: kw[k] for k in ("ls_layer", "southern_spectra") if k in kw})
         if a.json:
             print(json.dumps(D._clean({**r.row(), "down": bad}), indent=1, ensure_ascii=False, allow_nan=False))
             return
@@ -297,6 +317,9 @@ def main(argv=None):
     h.add_argument("--z", type=float, help="heliocentric redshift")
     h.add_argument("--z-err", type=float)
     h.add_argument("--at-host", action="store_true", help="RA DEC are the galaxy's centre, not a supernova's: no host search")
+    identity = h.add_mutually_exclusive_group()
+    identity.add_argument("--ls-id", help="with --at-host, require this exact Legacy Surveys profile")
+    identity.add_argument("--ps1-id", help="with --at-host, use the exact PS1 DR2 stack primary for Kron photometry")
     h.add_argument("--find", action="store_true", help="only find the host (fast: no photometry, fit or spectra)")
     h.add_argument("--quick", action="store_true", help="catalogue row only: colour mass and catalogue size, no spectra")
     h.add_argument("--full", action="store_true", help="also fit a Sersic profile on images and use pPXF where installed (slow)")
@@ -318,6 +341,9 @@ def main(argv=None):
     hb.add_argument("--euclid", action="store_true", help="also ask Euclid DR1 (about 1,900 square degrees; a minute more per transient)")
     hb.add_argument("--z-cmb-column", metavar="COLUMN", help="use this column for distances only, keeping z heliocentric")
     hb.add_argument("--refresh", action="store_true", help="repeat all rows and ask the archives again")
+    for parser in (h, hb):
+        parser.add_argument("--ls-layer", choices=("ls-dr9-south", "ls-dr9-north", "ls-dr10", "ls-dr11"),
+                            help="use a single Legacy Surveys catalogue for host identification and Tractor photometry")
     d = s.add_parser("data", help="search the dataset registry")
     d.add_argument("text", nargs="*")
     d.add_argument("--show", metavar="KEY")
@@ -361,6 +387,8 @@ def main(argv=None):
     n.add_argument("--lang", default="en", choices=["en", "zh"])
     n.add_argument("--json", action="store_true", help="print the JSON instead of the card")
     n.add_argument("--no-host", action="store_true", help="skip the host step")
+    for parser in (h, hb, n):
+        parser.add_argument("--southern-spectra", action="store_true", help="also check host redshifts in 6dFGS and 2dFGRS via VizieR")
     n.add_argument("--refresh", action="store_true", help="ask the archives again instead of using the cache")
     # argparse takes '-54:16:25.2' for an option. A space in front makes it a value.
     a = p.parse_args([" " + x if re.match(r"-\d+[:d\u00b0]", x) else x for x in (sys.argv[1:] if argv is None else argv)])
@@ -375,7 +403,12 @@ def _dispatch(a):
         return _host(a)
     elif a.cmd == "hosts":
         from . import query
-        R = query.find_hosts(a.table, a.out, workers=_workers(a), refresh=a.refresh, z_cmb_column=a.z_cmb_column, **({"euclid": True} if a.euclid else {}))
+        opts = {"euclid": True} if a.euclid else {}
+        if a.ls_layer:
+            opts["ls_layer"] = a.ls_layer
+        if a.southern_spectra:
+            opts["southern_spectra"] = True
+        R = query.find_hosts(a.table, a.out, workers=_workers(a), refresh=a.refresh, z_cmb_column=a.z_cmb_column, **opts)
         if len(R):
             print(R.get("host_class", R.status).fillna(R.status).value_counts().to_string())
     elif a.cmd == "data":

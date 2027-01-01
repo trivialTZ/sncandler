@@ -76,24 +76,72 @@ D = hosts.decide_many(sne, cand)                           # ra, dec, z, z_err; 
 decision, down, tables = query.find_host(ra, dec, z, z_err, euclid=True)       # Euclid DR1 through the public archive, slow
 ```
 
+Euclid object IDs are signed integers. Preserve their digits on input. A repeated
+or missing ID in the MER field, or multiple PHZ rows for one requested ID, gives
+`phz_ambiguous=True`. Such a row keeps its position and image but receives no
+photometric redshift or classification from the join. This check cannot prove
+uniqueness outside the returned field. Examine `down` and keep the survey layer.
+
+The [IRSA PHZ documentation](https://caltech-ipac.github.io/irsa-tutorials/euclid-intro-phz-catalog/)
+describes shortest probability intervals. Use them for candidate compatibility only.
+For a redshift mixture use the matched, tabulated `phz_pdf` and its grid from
+the relevant release. The cone search does not retrieve this array.
+Do not treat the endpoints as equal-tail quantiles or a Gaussian error.
+
 Do not cut on `firm`: it depends on the mass of the galaxy. Keep every galaxy that may be the host, with its probability, and let the population fit average over them:
 
 ```python
 import numpy as np
 from sncandler import hostcard
 
-c = hosts.candidate_table(D)                                      # one row per galaxy that may be the host
+c = hosts.candidate_table(D, n_other=4, allocation="all")         # use a fresh decision table
+print(c.drop_duplicates("sn").p_not_listed.describe())
 print(c.groupby(["kind", "z_source"]).size())                     # which redshift will set each candidate's mass?
 c = hostcard.candidate_masses(c, "masses", workers=2)             # the same route for the named galaxy and the others
 alt = hosts.alternatives(c, "logm", "logm_err", unseen="mass", zero=10)
 keep = np.nansum(alt["weight"], 1) > 0
 ```
 
+Decisions save up to four alternatives in descending order of light at the transient, weighted by redshift.
+A runner-up identified by a second catalogue competes for these same slots. The named host, the
+runner-up and the class remain separate decision outputs. With `allocation="all"` the fraction assigned
+to each listed alternative accounts for light beyond the list. `p_not_listed` is repeated on all rows
+of each transient. Read it once. For a complete decision with probabilities, the sum of the listed
+probabilities including the unseen slot, plus this number, is one. An unlisted galaxy may already
+be in a catalogue and cannot be represented by the below-depth mass model. An alternative may also be
+missing entirely even though the model gives some probability to a different catalogued galaxy.
+
+The default `allocation="selected"` shares all of `p_other` among the selected positive-light alternatives
+where there are any, including the fraction reported by `p_not_listed`. Use this convention to reproduce
+the previous weighting rule. For old files with four stored rivals the additional light is unknown.
+Regenerate those decisions for `"all"`. Withheld probabilities stay missing unless you choose a value
+for `p_review`. An unmeasured slot can further reduce the coverage tested by `alternatives(least=...)`.
+The population fit normalises surviving weights per transient. Compare coverage and results under both
+conventions when blending is important.
+
 `z_source` records the first usable input in order of precedence. A `transient` value comes from the heliocentric redshift supplied for the supernova, which may itself be photometric. Otherwise a candidate galaxy can supply `host_zspec` or `host_zphot`. An unseen host has no such fallback. Its source is `missing` without a transient redshift.
 
 `unseen="mass"` uses the mean and scatter of log mass below the catalogue depth at that redshift. An unseen host without a redshift loses its weight in this calculation. For a saved `decide_many` table from 0.11.1 or earlier, use `hosts.candidate_table(D, z=sne["z"])` with the original heliocentric redshifts in the same row order. Recompute candidate masses and weights.
 
 ## 3. Host properties
+
+The Euclid cone returns MER VIS, Y, J and H total fluxes, their statistical
+errors and individual band flags. For southern fields add `ground="decam"`
+to both `query.euclid` and `hostsed.euclid_measurements` for external griz
+measured using the same profile. Inspect the available bands and status
+for the matched object. A field can lack all four external bands. Keep
+the survey, exact object ID and an independent SFD98 reddening. Use this
+option only for coordinates that may be sent to IRSA.
+
+The [MER photometry cookbook](https://euclid.esac.esa.int/dr/dr1/dpdd/merdpd/merphotometrycookbook.html)
+documents contamination, saturation and border bits. Cutouts made without
+these flags get a `band_flag_missing` marker. The IRSA survey catalogue
+does not carry all the [Sersic fit diagnostics](https://euclid.esac.esa.int/dr/dr1/dpdd/merdpd/mermorphologycookbook.html).
+Local DR1 rows with `sersic_visnir_flags` or `sersic_ext_flags` preserve
+those values. A reported failure of the shared space profile invalidates
+both sets of fluxes. A failure of an external fit only affects the
+ground fluxes. Examine other flags, including size changes, downsampling
+and iteration limits, before using the result.
 
 ```python
 from sncandler import hostsed, measure

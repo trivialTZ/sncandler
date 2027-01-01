@@ -10,6 +10,8 @@ sncandler host 190.7050 10.3575 --z 0.0253 --at-host     # the position is the g
 
 You get the galaxy and the probability that it is the host; its stellar mass, star-formation rate, age, size and shape; where the supernova sits in it; and every public spectrum of its centre, measured in one way. A normal galaxy takes 20–90 s, a large nearby one a few minutes because it is measured on images. A repeated run takes seconds.
 
+For unpublished targets use [local cutouts](local-hosts.md). That page also covers regenerating DR10 and DR11 identifiers from older versions.
+
 ## Mass, star formation and age have a grade
 
 | Grade | Meaning |
@@ -18,11 +20,66 @@ You get the galaxy and the probability that it is the host; its stellar mass, st
 | `weak` | Mostly the prior, or two methods disagree. Use it only with its full error |
 | `bad` | Left out of its own column. `host_logm` is then empty, and the value and the reason are in `host_logm_rejected` |
 
-Three columns help you to read the numbers:
+**Check for upper limits before using weak measurements.** Below combined
+signal-to-noise 5 the mass and recent star-formation rate can be constrained
+only from above. A mixture uses the weight of these fits before resampling
+and reports limits from 2.5% weight (one tail of the quoted 95% interval).
+This is a reporting rule. It does not guarantee repeated-sample coverage.
+
+Look for `host_logm_limit_only` and `host_log_sfr_limit_only`. When true,
+the card omits the point and its error. `host_logm_upper` is the fitted
+97.5th percentile. `host_logm_upper_tot` includes the systematic allowance
+when available. For photometric redshifts the keys begin with
+`host_logm_pz` or `host_log_sfr_pz`. A missing bound stays missing.
+Do not assign these hosts to either side of a mass step from the median,
+a colour estimate or a probability in the raw fit. A bad grade still
+excludes the quantity.
+
+**Very weak light.** Near zero, the approximation for marginalizing over
+log mass can assign a large weight to a nearly vanishing positive amplitude.
+When the posterior mode has amplitude signal-to-noise below 1, the
+`norm_unresolved` flag suppresses even the posterior upper percentiles on
+cards and in `mass_at_distance`. The same 2.5% component rule applies in
+mixtures. The raw chain remains available for diagnosing the fit.
+
+With a fixed redshift and distance, `host_logm_grid_upper` and
+`host_log_sfr_grid_upper` are separate diagnostics. For each stellar template
+let the signed fitted amplitude be a with standard error s. Use
+max(0, a + 1.959964 s), convert to living mass or recent star-formation rate
+and take the maximum over the full grid. A negative a can still give the
+largest upper bound. If no positive finite bound exists the field is absent.
+A missing redshift component or incomplete template grid cannot supply a
+bound for the whole mixture.
+
+The 97.5% one-sided interpretation requires Gaussian measurement errors
+with known covariance, a true model in the grid and fixed distance, redshift
+and calibration. It applies before any selection by measured flux. This
+bound leaves out population priors, limits from other bands, systematics
+and the uncertainty in the distance. It can be very wide. Compare
+`hostsed.fit(..., grid_limits=True)` even on a bright control. These
+fields never turn a rejected fit into a usable measurement.
+
+Three columns help you read the measurements.
 
 - `host_logm_scale` says on which scale the mass is: `hostsed` (the fit to the light in all bands) or `taylor11` (the colour of the catalogue row, 0.16 dex lower). `measure.convert_mass` moves one to the other.
 - The error of `host_logm` holds the distance: the error of a measured one, or 300 km/s of the galaxy's own motion (0.09 dex at z = 0.01, 0.03 at z = 0.03). The sizes in kpc hold it too.
 - `hostspec_flags` ("why flagged" on the card) gives the reasons behind each flagged number from a spectrum.
+
+### Uncertainty near the young-light threshold
+
+`host_p_young_light` is the probability that the specific star-formation rate
+exceeds the young-light threshold at the nominal distance. It describes a fitted
+classification. It does not measure how much mass is hidden. `host_p_passive`
+similarly integrates the weights below the passive threshold. The two events
+do not exhaust the fitted distribution.
+
+Both probabilities use the final stellar population grid before random sampling.
+The young-light test uses the joint distribution of specific rate and mass when
+the boundary varies with mass. Each prior applies the established 0.4 dex extra
+systematic allowance when more than half of its weight exceeds the boundary.
+The mixture averages component probabilities. A probability near 0.5 still
+calls for sensitivity checks with and without this allowance. The resulting
+decision can depend on the adopted stellar model, distance and photometry.
 
 ## Large nearby galaxies
 
@@ -69,7 +126,7 @@ Keep `z` heliocentric. The distance column is used only when requested. If a req
 | `fair` | P(host) is 0.80–0.95, or a rule caps the class: the best candidate, but less certain |
 | `doubtful` | Something needs a human eye: look at the field (`look.montage`) before you use it |
 | `no_host` | Every archive answered, and no candidate passed |
-| `incomplete` | No host selected, and some archives did not answer. Run it again; this is not "hostless" |
+| `incomplete` | No host selected and coverage is uncertain. Check archive failures, gaps, truncation and unresolved sources before inferring a hostless event |
 
 `firm` is still a model's answer. Before you use a host for a distance or for photometry, look at the field and check the redshift.
 
@@ -84,6 +141,10 @@ These flags make a match `doubtful` and remove its probabilities. They are in `r
 | `stellar_overlap` | Gaia sees a star that moves within 1″ of the centre |
 | `discordant_spectra`, `z_ambiguous`, `z_inconsistent` | The redshifts at the centre disagree with each other, or with the supernova |
 | `point_source` | The candidate looks like a star, or like the supernova itself |
+| `unfitted_gaia` | Legacy Surveys retained a nearby unclassified Gaia position without an optical model |
+| `ps1_conflict` | A nearby PS1 object has conflicting primary detections in the stack |
+| `ps1_geometry` | A nearby PS1 object has no usable r Kron radius |
+| `ps1_truncated` | The PS1 response may omit candidates |
 
 <details>
 <summary><b>Details: centres, redshifts and nearby spectra</b></summary>
