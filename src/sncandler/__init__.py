@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 
 
 def _env(suffix: str, default: str = "") -> str:

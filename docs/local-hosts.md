@@ -2244,3 +2244,391 @@ choice of gas scaling and any empirical calibrations under review,
 especially for gas-rich populations and bands with sharp edges.
 Improved numerical convergence alone does not establish that a
 different physical mass is more accurate.
+
+## Reviewing hosts on images
+
+Use `hostreview` to inspect a proposed host before assigning a spectrum
+or measuring its mass. It runs offline. Keep the original catalogue
+decision and the image findings together. The review cannot assign a
+host, change its probability, or find an object missing from the list.
+
+### Inputs and example
+
+Start with a `HostDecision` called `decision` with a selected host. Use a
+local cutout `cut` with the keys returned by `imphot.legacy_cutout` or the
+equivalent from your own data. Supply co-registered images in linear
+flux units, inverse variances in the matching units, an Astropy celestial
+WCS, band names and the transient position `xy` in zero-based pixels.
+Arrays have shape `(band, y, x)`. Use a Boolean bad-pixel mask, shared
+or per band. Include saturation, diffraction spikes and outliers. The
+cutout must have sky around the edges and room for the reflected centres.
+Use each filter once. Names that differ only in case or surrounding
+spaces count as duplicates. Qualify distinct filters by instrument
+if needed. A stored `cut["mask"]` and the extra mask passed to
+`review_cutout` both exclude pixels. A masked `transient_free` flag
+keeps the transient hidden in that band.
+
+```python
+from sncandler import hostreview
+
+# Example for g, r, z in this order. Use the measured PSF FWHM in
+# output pixels and the actual epoch information for your images.
+seeing = [4.5, 4.1, 3.9]
+clean = [True, True, False]
+r = hostreview.review_cutout(cut, decision, fwhm=seeing,
+                            transient_free=clean, mask=bad)
+for pair in r.pairs:
+    print(r.candidate_radec[pair.index], pair.relation, pair.bands)
+for plane in r.planes:
+    print(plane.band, plane.cores, plane.site_links)
+
+if r.pairs:
+    import matplotlib.pyplot as plt
+    fig = hostreview.plot_pair(cut["image"][1], cut["ivar"][1],
+                               r.candidate_xy[:2], sn_xy=r.sn_xy,
+                               fwhm=seeing[1], transient_free=clean[1],
+                               mask=bad[1] if bad.ndim == 3 else bad)
+    fig.savefig("review.png", dpi=140)
+    plt.close(fig)
+```
+
+Use `review(image, ivar, candidates, sn_xy=xy, fwhm=widths, bands=bands)`
+for centres you supply in pixels. Candidate zero is A, the selection.
+Each comparison tests A against one alternative B. The WCS adapter uses
+the runner-up, rival and remaining candidates, skipping repeated positions,
+up to `max_others=3`. No alternatives gives an empty `pairs` tuple.
+Use a two-dimensional image to inspect just one filter. Plotting requires
+the optional plots extra.
+
+### Reading the evidence
+
+* Prefer pre-event templates. Set `transient_free=True` only with evidence
+  that the event is absent. Unknown epochs mask the central two seeing
+  widths around the explosion, including the start of every site path.
+  Supply a larger mask for extended artefacts. Consistency across filters
+  cannot establish persistence across epochs. Compare epochs separately.
+* Each plane subtracts the outer-border median and smooths with a Gaussian
+  at the supplied seeing. Inverse variance propagates through the kernel.
+  Excess scatter on the smoothed border inflates the noise estimate.
+  Sky gradients, crowded fields, resampling and large galaxies reaching
+  the edge can bias these diagnostics. Recheck on a larger frame.
+* A core needs central signal at least 6, a drop of 3 noise units to
+  the median of 12 probes one FWHM away and a fall in at least 10 directions.
+  A drop at least 60% of that at two FWHM suggests a compact peak. These
+  are heuristics. An unresolved galaxy, bright knot and star can look alike.
+  A shallow or off-centre core can escape detection.
+* Check the signed residual at B after rotating the image 180 degrees
+  around A and subtracting, then swap the roles. A symmetric disk can
+  disappear while a companion survives. Spiral arms, dust, inaccurate
+  centring and other sources can also produce residuals. In the figure
+  red is positive and blue is negative. The first panel shows smoothed
+  light. Grey indicates unsupported pixels.
+* A `bridge` follows the straight line between centres. `site_links` run
+  from the explosion to each candidate. A floor of at least 3 noise
+  units gives `light`, below 1 gives `gap`. A masked sample gives
+  `missing`. The depth below the fainter endpoint is `drop`. Even solid
+  light along the path can come from overlapping unrelated galaxies.
+
+The summary requires agreement in at least two filters. Inspect
+`planes[i].pairs` to see the individual measurements.
+
+| Finding | Interpretation and follow-up |
+|---|---|
+| `two_peaks` | Two resolved maxima, a valley and two surviving reflected residuals. Keep both candidates and compare independent spectra. |
+| `selected_on_wing`, `alternate_on_wing` | One position lies on continuous light with no detected peak and little symmetric-subtraction residual. Check for a split catalogue source. A peak in another filter vetoes this finding. |
+| `selected_compact`, `alternate_compact` | A compact peak persists against a resolved neighbour. Check astrometry, colour, deeper images and other epochs. |
+| `unresolved` | Centres are closer than twice the seeing. Seek sharper data. |
+| `conflict`, `inconclusive` | Evidence disagrees or is insufficient. Check coverage and the individual filters. |
+
+None of the noise ratios is a calibrated likelihood. The same imaging
+may have supplied the catalogue. Do not count the review as another
+independent vote or transfer a redshift because two sources share light.
+
+## Joint fits on reference images
+
+Use this optional check when two catalogue centres share light or the
+outburst might be present in the coadd. It runs offline and leaves the
+input decision, class, probabilities and photometry intact.
+
+### Reference and spectra
+
+Supply a list of local cutouts as above. For each add `fwhm` in pixels,
+`mjd_start` and `mjd_end` covering **all** exposures, scalar or per band,
+an optional Boolean `mask` and optional measured `psfs` (one centred odd
+2D stamp per band at the output sampling). Provide each cutout's own
+WCS and transient pixel position `xy`. The ordinary viewer cutout alone
+does not supply dates. Use the complete exposure metadata. Set
+`before_mjd` earlier than the earliest plausible transient light.
+The discovery date alone may include the rising transient.
+
+The full span must end strictly before that cutoff. Missing, partial
+or suspect metadata should be marked with a missing date. The routine
+chooses one layer with the most pre-event filters covering the site,
+taking the first on a tie. It masks two FWHM around the transient in
+all other filters. Mask larger artefacts and sources away from the
+supplied candidates yourself. Overlapping releases never count twice.
+
+```python
+from sncandler import hosts, hostscene
+
+# decision is a HostDecision, frames contains local calibrated cutouts.
+# Use only a directly measured SN spectrum for this origin.
+sn = hostscene.Redshift(z_sn, sigma_sn, origin="sn_spectrum")
+zcat = hosts.SpecZ(galaxy_spectra)
+scene = hostscene.fit_cutouts(frames, decision, before_mjd=safe_cutoff,
+                              spectra=zcat, redshift=sn)
+print(scene.reference_index, scene.reason, scene.spectral_index, scene.proposed_index)
+for comparison in scene.pairs:
+    print(scene.candidate_radec[comparison.index], comparison.bands,
+          comparison.extended_bands)
+```
+
+Omit both spectral arguments for an image-only review. Use heliocentric
+redshifts throughout. The spectrum table needs `ra`, `dec`, `src` (DESI
+or SDSS), `spectype` (GALAXY), `z`, `z_err` and preferably the native
+quality and primary flags, `rank` and `pedigree`. Supply only quality-checked
+primary spectra from independent galaxy pointings. `SpecZ` assumes an
+independent spectrum when pedigree is omitted. Do not put redshifts
+inferred from the transient, other candidate positions or photometric
+estimates in this table.
+
+A fibre must be within 1 arcsec of the centre and beyond 1.5 arcsec of
+every other supplied centre. A shared fibre, conflicting redshifts or
+an unreliable uncertainty prevent arbitration. The SN redshift must be
+from its own spectrum with a positive quoted error up to 0.02. Direct
+galaxy errors must be positive and at most 0.001. The check uses
+`hosts.redshift_state` with the two errors in quadrature. Even then,
+a coincident galaxy can be unrelated to the event.
+
+### Interpreting the fit
+
+For arrays use `hostscene.fit` with the inputs of `hostreview.review`.
+Give pixel positions for up to eight candidates. The cutout adapter
+uses the same ordering as the visual review. It can consider up to
+seven alternatives with `max_others=7`. Include every plausible nearby
+centre before using a suggestion.
+
+A joint nonnegative fit at fixed centres uses a point template and
+three circular Gaussian components broadened by the PSF, with free
+amplitudes in each filter and an unconstrained tilted sky. Without a
+measured PSF it assumes a Moffat profile with beta 3.5. The fit retains
+signed image pixels. An empirical sky noise factor and a 3% modelling
+floor limit the influence of bright cores. Removing each source and
+refitting its neighbours measures its contribution. A second comparison
+restricts that source to a point. The centre must stand above a surrounding
+annulus in the neighbour-subtracted pixels. Missing cores and pairs
+within 1.35 seeing widths lack separate measurements.
+
+* `pair.detected` needs both centres supported together in two filters.
+  `pair.both_extended` also requires improvement over the PSF for both.
+  Extension depends on the supplied PSF. Even two extended components
+  may be knots in one galaxy. Check the residual plots in `hostreview`.
+* `scene.light_index` is a lead where the same detected component
+  provides at least 85% of the estimated light at the site in at least
+  two clean filters, without an opposing dominant component. Use
+  `scene.planes` to check each filter. Missing local fractions remain NaN.
+* `scene.spectral_index` reports the unique spectroscopic match before
+  checking images. It stays available even if the reference image is
+  missing a core. Shared redshifts or unmeasured alternatives give no lead.
+* `scene.proposed_index` requires exactly one compatible spectrum, every
+  rival spectroscopically inconsistent and support in two clean images.
+  A conflicting light measurement vetoes the suggestion. Zero retains
+  the original candidate, a positive index points to a rival, and
+  `None` means abstention. Read `scene.spectra` and `scene.reason` before
+  acting. There is no automatic reassignment.
+* The fixed basis can miss shifted, asymmetric or very diffuse objects.
+  Blended stars can need a broader template and structured light in one
+  galaxy can mimic a companion. Inspect stellar astrometry and compare
+  the neighbouring sources on the original pixels before merging or splitting.
+  It cannot discover an absent candidate. These gains are uncalibrated
+  diagnostics. For signed photometry with specified profiles use
+  `forced.solve` separately from host review.
+
+## Ranking local candidates
+
+If the catalogue choice is doubtful or a centre might be missing from the
+short list, try the opt-in position-only ranker. Supply one Legacy Surveys
+Tractor layer covering at least 60 arcsec around the event. Keep every row
+including compact, blended and low-weight sources. No service is contacted.
+
+```python
+from sncandler import hostrank, hostscene
+
+# ra and dec are the transient coordinates in degrees.
+r = hostrank.from_tractor(ra, dec, tractor)
+print(r.original, r.choice, r.reason, r.provisional)
+for p in r.ranked:
+    print(p.source_id, p.position, p.kind, p.sep_arcsec, p.dlr, p.score)
+
+# Optional image check with dated local cutouts from the preceding section.
+if r.positions:
+    scene = hostscene.fit_cutouts(frames, r, before_mjd=safe_cutoff)
+    print(scene.candidate_radec, scene.reason)
+```
+
+If you already have a position-only `decision` and its complete
+`candidates` table from `hosts.candidates_from_tractor`, use
+`hostrank.rank(ra, dec, candidates, decision)`. Keep additional stellar
+vetoes on the candidate table. Use the same positions and survey layer as
+the original decision. The routine does not edit the table or decision.
+
+- `ranked` gives the raw order. `choice` is the guarded first position in
+  `positions`, or None. This list contains at most four distinct centres,
+  keeping the original within the list even if a different one comes first.
+  The image adapters keep this order. They check the event position
+  against the WCS of each cutout to within half a pixel. Index zero then refers to the new first position. Use the returned
+  coordinates when interpreting an image or spectrum.
+- `changed` marks a preference for an alternative to an existing choice.
+  `provisional` means the catalogue made no choice. Inspect provisional
+  leads separately, especially if other catalogues were unavailable.
+  Scores, score differences and provisional leads carry no calibrated
+  probabilities. Check the image and verify the correct fibre before
+  deriving physical properties. Never transfer the old host's grade,
+  spectrum, fluxes, mass or probability to the new coordinates.
+- The ranking uses angular distance, fitted size, softened elliptical
+  offset, relative projected neighbour contamination, profile type
+  and dereddened r flux (including the documented fallback proxy).
+  It uses no transient photometry, redshift, event identifier or
+  cosmological distance. Position-only ranking has no way to settle a
+  line-of-sight projection. The brightness term can favour a massive
+  neighbour over a faint host. Check for selection bias before using
+  this in a population analysis.
+
+### Limits of a positional choice
+
+The ranker keeps eligible positive-flux profiles within 60 arcsec,
+requiring either at most 12 light radii or a separation at most 10 arcsec.
+It also requires a softened radius at most 12. The minor axis is floored
+at 0.2 of the major axis and both axes are broadened in quadrature by
+0.5 arcsec for this last measurement. Known stars and unfitted Gaia entries
+are excluded. Point-like profiles can appear for inspection.
+
+A new lead must be extended in the catalogue, have a measured blend
+ratio from zero to one and be within six softened radii (five for a
+provisional lead). A tied leader cannot win. An existing centre can be
+displaced only when it is measured, fair or doubtful and the raw score
+advantage exceeds ln(4). Firm assignments, additional voter families,
+redshift evidence and review flags other than a point-source warning
+protect the existing choice. This is a separate review result. The
+ordinary host finder and its probability model are unchanged.
+
+The fixed coefficients in `hostrank._ordered` were fitted by conditional
+logistic regression on positional associations in
+[YSE DR1](https://zenodo.org/records/7317476) and development tiles of
+[THEx DR1](https://zenodo.org/records/5568962). Each training field
+supplied the closest eligible centre within 1.5 arcsec of the
+published host. The fit minimized summed negative log likelihood plus
+twice the coefficient sum of squares. Profile terms and the score margin
+were chosen on separate tiles. Catalogue positions are imperfect labels
+and may share imaging with the inputs. This model has not been calibrated
+for other image catalogues or for automatic replacement in a combined
+spectroscopic search.
+
+## Light from a bright neighbour
+
+When a small source lies on the light of a brighter galaxy, inspect what
+survives a half-turn of the image about the bright centre. The smooth
+part of a symmetric galaxy cancels. A weak peak on only one side can
+remain. A tidal feature, uneven dust absorption, a centring error or an asymmetric
+PSF can also produce a peak.
+
+### Search with one known centre
+
+Use small calibrated cutouts registered onto the same grid. Each plane
+must represent a different filter, with a linear intensity image, an
+inverse variance array and a measured PSF FWHM in output pixels. Use a
+Boolean mask for bad pixels, saturation and image artifacts. Coordinates
+are zero-based (x, y). The search needs no position for the faint object.
+
+```python
+from sncandler import hostcontrast
+
+# Set safe_cutoff to the earliest plausible onset in MJD, or None.
+# bright_xy is the bright centre on this grid. The radius is in pixels.
+peaks = hostcontrast.peaks_cutout(frame, bright_xy, radius=45.0,
+                                  before_mjd=safe_cutoff)
+for peak in peaks:
+    print(peak.method, peak.bands, frame["wcs"].pixel_to_world(*peak.xy))
+```
+
+The default excludes two FWHM around the transient in every band, before
+sky estimation or smoothing. To see a faint source at the event site,
+supply `frame["mjd_start"]` and `frame["mjd_end"]` for **all** contributing
+exposures, as a scalar span or one span per filter. Only a complete span
+ending strictly before the cutoff lifts the mask for that band. A
+discovery date can be too late. Missing or inverted dates keep the mask.
+The bad-pixel mask still applies. A peak needs support in at least two
+different filters.
+
+For arrays, use `hostcontrast.peaks` and set `transient_free` to a Boolean or
+one Boolean per filter only when the clean bands have been verified. Include
+sky beyond the search region and allow room for the reflected region.
+A masked centre can hide a real compact host. Each axis must span at
+least eight FWHM. Use at least two filters for any suggestion.
+
+The direct search and the reflection search each require a local
+maximum outside 1.3 FWHM with signal at least six and a rise of at least
+three in empirical noise units. The rise uses opposed samples 1.4 FWHM
+from the putative peak. The reflection search also requires positive
+light in the original image of at least four noise units. Peaks must
+repeat in two filters within 0.65 times the best FWHM. Direct detections
+are kept first. `reflected` marks additional detections. The reported
+strength is a median local contrast. Correlated pixels and the search
+over positions preclude treating it as a formal significance. Check any
+new position against deeper imaging, stellar catalogues and spectra
+before accepting it as a galaxy.
+
+### Review a doubtful pair
+
+Use the ranking and event position from the same field. Supply complete
+exposure spans if available, following [the reference image
+instructions](#reference-and-spectra). If the dates or cutoff are missing
+the transient mask stays in place. The first two centres are inspected
+in their existing order. To compare an arbitrary pair in pixels use
+`hostcontrast.compare` with the same inputs as `hostreview.review` and
+exactly two positions.
+
+```python
+from sncandler import hostrank, hostcontrast
+
+ranking = hostrank.from_tractor(ra, dec, tractor)
+lead = hostcontrast.catalogue_lead(ranking)
+check = hostcontrast.review_cutout(frame, ranking, before_mjd=safe_cutoff)
+print(lead, check.supporting_bands)
+print(ranking.choice, check.reason, check.proposed_radec)
+for plane in check.planes:
+    print(plane.band, plane.transient_free, plane.selected, plane.alternative)
+```
+
+- `two_cores` indicates two central excesses surviving reflection subtraction
+  in the same two or more filters. Inspect the fibre positions and use
+  independent redshifts with [joint fits](#joint-fits-on-reference-images).
+  A pair alone cannot establish a physical association.
+- A surviving selected core in two filters vetoes a switch. The other
+  centre needs light in at least two filters. Inner and outer measurements
+  cover half-annuli at 1.4 and 2 FWHM facing away from the transient.
+  Missing measurements are NaN.
+- `alternative_light` alone is insufficient to suggest a switch. A proposal
+  requires an unchanged, doubtful position-only selection. The second
+  position must be the unique raw leader, extended, within six softened
+  radii, with measured blend ratio between zero and one and score advantage
+  above ln(4). A blending warning allows inspection of the original.
+  Other evidence and stellar warnings block proposals.
+- For a closer candidate, `nearer_light` requires central or halo
+  support or an outer half-annulus above three noise units. For a more
+  distant galaxy, `reflected_light` requires support and light extending
+  to the reflected event radius above three noise units. The path samples
+  a sector across three parallel rays. Each test has to pass in the same
+  two or more filters listed in `supporting_bands`. The mask may hide
+  a compact source. Never interpret a masked centre as blank sky.
+
+The catalogue lead uses the same position and score requirements before
+looking at pixels. Keep these cases on the review list even when the
+image is inconclusive. The transient mask can hide the very centre that
+needs inspection. The image suggestion is a subset of these leads, so
+count each event once. Check separate cores for a possible projection.
+
+No proposal updates a decision, candidate order, host probability,
+spectrum, photometry or mass. Neither the score nor the contrast is a
+calibrated membership probability. Bright galaxies can be overrepresented
+among image-supported alternatives.

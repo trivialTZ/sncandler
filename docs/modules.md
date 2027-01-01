@@ -13,6 +13,10 @@ Find what you want to do; the second column is what to call. Every module's docs
 | Everything about one host | `hostcard.host`, `sncandler host` | Which galaxy, mass, star formation, age, size, spectra, with grades |
 | Which galaxy is the host | `query.find_host`, `query.find_hosts`, `sncandler hosts` | Asks public catalogues; gives P(host), a class and the runner-up |
 | The same from tables on disk | `query.tractor_rows`, `query.local_tables`, `query.decide_tables`, `hosts.decide` | [Local cutouts](local-hosts.md) and optional votes |
+| Is the second centre a peak on the image? | `hostreview.review_cutout`, `hostreview.review`, `hostreview.plot_pair` | [Inspect a pair](local-hosts.md#reviewing-hosts-on-images) offline, keeping the original decision |
+| Is there a faint source under the bright neighbour's light? | `hostcontrast.peaks_cutout`, `hostcontrast.peaks`, `hostcontrast.compare`, `hostcontrast.catalogue_lead`, `hostcontrast.review_cutout` | [Light from a bright neighbour](local-hosts.md#light-from-a-bright-neighbour) |
+| Could a faint peak or an offset galaxy be missing from the short list? | `hostrank.from_tractor`, `hostrank.rank` | [Ranking local candidates](local-hosts.md#ranking-local-candidates) |
+| Can a neighbour be measured under overlapping light? | `hostscene.fit_cutouts`, `hostscene.fit`, `hostscene.pre_event` | [Joint fits on reference images](local-hosts.md#joint-fits-on-reference-images) with optional independent spectroscopy |
 | Hosts of many supernovae from one deep catalogue | `hosts.candidates_from_lsst`, `candidates_from_euclid`, `candidates_from_profiles`, `decide_many` | Rubin Object rows, Euclid DR1 or your own table; no network |
 | Every galaxy that may be the host, for a population fit | `hosts.candidate_table`, `hostcard.candidate_masses`, `hosts.alternatives` | Gives the `alt=` of `popfit.fit`; you state what stands for a host nobody saw |
 | Probability outside the listed galaxies | `hosts.candidate_table`, `_candidate_weights` | Read `p_not_listed` once per transient. See [host weights](rubin-roman.md). |

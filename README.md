@@ -8,7 +8,7 @@
 **Give it a supernova's name. Get its host galaxy, spectra and ZTF light curve, with errors and sources.**
 
 [![CI](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml/badge.svg)](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.14.0-D97706)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.15.0-D97706)](CHANGELOG.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-2563EB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0D9488)](LICENSE)
 
@@ -112,6 +112,8 @@ decision, down, tables = query.find_host(215.5876, -0.39378, z=0.00546)
 print(decision)      # the galaxy, its class and P(host), and the runner-up
 print(down)          # archives that did not answer
 ```
+
+For crowded fields, [inspect local images and faint neighbours](docs/local-hosts.md#light-from-a-bright-neighbour) before adopting a host.
 
 More [recipes](docs/python.md) and the full [list of modules](docs/modules.md): photometry on images, SED fits, galaxy sizes, host and supernova spectra, dust laws, brightness steps between hosts and what dust does to them, cosmology shifts, SNANA runs.
 

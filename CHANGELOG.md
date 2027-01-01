@@ -4,6 +4,33 @@ All notable changes to **`sncandler`** (formerly `sniakit`) are documented in th
 
 ## [Unreleased]
 
+## [0.15.0] - 2027-01-01
+
+### Reviewing hosts in crowded fields
+
+- [Search for a faint neighbour](docs/local-hosts.md#light-from-a-bright-neighbour)
+  with `hostcontrast.peaks_cutout`. It looks for peaks in the original
+  image and after subtracting a half-turn about the bright centre.
+  Only verified pre-event filters can reveal the transient position.
+- [Rank local candidates](docs/local-hosts.md#ranking-local-candidates)
+  with `hostrank.from_tractor`. Keep the catalogue lead available when
+  the transient mask hides a possible host. Use `hostcontrast.review_cutout`
+  to inspect the first two centres and flag possible projections.
+- [Inspect individual peaks](docs/local-hosts.md#reviewing-hosts-on-images)
+  with `hostreview.review_cutout`, or
+  [fit neighbours together](docs/local-hosts.md#joint-fits-on-reference-images)
+  with `hostscene.fit_cutouts`. Check independent spectra separately.
+  The image adapters check the event position against the ranking and
+  respect bad pixels and missing exposure information. Joint fits treat
+  centres beyond the last pixel centre as unavailable.
+
+### Upgrading from 0.14
+
+The new tools are optional and run on local data. The default host finder,
+its probabilities and the mass estimator are unchanged. Keep the original
+decision alongside the review. If you adopt a different centre, check its
+redshift and repeat the photometry and mass estimate for that galaxy.
+
 ## [0.14.0] - 2026-12-31
 
 ### Upgrading from 0.13
