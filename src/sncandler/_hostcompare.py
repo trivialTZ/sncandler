@@ -13,9 +13,12 @@ def _keys(t, key):
     v = t[key]
     if v.isna().any() or v.astype("string").str.strip().eq("").any() or not v.is_unique:
         raise ValueError("the key must identify each transient exactly once, without blanks")
-    if any(isinstance(x, (float, np.floating)) for x in v.array):
+    if any(isinstance(x, (bool, np.bool_, np.timedelta64)) or not isinstance(x, (str, int, np.integer)) for x in v.array):
         raise ValueError("use a text or integer key to align the two reductions")
-    return pd.Index(v)
+    # Combining signed and unsigned indices can promote both to float64,
+    # even during membership tests. Keep integer keys exact and distinct
+    # from their textual representations throughout both alignments.
+    return pd.Index([x if isinstance(x, str) else int(x) for x in v.array], dtype=object, name=key)
 
 
 def _text(t, name):
@@ -24,10 +27,21 @@ def _text(t, name):
     return pd.Series("", dtype="string", index=t.index)
 
 
+_NON_MEASUREMENTS = (bool, np.bool_, np.timedelta64, complex, np.complexfloating, np.datetime64, pd.Timestamp, pd.Timedelta)
+
+
 def _number(t, name):
-    if name in t:
-        return pd.to_numeric(t[name], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
-    return np.full(len(t), np.nan)
+    """Do not interpret a flag, timestamp or the real part of a complex number as a measurement."""
+    if name not in t:
+        return np.full(len(t), np.nan)
+    series = t[name]
+    if series.dtype.kind in "bcmM":
+        return np.full(len(t), np.nan)
+    if series.dtype.kind == "O":
+        bad = np.fromiter((isinstance(v, _NON_MEASUREMENTS) for v in series.array), bool, count=len(series))
+        if bad.any():
+            series = series.mask(bad)
+    return pd.to_numeric(series, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
 
 
 def _ids(t):
@@ -87,10 +101,26 @@ def _mag(t, band):
     return -2.5 * np.log10(np.where(valid, raw, np.nan))
 
 
-def _wise_comparison(a, b, out, compare, limit):
+def _size_comparison(a, b, out, eligible, limit):
+    """Compare measured Tractor radii. The association ellipse may have a size floor."""
+    profiles = []
+    for tag, side in (("primary", a), ("alternate", b)):
+        kind = _text(side, "host_type")
+        extended = kind.isin(["EXP", "DEV", "REX", "SER"])
+        measured = extended & out[tag + "_status"].eq("ok") & _text(side, "host_catalog").eq("LS")
+        radius = _number(side, "host_r_half")
+        out[tag + "_r_half"] = np.where(measured & np.isfinite(radius) & (radius > 0), radius, np.nan)
+        profiles.append(extended.astype("boolean").where(extended | kind.eq("PSF")))
+    out["resolution_changed"] = profiles[0].ne(profiles[1]).where(eligible)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        ratio = out.primary_r_half / out.alternate_r_half
+        factor = np.maximum(ratio, 1. / ratio)
+    out["r_half_ratio"] = ratio.where(eligible & np.isfinite(ratio) & ratio.gt(0))
+    return eligible & factor.gt(limit * (1. + 1.e-12))
+
+
+def _wise_comparison(a, b, out, eligible, limit):
     """Signed flux differences on distinct, positionally matched profiles, including non-detections."""
-    eligible = (compare & out.primary_source_id.str.fullmatch(r"[0-9]+", na=False)
-                & out.alternate_source_id.str.fullmatch(r"[0-9]+", na=False)).to_numpy(bool)
     large = np.zeros(len(out), dtype=bool)
     overlap = pd.Series(pd.NA, index=out.index, dtype="boolean")
     count = np.zeros(len(out), dtype=int)
@@ -117,7 +147,7 @@ def _wise_comparison(a, b, out, compare, limit):
     return large
 
 
-def compare_reductions(primary, alternate, *, key="name", match_arcsec=1.5, mag_limit=.5, z_limit=.001, wise_limit=3.):
+def compare_reductions(primary, alternate, *, key="name", match_arcsec=1.5, mag_limit=.5, z_limit=.001, wise_limit=3., size_limit=2.):
     """Compare two find_hosts DataFrames. Return a review table in primary order.
 
     Use the same transient inputs and rules for each run. Choose different Legacy Surveys layers.
@@ -132,6 +162,11 @@ def compare_reductions(primary, alternate, *, key="name", match_arcsec=1.5, mag_
     A magnitude change >= mag_limit in r or g-r, or a redshift difference > z_limit, is a reason
     to inspect the inputs. factor_three refers to r light alone. Missing measurements stay NaN.
 
+    For two close LS profiles with distinct catalogue IDs, compare measured half-light
+    radii for extended fits. r_half_ratio is primary divided by alternate. A factor
+    above size_limit in either direction prompts review. resolution_changed marks a
+    switch between an extended profile and a PSF. Unknown types stay unclassified.
+
     For each measured W1 and W2 band on two distinct identified profiles, w1_pull and w2_pull
     divide the signed flux difference by the quadrature sum of statistical errors and a 5% floor
     per side. |pull| > wise_limit flags a difference for inspection. Shared exposures prevent a
@@ -143,6 +178,10 @@ def compare_reductions(primary, alternate, *, key="name", match_arcsec=1.5, mag_
     for k, v in (("match_arcsec", match_arcsec), ("mag_limit", mag_limit), ("z_limit", z_limit), ("wise_limit", wise_limit)):
         if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.integer, np.floating)) or not np.isfinite(v) or v <= 0:
             raise ValueError(f"{k} must be a finite positive number")
+    if (isinstance(size_limit, (bool, np.bool_, np.timedelta64))
+            or not isinstance(size_limit, (int, float, np.integer, np.floating))
+            or not 1 < size_limit < np.inf):
+        raise ValueError("size_limit must be a finite factor greater than one")
     left, right = _keys(primary, key), _keys(alternate, key)
     order = right.get_indexer(left)
     if len(left) != len(right) or (order < 0).any():
@@ -161,13 +200,20 @@ def compare_reductions(primary, alternate, *, key="name", match_arcsec=1.5, mag_
     good = ["firm", "fair"]
     out["both_credible"] = both & out.primary_class.isin(good) & out.alternate_class.isin(good)
     out["both_ls"] = both & _text(a, "host_catalog").eq("LS") & _text(b, "host_catalog").eq("LS")
-    out["same_profile"] = out.both_ls & out.primary_source_id.eq(out.alternate_source_id).fillna(False)
+    first, second = out.primary_source_id, out.alternate_source_id
+    numeric = first.str.fullmatch(r"[0-9]+", na=False) & second.str.fullmatch(r"[0-9]+", na=False)
+    # LS IDs are integers. Preserve the supplied strings but compare any
+    # zero-padded aliases exactly, without converting through floating point.
+    same = first.eq(second).where(~numeric, first.str.lstrip("0").eq(second.str.lstrip("0")))
+    out["same_profile"] = out.both_ls & same.fillna(False)
     compare = close & out.both_ls & ~out.same_profile
     dr = np.where(compare, _mag(a, "r") - _mag(b, "r"), np.nan)
     out["delta_r_mag"] = dr
     out["delta_gr_mag"] = _mag(a, "g") - _mag(b, "g") - dr
     out["factor_three"] = np.abs(dr) >= 2.5 * np.log10(3.) - 1.e-12
-    wise = _wise_comparison(a, b, out, compare, wise_limit)
+    identified = (compare & numeric).to_numpy(bool)
+    size = _size_comparison(a, b, out, identified, size_limit)
+    wise = _wise_comparison(a, b, out, identified, wise_limit)
     za, zb = _number(a, "host_zspec"), _number(b, "host_zspec")
     valid = (za > Z_MIN) & (za < Z_MAX) & (zb > Z_MIN) & (zb < Z_MAX)
     out["delta_zspec"] = np.where(close & valid, za - zb, np.nan)
@@ -178,6 +224,7 @@ def compare_reductions(primary, alternate, *, key="name", match_arcsec=1.5, mag_
     for condition, reason in [(lost_x | lost_y, "coverage"), (x ^ y, "one_sided"), (both & ~close, "centre_difference"),
                               (out.same_profile, "same_profile"), (np.abs(dr) >= mag_cut, "r_difference"),
                               (out.delta_gr_mag.abs() >= mag_cut, "colour_difference"), (wise, "wise_difference"),
+                              (size, "size_difference"), (out.resolution_changed, "resolution_change"),
                               (out.delta_zspec.abs() > z_cut, "spectrum_difference"), (zr, "spectrum_review")]:
         flags.loc[condition] += "|" + reason
     out["comparison_flags"] = flags.str.lstrip("|")
@@ -202,7 +249,7 @@ def _mass_bounds(t, key="host_logm"):
     return limited, unresolved, *bounds
 
 
-def _mass_rows(t, key, order):
+def _mass_rows(t, key, index, order):
     """Convert exact profile IDs before adding empty rows, which could force them through float."""
     from .hostsed import _exact_ls_id, _exact_ps1_id
 
@@ -211,7 +258,8 @@ def _mass_rows(t, key, order):
     for col in ("host_ra", "host_dec"):
         if col not in t:
             raise ValueError(f"both tables require {col}")
-    x = t.set_index(key)
+    x = t.drop(columns=[key])
+    x.index = index
     for cat, parse in (("ls", _exact_ls_id), ("ps1", _exact_ps1_id)):
         for prefix in ("host_", "host_requested_"):
             col = prefix + cat + "_id"
@@ -231,7 +279,71 @@ def _z_values(t, key):
     return np.where((v > Z_MIN) & (v < Z_MAX), v, np.nan)
 
 
-def compare_mass_tables(previous, current, *, key="name", match_arcsec=2., z_limit=.001, mass_atol=.001, distance_rtol=.01):
+def _mass_values(side):
+    values = _number(side, "host_logm")
+    if "host_logm" in side and not pd.api.types.is_numeric_dtype(side["host_logm"]):
+        # pd.to_numeric can round a correctly written decimal onto the cut.
+        # Keep the usual missing-data handling, but round-trip numeric text.
+        values = values.copy()
+        for i, value in enumerate(side["host_logm"].array):
+            if isinstance(value, str) and np.isfinite(values[i]):
+                values[i] = float(value)
+    return values
+
+
+def _check_mass_threshold(cut, digits, *frames):
+    if cut is None:
+        if digits is not None:
+            raise ValueError("export_digits requires mass_threshold")
+        return
+    if (isinstance(cut, (bool, np.bool_, np.timedelta64))
+            or not isinstance(cut, (float, int, np.integer, np.floating))
+            or not 0 < cut < 20 or not 0 < float(cut) < 20):
+        raise ValueError("mass_threshold must be a finite number between 0 and 20 dex")
+    if digits is not None and (isinstance(digits, (bool, np.bool_, np.timedelta64))
+                               or not isinstance(digits, (int, np.integer)) or not 1 <= digits <= 17):
+        raise ValueError("export_digits must be an integer from 1 to 17")
+    for frame in frames:
+        if "host_logm" in frame:
+            for m in frame["host_logm"].dropna().array:
+                if isinstance(m, _NON_MEASUREMENTS):
+                    raise ValueError("expected a real measurement for host_logm")
+
+
+def _mass_sides(out, a, b, cut, digits, scale_changed, flags):
+    """Compare point estimates at their supplied precision, independent of mass_atol."""
+    out["mass_threshold"] = cut
+    rounded = []
+    for label, side in (("old", a), ("new", b)):
+        m = out[label + "_logm"]
+        grade = _text(side, "host_logm_grade").str.lower()
+        out[label + "_logm_grade"] = grade
+        excluded = ~grade.isin(["", "ok", "weak"])
+        usable = m.notna() & ~excluded
+        above = m.gt(cut).astype("boolean").where(usable)
+        tie = m.eq(cut).astype("boolean").where(usable)
+        out[label + "_logm_above"] = above
+        out[label + "_logm_at_threshold"] = tie
+        flags.loc[excluded] += "|mass_grade_excluded_" + label
+        flags.loc[grade.eq("weak")] += "|weak_mass_" + label
+        if digits is not None:
+            formatted = m.map(lambda x: float(format(x, f".{digits}g"))).gt(cut).astype("boolean").where(usable)
+            out[label + "_rounding_flip"] = formatted.ne(above)
+            rounded.append(formatted)
+
+    out["crosses_threshold"] = out.old_logm_above.ne(out.new_logm_above).mask(scale_changed)
+    old_ge = out.old_logm_above | out.old_logm_at_threshold
+    new_ge = out.new_logm_above | out.new_logm_at_threshold
+    out["crosses_inclusive"] = old_ge.ne(new_ge).mask(scale_changed)
+    flags.loc[out.old_logm_at_threshold | out.new_logm_at_threshold] += "|mass_at_threshold"
+    flags.loc[out.crosses_threshold] += "|mass_crossing"
+    if digits is not None:
+        out["crosses_after_rounding"] = rounded[0].ne(rounded[1]).mask(scale_changed)
+        flags.loc[out.old_rounding_flip | out.new_rounding_flip] += "|mass_rounding"
+
+
+def compare_mass_tables(previous, current, *, key="name", match_arcsec=2., z_limit=.001, mass_atol=.001,
+                        distance_rtol=.01, mass_threshold=None, export_digits=None):
     """Audit two host-mass exports without fitting, editing or deciding which measurement is correct.
 
     Give one row per unique text or integer key, with host_ra and host_dec in degrees and
@@ -240,15 +352,24 @@ def compare_mass_tables(previous, current, *, key="name", match_arcsec=2., z_lim
     estimates. A censored mass cannot establish that two reductions report the same mass.
     Pass measured host_ls_id and host_ps1_id as text or integers, never floats. The current
     rows come first, followed by removed rows. Signed differences are current minus previous.
-    For the photometry offset and fit_delta_z compare current measurement to current input.
+    delta_z compares input redshifts and delta_z_used compares the reported host_logm_z_hel
+    fields. fit_delta_z and old_fit_delta_z give fitted minus input redshift within each table.
+    distance_term_dex is twice log10 of the new over old fitted luminosity distance.
+    It isolates the geometric term at fixed rest frame and population weights. Changes
+    in those assumptions or in the input data can shift the inferred mass independently.
 
     possible_stale flags a repeated mass within mass_atol when comparable inputs changed.
     This includes a centre shift > match_arcsec, a z change > z_limit, a fractional change
-    of host_logm_dl_mpc > distance_rtol or a change of profile, scale, method or input
+    of host_logm_dl_mpc > distance_rtol, a change of fitted redshift > z_limit, or a change of profile, scale, method or input
     photometry. Compare host_logm_photometry_hash only across matching formats. A rounded
     value can legitimately repeat. Missing metadata cannot establish a change. A row can
     also need review on its own, for example if host_logm_z_hel disagrees with z. A clear
     row does not establish a correct identification. Photo-z distributions stay separate.
+
+    Set mass_threshold in dex to audit both > and >= at point precision. Missing or
+    censored values and grades outside ok, weak and blank have unknown sides. Unequal
+    known scales preclude a crossing comparison. Optional export_digits simulates a
+    general-format text export to 1..17 significant digits and checks the strict cut.
     """
     if not isinstance(key, str) or not key:
         raise ValueError("key must be a column name")
@@ -258,14 +379,15 @@ def compare_mass_tables(previous, current, *, key="name", match_arcsec=2., z_lim
                 or not np.isfinite(value) or value < 0 or (name == "match_arcsec" and value == 0)):
             raise ValueError(f"invalid {name}")
     left, right = _keys(previous, key), _keys(current, key)
+    _check_mass_threshold(mass_threshold, export_digits, previous, current)
     order = right.append(left[~left.isin(right)])
-    a, b = _mass_rows(previous, key, order), _mass_rows(current, key, order)
+    a, b = _mass_rows(previous, key, left, order), _mass_rows(current, key, right, order)
     out = pd.DataFrame(index=order)
     old, new = order.isin(left), order.isin(right)
     paired = old & new
     out["row_status"] = np.where(paired, "paired", np.where(new, "added", "removed"))
     for label, side in (("old", a), ("new", b)):
-        m = _number(side, "host_logm")
+        m = _mass_values(side)
         limited, unresolved, upper, total, grid = _mass_bounds(side)
         out[label + "_logm_norm_unresolved"] = unresolved
         out[label + "_logm_grid_upper"] = grid
@@ -280,11 +402,18 @@ def compare_mass_tables(previous, current, *, key="name", match_arcsec=2., z_lim
     out["shift_arcsec"] = sky.separation(*p, *q)
     out["phot_shift_arcsec"] = sky.separation(*u, *v)
     out["phot_offset_arcsec"] = sky.separation(*v, *q)
-    out["delta_z"] = _z_values(b, "z") - _z_values(a, "z")
-    out["fit_delta_z"] = _z_values(b, "host_logm_z_hel") - _z_values(b, "z")
+    za, zb = (_z_values(t, "z") for t in (a, b))
+    ua, ub = (_z_values(t, "host_logm_z_hel") for t in (a, b))
+    out["delta_z"] = zb - za
+    out["delta_z_used"] = ub - ua
+    out["old_fit_delta_z"] = ua - za
+    out["fit_delta_z"] = ub - zb
     da, db = (_number(t, "host_logm_dl_mpc") for t in (a, b))
     measured = (da > 0) & (db > 0) & np.isfinite(da) & np.isfinite(db)
     out["delta_dl_fraction"] = np.divide(db, da, where=measured, out=np.full(len(order), np.nan)) - 1.
+    term = np.full(len(order), np.nan)
+    term[measured] = 2. * (np.log10(db[measured]) - np.log10(da[measured]))
+    out["distance_term_dex"] = term
 
     def differs(x, y):
         return x.ne("") & y.ne("") & x.ne(y)
@@ -314,6 +443,7 @@ def compare_mass_tables(previous, current, *, key="name", match_arcsec=2., z_lim
     reasons = [
         (out.shift_arcsec > radius, "centre_changed"),
         (out.delta_z.abs() > z_cut, "redshift_changed"),
+        (out.delta_z_used.abs() > z_cut, "fit_redshift_changed"),
         (changed("host_ls_id", "host_ps1_id"), "profile_changed"),
         (changed("host_ls_layer"), "layer_changed"),
         (changed("host_logm_scale"), "scale_changed"),
@@ -324,6 +454,8 @@ def compare_mass_tables(previous, current, *, key="name", match_arcsec=2., z_lim
         flags.loc[condition] += "|" + label
     out["inputs_changed"] = flags.ne("")
     out["possible_stale"] = out.same_mass & out.inputs_changed
+    if mass_threshold is not None:
+        _mass_sides(out, a, b, float(mass_threshold), export_digits, changed("host_logm_scale"), flags)
     mismatch = pd.Series(False, index=order)
     unverified = pd.Series(False, index=order)
     method = _text(b, "host_logm_photometry")
@@ -351,4 +483,6 @@ def compare_mass_tables(previous, current, *, key="name", match_arcsec=2., z_lim
         flags.loc[condition] += "|" + label
     out["comparison_flags"] = flags.str.lstrip("|")
     out["needs_review"] = flags.ne("")
+    if key in out:
+        raise ValueError("key conflicts with a mass comparison column")
     return out.reset_index()

@@ -92,8 +92,10 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 import time
 import warnings
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -105,8 +107,8 @@ from scipy.special import log_ndtr, ndtr, ndtri
 from . import _astrometry, _native, _ps1, _xsc, frames, query, sedgrids, sky
 from ._arrays import floats
 from ._gcat import gcat_measurements as gcat_measurements, validate_aperture as _validate_uv
-from ._photometry import (conditional_flux as _conditional_flux, grid_prediction as _grid_prediction,
-                          mix_predictions as _mix_predictions, photometry_hash as photometry_hash,
+from ._photometry import (conditional_flux as _conditional_flux, grid_joint as _grid_joint, grid_prediction as _grid_prediction,
+                          mix_joint as _mix_joint, mix_predictions as _mix_predictions, photometry_hash as photometry_hash,
                           supplied_covariance as _supplied_covariance)
 from ._redshifts import Z_MAX, Z_MIN, positive_flag
 from .hostparams import age_universe_gyr, passive_threshold
@@ -474,17 +476,31 @@ def _withhold(table, bands, checks=None):
             checks.pop("w1_minus_w2_vega", None)
         for survey in ("sdss", "ps1"):
             if held & {"decam_r", "bass_r", survey + "_r"}:
-                method = "cmodel" if survey == "sdss" else "kron"
-                checks.pop(f"r_tractor_minus_{survey}_{method}_mag", None)
+                prefix = _R_APERTURES[survey][0]
+                for suffix in ("_mag", "_min_snr", "_pull"):
+                    checks.pop(prefix + suffix, None)
     return table[~drop], checks
+
+
+def _transfer_anchor(table, i, meta):
+    """A saved SDSS source name and its covariance metadata encode the same anchor."""
+    anchor = meta["anchor"]
+    if not isinstance(anchor, str) or not anchor:
+        raise ValueError("invalid colour anchor")
+    prefix = "SDSS_DR17_model_x_"
+    if "source" in table:
+        source = str(table.source.iloc[i])
+        if source.startswith(prefix) and source != prefix + anchor:
+            raise ValueError(f"inconsistent colour anchor for {table.band.iloc[i]} in source and flags")
+    return anchor
 
 
 def _check_shared_colours(table, transfers, where):
     """Reject contradictory colour metadata in saved or joined photometry."""
     recorded = {}
     for i, meta in transfers.items():
-        name = meta["anchor"]
-        if not isinstance(name, str) or not name or where.get(name) in transfers:
+        name = _transfer_anchor(table, i, meta)
+        if where.get(name) in transfers:
             raise ValueError("invalid or chained colour anchor")
         if meta.get("colour_denominator", "sdss_r") != "sdss_r":
             raise ValueError("unknown colour denominator")
@@ -973,7 +989,9 @@ def sdss_measurements(row, anchor=None, bands="u", transfer_floor=0.05):
     offsets (u -0.04, z +0.02) are applied in combine().  Linear flux columns need no asinh step; for magnitudes use
     sdss_asinh_to_ujy. With an anchor, r/r would only reproduce the anchor and is rejected. Keep flags for
     the shared errors propagated by flux_covariance and for holding out an anchor in fit. Use the
-    same measured anchor and SDSS r model for every colour, including when assembling separate bands."""
+    same measured anchor and SDSS r model for every colour, including when assembling separate bands.
+    A different anchor band gives a flux product, not a native measurement of that band. Use
+    colour_response=True to model the product and retain the metadata in flags."""
     out, ar = [], None
     if anchor is not None:
         if not np.isfinite(transfer_floor) or transfer_floor < 0:
@@ -1309,9 +1327,78 @@ def _sdss_calibrated(row, band):
     return np.isfinite(flag) and flag >= 0 and int(flag) == flag and bool(int(flag) & 1)
 
 
+# Key prefix, nominal observed magnitude difference, review and veto thresholds.
+_R_APERTURES = {"sdss": ("r_tractor_minus_sdss_cmodel", 0., .3, .75),
+                "ps1": ("r_tractor_minus_ps1_kron", -.1, .4, .9)}
+
+
+def _record_aperture(checks, survey, anchor, flux, err):
+    """Compare in observed r. Near zero the uncertainty is better behaved in flux than in magnitudes."""
+    if anchor is None:
+        return
+    values = np.asarray([anchor.flux, anchor.err, flux, err], float)
+    if not np.all(np.isfinite(values) & (values > 0.)):
+        return
+    prefix, offset, _, _ = _R_APERTURES[survey]
+    scale = 10.**(-.4 * offset)
+    checks[prefix + "_mag"] = float(-2.5 * np.log10(anchor.flux / flux))
+    checks[prefix + "_min_snr"] = float(min(anchor.flux / anchor.err, flux / err))
+    checks[prefix + "_pull"] = float((anchor.flux - scale * flux) / np.hypot(anchor.err, scale * err))
+
+
+def _aperture_issues(checks):
+    """An uncertain large ratio calls for review. A well resolved flux difference still counts."""
+    for prefix, offset, review, veto in _R_APERTURES.values():
+        key = prefix + "_mag"
+        mag = _num(checks, key)
+        delta = abs(mag - offset)
+        if not np.isfinite(delta) or delta <= review:
+            continue
+        snr, pull = _num(checks, prefix + "_min_snr"), _num(checks, prefix + "_pull")
+        # Older saved checks have only a magnitude. Keep their original grading.
+        uncertain = 0. < snr <= SEEN_SNR and abs(pull) <= SEEN_SNR
+        why = (f"uncertain aperture comparison (lower r S/N {snr:.2f}, flux difference {pull:+.2f} sigma). Check the images"
+               if uncertain else "the catalogues do not see the same light (blend, shred or different aperture)")
+        yield f"{key} = {mag:+.2f}: {why}", delta > veto, uncertain
+
+
+def _detected_sdss_colours(row, host, measurements, bands, floors, fit, checks):
+    """Keep the SDSS colours together and use one detected optical Tractor model as their common scale."""
+    def reject(reason):
+        return missing([f"sdss_{b}" for b in bands], "rejected", "SDSS_DR17", reason)
+
+    radius = _num(host, "shape_r")
+    if not (np.isfinite(radius) and radius > 0 and str(host.get("type")).strip() in ("REX", "EXP", "DEV", "SER")):
+        return reject("sdss_profile")
+    if any("calibStatus_" + b not in row or not _sdss_calibrated(row, b) for b in "r" + bands):
+        return reject("sdss_calib")
+    fr, iv = _num(row, "modelFlux_r"), _num(row, "modelFluxIvar_r")
+    snr = fr * np.sqrt(iv) if np.isfinite(fr) and np.isfinite(iv) and iv > 0 else np.nan
+    if np.isfinite(snr):
+        checks["sdss_model_r_snr"] = float(snr)
+    if not np.isfinite(snr) or snr <= 10.:
+        return reject("sdss_model_r_snr")
+
+    # Extinction corrections scale the flux and error equally. Apply the
+    # requested fractional floors here even when reddening is still pending.
+    native = {m.band: m for m in measurements if m.status == "ok" and m.aperture == "tractor_model_total"}
+    for name in ("decam_r", "bass_r", "decam_i", "decam_g", "bass_g", "decam_z", "mzls_z"):
+        if name not in native or not fit.get(name, BANDS[name].fit):
+            continue
+        anchor = native[name]
+        floor = (floors or {}).get(name, BANDS[name].floor)
+        if anchor.flux > SEEN_SNR * np.hypot(anchor.err, floor * anchor.flux):
+            colours = sdss_measurements(row, anchor, bands)
+            if any(m.status != "ok" for m in colours):
+                return reject("sdss_colour_data")
+            checks["sdss_anchor"] = name
+            return colours
+    return reject("no_detected_anchor")
+
+
 def assemble(ra, dec, z=None, *, sources=None, match_arcsec=2.0, ebv_sfd=None, floors=None,
              fit=None, sdss_bands="u", use_2mass=False, verbose=False, large="auto", ls_id=None, tractor=_ONLINE, sdss=_ONLINE, ls_layer=None,
-             ps1=_ONLINE, ps1_id=None, gcat=_ONLINE):
+             ps1=_ONLINE, ps1_id=None, gcat=_ONLINE, xsc=_ONLINE, sdss_anchor=None):
     """Collect, convert and check one galaxy's photometry from its position (the GALAXY's centre: identify the host first,
     e.g. query.find_host).  z: the heliocentric redshift; it chooses the route and sets the image route's flow distance.
     By default sends the position to Legacy Surveys, MAST, SkyServer and VizieR for 2MASS.
@@ -1335,8 +1422,16 @@ def assemble(ra, dec, z=None, *, sources=None, match_arcsec=2.0, ebv_sfd=None, f
     One total-light definition for optical + WISE: the Legacy Surveys Tractor model of the nearest non-DUP source within
     match_arcsec.  GALEX: MAG_AUTO of the deepest visit (or a limit).  SDSS u: model colour x Tractor r total when
     sdss_u_rule allows. Use SDSS and PS1 only for unique matches within match_arcsec (SDSS at most 2 arcsec).
+    sdss_anchor="detected" opts into a common detected Tractor total in r, i, g, z order, above 3 sigma
+    including floors. Requires an extended profile of known size, SDSS model r S/N > 10 and calibrated
+    colours in all requested sdss_bands (e.g. "ui"). No cModel fallback in this mode. Use colour_response=True
+    when fitting. The default keeps the original Tractor r or SDSS cModel behaviour.
     PS1 Kron grizy enter the fit only where Legacy Surveys has no optical data (else they are a check).
-    2MASS XSC: measured, fitted only with use_2mass=True or an explicit fit override. A released transmission is
+    2MASS XSC: one source within match_arcsec and no second XSC entry within max(5 arcsec, half
+    the Tractor shape_r, match_arcsec). Supply a complete local xsc DataFrame with ra, dec or decl,
+    designation, cc_flg, vc and extrapolated totals to avoid a remote search. Local tables must
+    cover that cone around the selected centre, including after any move to a larger galaxy.
+    Fitted only with use_2mass=True or an explicit fit override. A released transmission is
     always used first. Other bands use ebv_sfd when supplied, then the Tractor E(B-V)_SFD98, then IRSA.
     Returns Photometry; .checks lists warnings (point-like host, blend, large galaxy, aperture mismatch, UV pieces).
 
@@ -1363,7 +1458,10 @@ def assemble(ra, dec, z=None, *, sources=None, match_arcsec=2.0, ebv_sfd=None, f
             raise ValueError("ps1_id requires PS1 alone, without other catalogues or large='always'")
     if gcat is None:
         raise ValueError("gcat needs a local table, possibly empty")
-    local_sources = {name for name, data in (("ls", tractor), ("sdss", sdss), ("ps1", ps1), ("galex", gcat)) if data is not _ONLINE}
+    if xsc is not _ONLINE and not isinstance(xsc, pd.DataFrame):
+        raise ValueError("xsc needs a local DataFrame, possibly empty")
+    supplied = (("ls", tractor), ("sdss", sdss), ("ps1", ps1), ("galex", gcat), ("2mass", xsc))
+    local_sources = {name for name, data in supplied if data is not _ONLINE}
     offline = bool(local_sources)
     if sdss is not _ONLINE and tractor is _ONLINE:
         raise ValueError("local sdss photometry requires a local tractor table")
@@ -1374,10 +1472,18 @@ def assemble(ra, dec, z=None, *, sources=None, match_arcsec=2.0, ebv_sfd=None, f
     elif sources is None:
         sources = local_sources if offline else ("ls", "galex", "sdss", "ps1", "2mass")
     sources = {sources} if isinstance(sources, str) else set(sources)
+    if sdss_anchor is not None:
+        if not isinstance(sdss_anchor, str) or sdss_anchor != "detected":
+            raise ValueError("sdss_anchor must be None or 'detected'")
+        if not {"ls", "sdss"} <= sources or large == "always":
+            raise ValueError("sdss_anchor='detected' requires the ls and sdss catalogues")
+        if (not isinstance(sdss_bands, str) or not sdss_bands or len(set(sdss_bands)) != len(sdss_bands)
+                or set(sdss_bands) - set("ugiz")):
+            raise ValueError("sdss_bands must be a nonempty string of distinct colours from 'ugiz' with sdss_anchor='detected'")
     if ps1_id is not None and sources != {"ps1"}:
         raise ValueError("ps1_id requires sources={'ps1'}")
     if offline and (sources != local_sources or large == "always" or tractor is None):
-        raise ValueError("tractor, ps1 or gcat requires a local table, sources matching the local tables and large='auto' or 'never'")
+        raise ValueError("tractor, ps1, gcat or xsc requires a local table, sources matching the local tables and large='auto' or 'never'")
     unknown = sources - {"ls", "sdss", "galex", "ps1", "2mass"}
     if unknown:
         raise ValueError(f"unknown photometry sources: {sorted(unknown)}")
@@ -1480,19 +1586,23 @@ def assemble(ra, dec, z=None, *, sources=None, match_arcsec=2.0, ebv_sfd=None, f
             else:
                 use_r = _sdss_calibrated(s0, "r")
                 checks["sdss_sep_arcsec"] = s0["sep"]
-                for b in sdss_bands:
-                    if (anchor is None or use_r) and _sdss_calibrated(s0, b):
-                        part = sdss_measurements(s0, anchor, b)
-                        if part[0].status == "ok":
-                            host["sdss_objid"] = s0["objID"]
-                            host.setdefault("ra", float(s0["ra"]))
-                            host.setdefault("dec", float(s0["dec"]))
-                        meas += part
-                    else:
-                        meas += missing([f"sdss_{b}"], "rejected", "SDSS_DR17", "sdss_calib")
-                cr = nmgy_to_ujy(_num(s0, "cModelFlux_r"))
-                if anchor is not None and use_r and anchor.flux > 0 and cr > 0 and _num(s0, "cModelFluxIvar_r") > 0:
-                    checks["r_tractor_minus_sdss_cmodel_mag"] = float(-2.5 * np.log10(anchor.flux / cr))
+                if sdss_anchor == "detected":
+                    part = _detected_sdss_colours(s0, host, meas, sdss_bands, floors, fit, checks)
+                else:
+                    part = []
+                    for b in sdss_bands:
+                        if (anchor is None or use_r) and _sdss_calibrated(s0, b):
+                            part += sdss_measurements(s0, anchor, b)
+                        else:
+                            part += missing([f"sdss_{b}"], "rejected", "SDSS_DR17", "sdss_calib")
+                if any(m.status == "ok" for m in part):
+                    host["sdss_objid"] = s0["objID"]
+                    host.setdefault("ra", float(s0["ra"]))
+                    host.setdefault("dec", float(s0["dec"]))
+                meas += part
+                if use_r:
+                    cr, ce = nmgy_to_ujy(_num(s0, "cModelFlux_r"), _num(s0, "cModelFluxIvar_r"))
+                    _record_aperture(checks, "sdss", anchor, cr, ce)
         except query.SourceDown as e:
             meas += missing([f"sdss_{b}" for b in sdss_bands], "source_down", "SDSS_DR17", str(e)[:200])
     optical = any(m.status == "ok" and m.band.startswith(("decam_", "bass_", "mzls_")) for m in meas)
@@ -1529,15 +1639,38 @@ def assemble(ra, dec, z=None, *, sources=None, match_arcsec=2.0, ebv_sfd=None, f
                 fit.update({m.band: fit.get(m.band, False) for m in pm})
             if anchor is not None:
                 pr = next((m for m in pm if m.band == "ps1_r" and m.status == "ok"), None)
-                if pr is not None and anchor.flux > 0:
-                    checks["r_tractor_minus_ps1_kron_mag"] = float(-2.5 * np.log10(anchor.flux / pr.flux))
+                if pr is not None:
+                    _record_aperture(checks, "ps1", anchor, pr.flux, pr.err)
                 kp = _num(p0, "rPSFMag") - _num(p0, "rKronMag")
                 checks["ps1_psf_minus_kron_r"] = float(kp)
             meas += pm
     if "2mass" in sources:
         try:
-            x = query.vizier("VII/233/xsc", ra, dec, max(5.0, 0.5 * r_half), ("**",))
-            meas += twomass_measurements(x.sort_values("_r").iloc[0]) if len(x) else missing(["2mass_j", "2mass_h", "2mass_ks"], "no_match", "2MASS_XSC", "not in the XSC (K > 13.5 or not extended)")
+            radius = max(5., .5 * r_half, match_arcsec)
+            x = xsc if offline else query.vizier("VII/233/xsc", ra, dec, radius, ("**",), id_columns=("2MASX", "cc"))
+            if not offline and len(x) >= 2000:
+                raise query.SourceDown("2MASS XSC row limit reached")
+            try:
+                row, why, checks["xsc_nearby"] = _xsc.photometry_match(x, ra, dec, radius, match_arcsec)
+            except (TypeError, ValueError) as exc:
+                if offline:
+                    raise
+                raise query.SourceDown(f"unusable 2MASS XSC cone: {exc}") from exc
+            if row is None:
+                status = "no_match" if why == "no_match" else "rejected"
+                if status == "rejected":
+                    warn.append(f"2MASS XSC: {why}, verify the centre and neighbours before using a total")
+                meas += missing(["2mass_j", "2mass_h", "2mass_ks"], status, "2MASS_XSC", why)
+            else:
+                checks["xsc_sep_arcsec"] = row["sep"]
+                part = twomass_measurements(row)
+                for m in part:
+                    if m.status == "ok":
+                        m.flags["objid"] = row["designation"]
+                        host["xsc_designation"] = row["designation"]
+                        host.setdefault("ra", float(row["ra"]))
+                        host.setdefault("dec", float(row["dec"]))
+                meas += part
             if use_2mass:
                 for b in ("2mass_j", "2mass_h", "2mass_ks"):
                     fit.setdefault(b, True)
@@ -1548,9 +1681,7 @@ def assemble(ra, dec, z=None, *, sources=None, match_arcsec=2.0, ebv_sfd=None, f
         checks["w1_minus_w2_vega"] = float(-2.5 * np.log10(w1.flux / w2.flux) + 0.64)
         if checks["w1_minus_w2_vega"] > 0.8 and not (z is not None and z > AGN_Z_MAX):
             warn.append(f"W1 - W2 = {checks['w1_minus_w2_vega']:.2f} (Vega) > 0.8: an AGN may light W1/W2 (and the UV) (Stern+12)")
-    for k, v in (("r_tractor_minus_sdss_cmodel_mag", 0.3), ("r_tractor_minus_ps1_kron_mag", 0.4)):
-        if k in checks and abs(checks[k] - (0.0 if "sdss" in k else -0.1)) > v:
-            warn.append(f"{k} = {checks[k]:+.2f}: the catalogues do not see the same light (blend, shred or different aperture)")
+    warn.extend(text for text, _, _ in _aperture_issues(checks))
     meas = _dedupe(meas)
     need_mw = [m for m in meas if m.status in ("ok", "limit") and not np.isfinite(floats(m.mw_transmission).item())]
     if ebv_sfd is None:
@@ -1563,6 +1694,9 @@ def assemble(ra, dec, z=None, *, sources=None, match_arcsec=2.0, ebv_sfd=None, f
                 warn.append(f"Milky Way E(B-V) unavailable: {str(e)[:120]}")
     if need_mw and not (np.isfinite(ebv_sfd) and ebv_sfd >= 0):
         warn.append("bands without a Milky Way transmission rejected: " + ", ".join(m.band for m in need_mw))
+        # SDSS model colours always need E(B-V), even when the
+        # Tractor total carries its own transmission.
+        checks.pop("sdss_anchor", None)
         for m in need_mw:
             m.status = "rejected"
             m.flags["why"] = "missing Milky Way extinction"
@@ -2245,6 +2379,66 @@ def _index_measurement_cov(indices, index_cov):
     return pd.DataFrame(.5 * c + .5 * c.T, index=names, columns=names)
 
 
+def index_repeatability(indices, index_cov, calibration, *, scale_covariance=False):
+    """Return new (indices, index_cov) with an explicit repeat-observation error budget.
+
+    Start with spectral_indices(..., return_covariance=True). For each calibrated
+    index supply a pair (a, b) giving a standard error hypot(a * err, b), a >= 1,
+    b >= 0 in that index's units. Use coefficients established for the same
+    instrument, extraction and resolution. An empty mapping leaves errors alone.
+
+    By default the additional variance is independent between indices. To rescale
+    shared pixel noise as well, set scale_covariance=True for diag(a) C diag(a)
+    plus the diagonal b**2 term. The model floor is still added by fit. Apply
+    once to the original measurements. No survey calibration is assumed.
+    """
+    from collections.abc import Mapping
+    from numbers import Real
+
+    if not isinstance(scale_covariance, (bool, np.bool_)):
+        raise ValueError("scale_covariance must be boolean")
+    if not isinstance(indices, Mapping) or not set(indices) <= set(INDEX_KEYS):
+        raise ValueError(f"indices must be a mapping of {INDEX_KEYS}")
+    if not isinstance(calibration, Mapping) or not set(calibration) <= set(indices):
+        raise ValueError("calibration must map supplied indices to (scale, floor) pairs")
+    if index_cov is None:
+        raise ValueError("index_cov from spectral_indices is required")
+    cov = _index_measurement_cov(indices, index_cov)
+    if not indices:
+        return {}, pd.DataFrame(dtype=float)
+    updated = {k: (float(v), float(s)) for k, (v, s) in indices.items()}
+    scale = np.ones(len(indices))
+    matrix = cov.to_numpy(copy=True)
+    for i, name in enumerate(indices):
+        if name not in calibration:
+            continue
+        pair = calibration[name]
+        if (not isinstance(pair, (tuple, list, np.ndarray))
+                or (isinstance(pair, np.ndarray) and pair.ndim != 1) or len(pair) != 2
+                or any(isinstance(x, bool) or not isinstance(x, Real) for x in pair)):
+            raise ValueError("calibration requires numeric (scale, floor) pairs")
+        try:
+            a, b = map(float, pair)
+        except OverflowError as exc:
+            raise ValueError("calibration requires finite scale and floor") from exc
+        if not np.isfinite(a) or not np.isfinite(b) or a < 1. or b < 0.:
+            raise ValueError("calibration requires finite scale >= 1 and floor >= 0")
+        value, err = updated[name]
+        scale[i] = a
+        updated[name] = (value, float(np.hypot(a * err, b)))
+    with np.errstate(over="ignore", invalid="ignore"):
+        if scale_covariance:
+            matrix *= scale[:, None]
+            matrix *= scale[None, :]
+        for i, name in enumerate(indices):
+            if name in calibration:
+                matrix[i, i] = np.square(updated[name][1])
+    if not np.all(np.isfinite(matrix)):
+        raise ValueError("calibration produced non-finite covariance")
+    out = pd.DataFrame(matrix, index=cov.index, columns=cov.columns)
+    return updated, _index_measurement_cov(updated, out)
+
+
 def _index_terms(indices, balmer, flags):
     """Validated (name, value, err) list for the likelihood; Balmer indices dropped with balmer='drop'."""
     use = []
@@ -2430,7 +2624,7 @@ def _tractor_fracflux(row):
     return f if np.isfinite(f) and f >= 0 else np.nan
 
 
-def _assess(out, phot_checks, det, z_hel, z_cmb, has_uv, prior_w, systematics, ml_check):
+def _assess(out, phot_checks, det, z_hel, z_cmb, has_uv, prior_w, systematics, ml_check, *, aperture_review=False):
     """Flags, per-quantity grades ('ok', 'weak', 'bad') and systematic-inclusive intervals, added to out in place."""
     flags = out["flags"]
     nd = out["n_bands"]
@@ -2505,14 +2699,15 @@ def _assess(out, phot_checks, det, z_hel, z_cmb, has_uv, prior_w, systematics, m
     if np.isfinite(_num({"x": w12}, "x")) and float(w12) > 0.8 and z_hel > AGN_Z_MAX:
         flags.append(_flag("agn_untested", f"W1 - W2 = {float(w12):.2f} (Vega): above z {AGN_Z_MAX} ordinary galaxies reach 1.2 to 1.3, so this colour cannot tell an AGN. "
                            "One as bright as the galaxy in W1 makes log M 0.5 dex too high (SYNTHETIC): compare with a fit without W1 and W2", "check"))
-    for k, lim, lev in (("r_tractor_minus_sdss_cmodel_mag", (0.3, 0.75), None), ("r_tractor_minus_ps1_kron_mag", (0.4, 0.9), -0.1)):
-        v = _num(c, k)
-        if np.isfinite(v):
-            d = abs(v - (lev or 0.0))
-            if d > lim[0]:
-                lv = "bad" if d > lim[1] else "check"
-                flags.append(_flag("aperture_mismatch", f"{k} = {v:+.2f}: the catalogues do not see the same light (blend, shred or a piece of a larger galaxy)", lv))
-                bad_all |= lv == "bad"
+    weak_aperture = False
+    for text, severe, uncertain in _aperture_issues(c):
+        review = severe and uncertain and aperture_review
+        reject = severe and not review
+        if review:
+            text += ". Diagnostic fit only, withhold pending aperture review"
+        flags.append(_flag("aperture_mismatch", text, "bad" if reject else "check"))
+        bad_all |= reject
+        weak_aperture |= review
     if c.get("ls_type") == "PSF":
         flags.append(_flag("point_source", "the host is a point source in Legacy Surveys: compact galaxy, nucleus or star", "check"))
     if _num(c, "neighbour_flux_frac_2re") > 0.2 or _num(c, "fracflux_r") > 0.5:
@@ -2568,6 +2763,9 @@ def _assess(out, phot_checks, det, z_hel, z_cmb, has_uv, prior_w, systematics, m
                            "often 0.2-0.5 dex low (GSWLC-X2 comparison); its systematic error includes this", "check"))
     if g["log_age_lw"] == "weak":
         flags.append(_flag("age_prior", f"the age is mostly the prior's (posterior {ratio['log_age_lw']:.0%} of the prior width)", "check"))
+    if weak_aperture:
+        out["aperture_review"] = True
+        g = {k: "weak" if v == "ok" else v for k, v in g.items()}
     out["grade"] = g
     for k, v in g.items():
         out["grade_" + k] = v
@@ -2834,10 +3032,13 @@ MIXTURE_GRADE_FRACTION = .025          # one tail of the reported 95% interval
 
 
 def _prediction_chunks(j, w, kept, FF, Ff, M, B, parts, transfer):
-    """Build one conditional flux slope per fitted shape, in bounded blocks."""
+    """Conditional flux slopes per fitted shape, in bounded blocks."""
+    joint = isinstance(j, list)
+    block = min(8192, max(1, (1 << 22) // (B.shape[-2]*B.shape[-1]))) if joint else 8192
+
     def generate(beta):
-        for start in range(0, len(kept), 8192):
-            sl = slice(start, start + 8192)
+        for start in range(0, len(kept), block):
+            sl = slice(start, start + block)
             use = w[sl] > 0.
             k = kept[sl][use]
             if not len(k):
@@ -2846,13 +3047,17 @@ def _prediction_chunks(j, w, kept, FF, Ff, M, B, parts, transfer):
             root = np.sqrt(FF.ravel()[k])
             t = Ff.ravel()[k]/root
             if not transfer and not np.any(beta):
-                response = np.einsum("ij,ij->i", M[i], B[z, dust, :, j])
+                stars = M[i]
+                if joint:
+                    response = np.column_stack([np.einsum("ij,ij->i", stars, B[z, dust, :, b]) for b in j])
+                else:
+                    response = np.einsum("ij,ij->i", stars, B[z, dust, :, j])
             else:
                 flux = np.einsum("ij,ijk->ik", M[i], B[z, dust])
                 if transfer:
                     flux = _response_fluxes(flux, transfer)
                 response = flux[:, j]-flux[:, :len(beta)] @ beta
-            yield w[sl][use], t, response/root
+            yield w[sl][use], t, response/(root[:, None] if joint else root)
     return generate
 
 
@@ -2879,6 +3084,8 @@ def _held_limit_probability(j, sigma, threshold, w, kept, FF, Ff, M, B, parts):
 
 def _mix_limit_predictions(out, components):
     """Mix over the retained components, including priors and redshift nodes."""
+    if "flux_prediction_joint" in out:
+        out["flux_prediction_joint"] = _mix_joint([(f, o.get("flux_prediction_joint", {})) for f, o in components])
     if "flux_prediction" in out:
         out["flux_prediction"] = {b: _mix_predictions([(f, o.get("flux_prediction", {}).get(b, {}))
                                                      for f, o in components]) for b in out["flux_prediction"]}
@@ -3153,7 +3360,7 @@ def _distance_for_fit(phot, z_hel, z_cmb, dl_mpc):
     return z, dict(dl_mpc=d if d > 0 else np.nan, z_cmb=z if known else np.nan, distance_method=method)
 
 
-def _colour_channels(table, names, limits):
+def _colour_channels(table, names, limits, enabled=True):
     """Map a transferred flux to its anchor, denominator and known calibration factor.
 
     A held-out transferred band is predicted in the same units as its measurement. This uses
@@ -3161,11 +3368,18 @@ def _colour_channels(table, names, limits):
     """
     channels = list(names)
     transfer = {}
+    if "source" not in table and "flags" not in table:
+        return channels, transfer
     for row, meta in _transfers(table).items():
         b = table.band.iloc[row]
         if b not in names or table.status.iloc[row] != "ok":
             continue
-        a, r = meta["anchor"], meta.get("colour_denominator")
+        a, r = _transfer_anchor(table, row, meta), meta.get("colour_denominator")
+        if not enabled:
+            if b.startswith("sdss_") and not a.endswith("_r"):
+                raise ValueError(f"{b} uses a {a} anchor with an SDSS r denominator. "
+                                 "Use hostsed.fit with colour_response=True for cross-band transfers")
+            continue
         factor = _num(meta, "transfer_factor")
         if not (np.isfinite(factor) and factor > 0 and r == "sdss_r" and a in BANDS and b.startswith("sdss_")):
             raise ValueError(f"{b} lacks the SDSS colour response metadata, reassemble the photometry")
@@ -3209,12 +3423,15 @@ def _response_normal_equations(M, B, transfer, white, fw):
 def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None, predict_bands=(), spec=None, n_sigma_limit=3.0, n_draws=2000, seed=0,
         return_draws=False, g=None, n_sfh=3000, ir="auto", indices=None, index_cov=None, sigma_kms=None, sigma_kms_err=None, balmer="corrected", systematics=True, checks=None,
         ml_check=True, z_prior_logm=None, prior="auto", gas="sdss", dl_mpc=None, colour_response=False, mass_norm_logsd=0., thresholds=(), grid_limits=False,
-        threshold_method="draws", grid_quantiles=(), flux_confidence=None, amplitude_bounds=None, flux_cov=None, predictive_grid=False):
+        threshold_method="draws", grid_quantiles=(), flux_confidence=None, amplitude_bounds=None, flux_cov=None, predictive_grid=False,
+        aperture_review=False):
     """Fast Bayesian grid fit (no heavy dependency).  phot: Photometry, or a table with band, flux, err_total, status
     ('ok' / 'limit'), limit (for non-detections), fit. Use one row per band. Rows outside the stellar wavelength grid
     are skipped and flagged. predict_bands: extra stellar bands to predict in model_flux_best and in flux_<band> draws.
     Their measurements are held out, including from the automatic infrared term and transferred colours.
-    predictive_grid=True evaluates flux_prediction for measured held-out bands, independently for each.
+    predictive_grid=True evaluates flux_prediction for measured held-out bands. For multiple measured
+    holdouts, flux_prediction_joint adds conditional_noise_cov and predictive_cov (squared microJy)
+    in the listed band order. The individual tails are marginal and need not be independent.
     It compares each measurement to the conditional distribution after fitting. Use only at fixed input
     covariance, which can itself depend on the measured fluxes. This comparison does not change the fit.
     With a unique valid limit row for a predicted band, p_nondetection gives the probability
@@ -3222,8 +3439,9 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
     weights and the conditional amplitude distribution. This raw model diagnostic may be
     present on rejected fits. check_limits excludes failed and censored refits.
     With colour_response=True, forward-model SDSS model colours tied to a Tractor total. For a
-    transferred band, model_flux_best and flux_<band> then include the ratio of the two r-band
-    responses and their foreground and zero-point factors. model_flux_native and native_flux_<band>
+    transferred band, model_flux_best and flux_<band> include the ratio of the anchor and SDSS r
+    responses and their foreground and zero-point factors. A non-r anchor requires this option.
+    model_flux_native and native_flux_<band>
     give the underlying untransferred fluxes, including the synthetic anchor and denominator.
     mass_norm_logsd is an additional independent uncertainty in the common luminosity scale (dex).
     After fitting, each draw receives one Gaussian log_norm_shift for logm, logm_formed, log_sfr and
@@ -3336,6 +3554,9 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
     median z).  It narrows sSFR where the data are weak (no UV) and pulls unusual galaxies (starbursts, post-starbursts,
     the green valley) toward the common ones: see the lessons before using it for them.
     checks: assemble()'s checks (taken from a Photometry automatically) for the aperture and AGN flags.
+    aperture_review=True is a diagnostic only. For a normally disqualifying r aperture difference with both
+    min(S/N) and the absolute flux difference in sigma at most 3, mark aperture_review and cap grades at weak.
+    Other vetoes still apply. Inspect the images before considering use. The default retains the veto.
     gas: how strong the light of the ionised gas is (lines and continuum below 10 Myr).  'sdss' (default) = Bagpipes' Cloudy light
     times GAS_SDSS, the strength real spectra show; 'cloudy' = as Bagpipes adds it, 1.5 to 5 times too strong in star-forming
     galaxies (Lyman alpha more); 'off' = stars only; or a dict of factors (gas_scale), for a galaxy whose lines you have measured.  ew_ha_nii_p50 is
@@ -3387,6 +3608,8 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
     index_cov = _index_measurement_cov(indices, index_cov)
     if not isinstance(colour_response, (bool, np.bool_)):
         raise ValueError("colour_response: True or False")
+    if not isinstance(aperture_review, (bool, np.bool_)):
+        raise ValueError("aperture_review: True or False")
     thresholds = _thresholds(thresholds)
     integrated = _massgrid.request(threshold_method, thresholds, grid_quantiles)
     mass_norm_logsd = floats(mass_norm_logsd).item()
@@ -3442,7 +3665,7 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
     names = list(det.band) + list(lim.band) + predict_bands
     if len(lim):
         _check_independent_limits(use)
-    channels, transfer = _colour_channels(original, names, set(lim.band)) if colour_response else (names, {})
+    channels, transfer = _colour_channels(original, names, set(lim.band), enabled=colour_response)
     out["colour_response"] = bool(transfer)
     seen = det.flux.to_numpy(float) > SEEN_SNR * det.err_total.to_numpy(float)
     if "detected" in det:
@@ -3462,7 +3685,8 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
             return _between_priors(share, phot, z_hel, input_z_cmb, return_draws, n_draws, dict(dl_mpc=dl_mpc, colour_response=colour_response, grid_limits=grid_limits,
                 amplitude_bounds=amplitude_bounds, flux_confidence=flux_confidence, flux_cov=flux_cov, predictive_grid=predictive_grid, family=family, dust=dust, bands=bands, predict_bands=predict_bands,
                 spec=spec, n_sigma_limit=n_sigma_limit, seed=seed, g=g, n_sfh=n_sfh, ir=ir,
-                indices=indices, index_cov=index_cov, sigma_kms=sigma_kms, sigma_kms_err=sigma_kms_err, balmer=balmer, systematics=systematics, checks=checks, ml_check=ml_check, z_prior_logm=z_prior_logm),
+                indices=indices, index_cov=index_cov, sigma_kms=sigma_kms, sigma_kms_err=sigma_kms_err, balmer=balmer, systematics=systematics, checks=checks, ml_check=ml_check,
+                aperture_review=aperture_review, z_prior_logm=z_prior_logm),
                 mass_norm_logsd=mass_norm_logsd, thresholds=thresholds, integrated=integrated)
         prior = "flat" if share == 1 else "optical"
     out["flat_share"] = float(prior != "optical")
@@ -3702,6 +3926,11 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
             sigma = _num(held.iloc[0], "limit")
             out.setdefault("p_nondetection", {})[band] = _held_limit_probability(
                 names.index(band), sigma, n_sigma_limit, w, kept, FF, Ff, M, B, parts)
+    measured = list(out.get("flux_prediction", {}))
+    if len(measured) > 1:
+        columns = [names.index(b) for b in measured]
+        chunks = _prediction_chunks(columns, w, kept, FF, Ff, M, B, parts, transfer)
+        out["flux_prediction_joint"] = _joint_prediction(original, measured, out, flux_cov, chunks)
     rng = np.random.default_rng(seed)
     k = kept[rng.choice(w.size, n_draws, p=w)]
     i_s, i_z, i_a = parts(k)
@@ -3778,13 +4007,14 @@ def fit(phot, z_hel, z_cmb=None, *, family="continuity", dust="auto", bands=None
         o2 = fit(T, z_hel, z_cmb if dl_mpc is None else None, dl_mpc=dl_mpc, colour_response=colour_response, flux_cov=supplied,
                  family="delayed" if family == "continuity" else "continuity", dust=spec.dust, bands=list(use.band), spec=spec,
                  n_sigma_limit=n_sigma_limit, n_draws=500, seed=seed, g=g, n_sfh=n_sfh, ir=ir, indices=indices, index_cov=index_cov, sigma_kms=sigma_kms, sigma_kms_err=sigma_kms_err,
-                 balmer=balmer, systematics=False, checks=checks, ml_check=False, z_prior_logm=z_prior_logm, prior="population" if by_sfr else "flat")
+                 balmer=balmer, systematics=False, checks=checks, ml_check=False, aperture_review=aperture_review,
+                 z_prior_logm=z_prior_logm, prior="population" if by_sfr else "flat")
         if "log_age_lw_p50" in o2:
             out["log_age_lw_p50_other_family"] = o2["log_age_lw_p50"]
             out["family_age_dex"] = abs(out["log_age_lw_p50"] - o2["log_age_lw_p50"])
             out["logm_p50_other_family"] = o2["logm_p50"]
             out["family_mass_dex"] = abs(out["logm_p50"] - o2["logm_p50"])
-    _assess(out, checks, det, z_hel, z_cmb, has_uv, prior_w, systematics, ml_check)
+    _assess(out, checks, det, z_hel, z_cmb, has_uv, prior_w, systematics, ml_check, aperture_review=aperture_review)
     out["seconds"] = round(time.time() - t0, 3)
     if integrated is not None:
         integrated.add(w, kept, FF, Ff, live, parts)
@@ -4348,11 +4578,11 @@ _PULL_DETAILS = ["iteration", "removed", "fitted", "source", "err_total", "depen
                  "conditional_pull", "predictive_cdf", "predictive_p", "log_predictive_p"]
 
 
-def _prediction_inputs(table, band, refit, supplied):
+def _prediction_inputs(table, bands, refit, supplied):
     """Check the joint measurement covariance against the block used for fitting."""
     fitted = refit["flux_cov_order"]
-    names = [*fitted, band]
-    if supplied is not None and band not in supplied.index:
+    names = [*fitted, *bands]
+    if supplied is not None and not set(bands).issubset(supplied.index):
         return "incomplete", None, None
     measured = table[table.status.eq("ok") & table.band.isin(names)]
     measured = measured.set_index("band", drop=False).loc[names]
@@ -4360,9 +4590,20 @@ def _prediction_inputs(table, band, refit, supplied):
         c = flux_covariance(measured)
     else:
         c = _supplied_covariance(measured, measured, supplied.loc[names, names]).to_numpy()
-    if not np.allclose(c[:-1, :-1], refit["flux_cov"], rtol=1.e-8, atol=0.):
+    if not np.allclose(c[:len(fitted), :len(fitted)], refit["flux_cov"], rtol=1.e-8, atol=0.):
         return "inconsistent", None, None
     return "supplied" if supplied is not None else "assembled", floats(measured.flux), c
+
+
+def _joint_prediction(table, bands, refit, supplied, chunks):
+    """Require a shared covariance including all the measured holdouts."""
+    try:
+        source, observed, c = _prediction_inputs(table, bands, refit, supplied)
+        if c is None:
+            return dict(conditional_covariance=source)
+        return _grid_joint(bands, source, observed, c, chunks)
+    except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+        return dict(conditional_covariance="invalid")
 
 
 def _predictive_details(table, band, refit, draws, supplied, grid=False, chunks=None):
@@ -4372,7 +4613,7 @@ def _predictive_details(table, band, refit, draws, supplied, grid=False, chunks=
     if grid:
         return refit.get("flux_prediction", {}).get(band, dict(conditional_covariance="incomplete"))
     try:
-        source, observed, c = _prediction_inputs(table, band, refit, supplied)
+        source, observed, c = _prediction_inputs(table, [band], refit, supplied)
         if c is None:
             return dict(conditional_covariance=source)
         if chunks is None:
@@ -4559,6 +4800,50 @@ def bagpipes_filters(folder, bands, g=None):
     return out
 
 
+_BAGPIPES_LOCK = threading.RLock()
+
+
+@contextmanager
+def _bagpipes_session(workdir, seed):
+    """Isolate relative output files, including incomplete sampler checkpoints."""
+    import os
+    import tempfile
+
+    with _BAGPIPES_LOCK:
+        cwd, rng = Path.cwd(), np.random.get_state()
+        warn = os.environ.get("PYTHONWARNINGS")
+        try:
+            try:
+                import bagpipes as pipes
+                from bagpipes.models.stellar_model import stellar
+                from bagpipes import config as bcfg
+            except ImportError as e:
+                raise ImportError("fit_bagpipes needs bagpipes and nautilus-sampler (pip install bagpipes nautilus-sampler); "
+                                  "use fit() for the fast grid") from e
+            root = Path(workdir).resolve()
+            root.mkdir(parents=True, exist_ok=True)
+            # Bagpipes looks up results by run and galaxy ID alone. Even if
+            # those agree, the input photometry or model may have changed.
+            work = Path(tempfile.mkdtemp(prefix="fit-", dir=root))
+            for sub in ("pipes/plots/r", "pipes/posterior/r", "pipes/cats", "pipes/pdfs/r"):
+                (work / sub).mkdir(parents=True, exist_ok=True)
+            old_dir = pipes.utils.working_dir
+            try:
+                np.random.seed(seed)
+                pipes.utils.working_dir = str(work)
+                os.chdir(work)
+                yield work, pipes, stellar, bcfg
+            finally:
+                pipes.utils.working_dir = old_dir
+        finally:
+            np.random.set_state(rng)
+            if warn is None:
+                os.environ.pop("PYTHONWARNINGS", None)
+            else:
+                os.environ["PYTHONWARNINGS"] = warn
+            os.chdir(cwd)
+
+
 def fit_bagpipes(phot, z_hel, z_cmb=None, *, family="continuity", dust="flat", n_live=400, n_posterior=500, seed=0, workdir="bagpipes_run",
                  run_id="host", bands=None, mass_norm_logsd=0.0, limits="drop"):
     """Run Bagpipes (needs bagpipes + nautilus; heavy: ~3-7 min per galaxy on one core) with bagpipes_instructions.
@@ -4567,39 +4852,53 @@ def fit_bagpipes(phot, z_hel, z_cmb=None, *, family="continuity", dust="flat", n
     non-detection to passive (one REAL case: log sSFR -9.8 -> -12.2, chi2 0.4 -> 22).  fit() treats limits properly
     (censored).  Masses and SFR are moved
     from Bagpipes' D_L(z_hel) to D_L = (1 + z_hel) D_M(z_cmb).  mass_norm_logsd: a band-common normalisation error (dex,
-    e.g. sga_measurements' norm_mag_err x 0.4) added to logm and log_sfr draws only.  Returns (summary dict, draws DataFrame)."""
-    try:
-        import bagpipes as pipes
-        from bagpipes.models.stellar_model import stellar
-        from bagpipes import config as bcfg
-    except ImportError as e:
-        raise ImportError("fit_bagpipes needs bagpipes and nautilus-sampler (pip install bagpipes nautilus-sampler); "
-                          "use fit() for the fast grid") from e
-    import os
-    T = phot.table if isinstance(phot, Photometry) else pd.DataFrame(phot)
-    use = _selected(T, bands)
+    e.g. sga_measurements' norm_mag_err x 0.4) added to logm and log_sfr draws only. Returns (summary dict, draws DataFrame).
+
+    Each invocation samples afresh in a new folder under workdir. The summary's run_folder gives its name.
+    run_id is the object name within that folder. Prior posteriors and sampler state are left untouched.
+    Return the n_posterior rows selected by Bagpipes. seed controls their selection and the optional
+    common scale scatter. Bagpipes 1.3.6 does not pass that seed to the Nautilus sampler.
+    Use separate processes for concurrent tasks. Bagpipes needs a temporary change of working directory."""
+    run_id = str(run_id)
+    if not run_id.strip() or run_id in (".", "..") or any(c in run_id for c in ("/", "\\", "\0")):
+        raise ValueError("run_id must be a non-empty object name without path separators")
+    if limits not in ("drop", "zero"):
+        raise ValueError("limits must be 'drop' or 'zero'")
+    for key, count in (("n_live", n_live), ("n_posterior", n_posterior)):
+        if isinstance(count, (bool, np.bool_)) or not isinstance(count, (int, np.integer)) or count <= 0:
+            raise ValueError(f"{key} must be a positive integer")
+    mass_norm_logsd = _mass_number(mass_norm_logsd, "mass_norm_logsd", low=0.)
+    z_hel = float(floats(z_hel).item())
+    if not (0. < z_hel < Z_MAX and np.isfinite(sky.COSMO.comoving_mpc(z_hel))):
+        raise ValueError("z_hel must be positive and inside the distance grid")
+    z_cmb, distance = _distance_for_fit(phot, z_hel, z_cmb, None)
+    if not (z_cmb > 0. and np.isfinite(distance["dl_mpc"])):
+        raise ValueError("z_cmb must be positive and inside the distance grid")
+    bands = _band_names(bands)
+    use = _selected(_fit_table(phot, bands), bands)
     use = use[use.status.isin(["ok", "limit"] if limits == "zero" else ["ok"])]
     _check_independent_limits(use)
+    _colour_channels(use, list(use.band), set(), enabled=False)
+    valid = _usable(use)
+    if not valid.all():
+        raise ValueError(f"invalid flux, uncertainty or limit for {', '.join(use.band[~valid])}")
     if (use.status == "ok").sum() < 4:
         raise ValueError("fewer than four detected fit bands")
-    z_cmb = _z_cmb(phot, z_hel, z_cmb)[0]
-    work = Path(workdir).resolve()
-    filt = bagpipes_filters(work / "filters", list(use.band))
-    data = np.c_[np.where(use.status == "ok", use.flux, 0.0), np.where(use.status == "ok", use.err_total, use.get("limit", np.nan))]
-    galaxy = pipes.galaxy(run_id, lambda _id: data, spectrum_exists=False, filt_list=filt, phot_units="mujy")
+    data = np.c_[np.where(use.status == "ok", floats(use.flux), 0.0),
+                 np.where(use.status == "ok", floats(use.err_total), floats(use.get("limit", np.nan)))]
     fi = bagpipes_instructions(z_hel, family, dust)
-    for sub in ("pipes/plots/r", "pipes/posterior/r", "pipes/cats", "pipes/pdfs/r"):
-        (work / sub).mkdir(parents=True, exist_ok=True)
-    cwd = os.getcwd()
-    np.random.seed(seed)
-    pipes.utils.working_dir = str(work)
-    os.chdir(work)
-    try:
+    with _bagpipes_session(workdir, seed) as (work, pipes, stellar, bcfg):
+        filt = bagpipes_filters(work / "filters", list(use.band))
+        galaxy = pipes.galaxy(run_id, lambda _id: data, spectrum_exists=False, filt_list=filt, phot_units="mujy")
         t0 = time.time()
         ft = pipes.fit(galaxy, fi, run="r", n_posterior=n_posterior)
         ft.fit(verbose=False, n_live=n_live, sampler="nautilus", use_MPI=False, pool=1)
         wall = time.time() - t0
-        rows = np.array(ft.posterior.samples2d)
+        # The last equal-weight batch can overshoot the request. Use the
+        # same rows and ordering as Bagpipes' derived quantities.
+        rows = np.asarray(ft.posterior.samples2d)[ft.posterior.indices]
+        if len(rows) != n_posterior:
+            raise RuntimeError(f"Bagpipes returned {len(rows)} of {n_posterior} requested posterior draws")
         rf = grid().filter("sdss2010-r")
         rw = np.arange(rf[0][0] - 50, rf[0][-1] + 50, 5.0)
         Lr = np.einsum("lza,l->za", stellar(rw).grid * np.interp(rw, rf[0], rf[1], 0, 0)[:, None, None] * rw[:, None, None], np.gradient(rw))
@@ -4629,6 +4928,5 @@ def fit_bagpipes(phot, z_hel, z_cmb=None, *, family="continuity", dust="flat", n
         out = dict(_summ(D), chi2_min=float(D.chi2.min()), n_bands=int((use.status == "ok").sum()), seconds=round(wall, 1), family=family, dust=dust,
                    n_live=n_live, seed=seed, distance_log_mass_shift=float(dmass), bagpipes=getattr(pipes, "__version__", "unknown"),
                    p_passive=float(np.mean(D.log_ssfr < passive_threshold(z_hel))), instructions=json.dumps(fi, default=str))
+        out.update(distance, z_hel=z_hel, run_folder=work.name, run_id=run_id, n_posterior=len(rows))
         return out, D
-    finally:
-        os.chdir(cwd)

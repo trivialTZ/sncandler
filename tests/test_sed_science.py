@@ -405,3 +405,25 @@ def test_user_ir_constraint_at_all_nodes_kept(photometry):
     r = _independent_nodes(photometry, [.1, .3], ir=ir)
     assert r["ir_mode"] == "upper" and r["ir_band"] == "given"
     assert "pz_ir_common" not in {v["code"] for v in r["flags"]}
+
+def test_aperture_precision_changes_grade_but_never_refits_the_fluxes(photometry):
+    key = "r_tractor_minus_sdss_cmodel"
+    uncertain = {key + "_mag": 1., key + "_min_snr": 1., key + "_pull": -1.5}
+    options = dict(FAST, ir="off", prior="flat", grid_quantiles=(.5,))
+
+    def fit(checks, **kw):
+        return H.fit(photometry, .05, .05, checks=checks, **options, **kw)
+
+    a = fit({})
+    c = fit(uncertain)
+    assert c["grade_logm"] == "bad"
+    b = fit(uncertain, aperture_review=True)
+    assert b["aperture_review"]
+    assert fit({key + "_mag": 1.}, aperture_review=True)["grade_logm"] == "bad"
+    with pytest.raises(ValueError, match="aperture_review"):
+        fit(uncertain, aperture_review="false")
+    assert a["grade_logm"] == "ok" and b["grade_logm"] == "weak" and c["grade_logm"] == "bad"
+    assert a["logm_grid_quantiles"] == b["logm_grid_quantiles"]
+    assert "logm_grid_quantiles" not in c
+    for k in ("chi2_min", "logm_p50", "model_flux_best"):
+        assert a[k] == b[k] == c[k]

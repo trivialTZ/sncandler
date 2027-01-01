@@ -158,3 +158,71 @@ def test_errors_propagate_to_nested_fits(phot, model, monkeypatch):
     for cov in seen:
         pd.testing.assert_frame_equal(cov, m)
     assert result["index_cov_order"] == list(m)
+
+
+@pytest.mark.parametrize("scale_covariance", [False, True])
+def test_index_repeatability_is_explicit_and_keeps_pixel_terms(scale_covariance, phot, model):
+    raw = measurement(-.42)
+    coeff = {"HdA": (1.25, .20), "Hb": (1.45, .08)}
+    meas, c = H.index_repeatability(LINES, raw.iloc[::-1, [2, 0, 1]], coeff, scale_covariance=scale_covariance)
+    # Model repeat differences as a new independent component, or scale
+    # the shared measurement term first and then add independent scatter.
+    a, b = np.array([1.45, 1.25, 1.]), np.array([.08, .20, 0.])
+    expect = raw.to_numpy() * (np.outer(a, a) if scale_covariance else 1.)
+    np.fill_diagonal(expect, (a * SIG)**2 + b**2)
+    assert list(meas) == list(c.index) == list(c.columns) == list(LINES)
+    assert [v for v, _ in meas.values()] == [v for v, _ in LINES.values()]
+    np.testing.assert_allclose([s for _, s in meas.values()], np.hypot(a * SIG, b))
+    np.testing.assert_allclose(c.to_numpy(), expect)
+    assert meas["MgFe"] == LINES["MgFe"]
+    result = H.fit(phot, .05, .05, sigma_kms=150., indices=meas, index_cov=c, **FAST)
+    total = expect + np.diag([H.INDEX_FLOOR[k]**2 for k in meas])
+    np.testing.assert_allclose(result["index_cov_best"], total)
+    pd.testing.assert_frame_equal(raw, measurement(-.42))
+    np.testing.assert_array_equal([s for _, s in LINES.values()], SIG)
+
+
+def test_index_repeatability_on_native_gradient():
+    values, c = H.spectral_indices(*spectrum(), return_covariance=True)
+    dn, error = values["Dn4000"]
+    assert c.at["Dn4000", "HdA"] != 0
+    new, cov = H.index_repeatability(values, c, {"Dn4000": (1.4, .016)})
+    assert new["Dn4000"] == pytest.approx((dn, np.hypot(1.4 * error, .016)))
+    # The raw dot products can differ by a rounding bit across the diagonal.
+    # fit and index_repeatability both validate and symmetrize the input.
+    expected = .5 * c + .5 * c.T
+    np.testing.assert_array_equal(cov.loc["HdA"], expected.loc["HdA"])
+    np.testing.assert_array_equal(cov["HdA"], expected["HdA"])
+    assert new["HdA"] == values["HdA"]
+    assert new["Dn4000"][1] > values["Dn4000"][1]
+
+
+@pytest.mark.parametrize("params", [None, [], {"name": (1., 0.)}, {"Hb": (1., .2, .1)},
+                                    {"Hb": (.95, .3)}, {"HdA": (1., -.2)}, {"MgFe": 1.},
+                                    {"Hb": (True, 1.)}, {"Hb": (np.nan, .2)}, {"Hb": (1., np.inf)},
+                                    {"Hb": (1e301, .2)}, {"Hb": ("1.2", .1)}])
+def test_index_repeatability_bad_coefficients(params):
+    with pytest.raises(ValueError, match="calibration"):
+        H.index_repeatability(LINES, measurement(.2), params)
+
+
+def test_index_repeatability_requires_full_covariance_and_labels():
+    with pytest.raises(ValueError, match="index_cov"):
+        H.index_repeatability(LINES, None, {"Hb": (1., .2)})
+    with pytest.raises(ValueError, match="index_cov"):
+        H.index_repeatability(LINES, measurement(1.25), {"Hb": (5., .3)})
+    with pytest.raises(ValueError, match="scale_covariance"):
+        H.index_repeatability(LINES, measurement(.55), {}, scale_covariance="yes")
+    assert H.index_repeatability({}, pd.DataFrame(), {})[0] == {}
+
+
+def test_repeatability_rejects_unrepresentable_coefficients_and_copies_input():
+    with pytest.raises(ValueError, match="calibration"):
+        H.index_repeatability(LINES, measurement(.1), {"Hb": (10**500, 0.)})
+    with pytest.raises(ValueError, match="calibration"):
+        H.index_repeatability(LINES, measurement(.1), {"HdA": (1., [1., 2.])})
+    original = {k: list(v) for k, v in LINES.items()}
+    meas, c = H.index_repeatability(original, measurement(.1), {})
+    original["Hb"][1] = 7.
+    assert meas == LINES
+    pd.testing.assert_frame_equal(c, measurement(.1))

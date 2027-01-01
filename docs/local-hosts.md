@@ -286,6 +286,18 @@ The flags use 0.5 mag and a redshift difference greater than 0.001 as inspection
 Set `match_arcsec`, `mag_limit` and `z_limit` to change the diagnostics. The two catalogue fits
 share observations. Keep the original probabilities and avoid treating agreement as another vote.
 
+For two close LS positions with distinct numeric profile IDs, compare the
+reported Tractor `host_r_half` values. Zero padding on a numeric LS ID does
+not make it a separate profile. `primary_r_half` and `alternate_r_half`
+are in arcsec. The `r_half_ratio` is primary divided by alternate. A ratio
+above `size_limit` or below its reciprocal gives `size_difference` (default
+factor 2). Use measured radii of extended profiles (EXP, DEV, REX or SER).
+Missing radii and point sources have no ratio. A switch between PSF and
+an extended profile gives `resolution_change`. Inspect whether both fits
+include the same light even if both centres and r magnitudes agree. A
+change in fitted profile can also reflect the depth and resolution of
+the imaging.
+
 `query.decide_tables` also saves the selected profile's WISE measurements
 after identifying the host. In its `row()` and in `find_hosts` output,
 `host_flux_w1`, `host_flux_w2` and their `_err` fields are signed,
@@ -346,6 +358,73 @@ in the `flags` column. Otherwise the flux comes from cModel. Keep the conversion
 reasons. A rejected match cannot supply a colour, a total, or a comparison of r apertures. Check
 the apertures before adding more bands with `sdss_bands=`. More bands can reinforce a bad match.
 
+### Checking a large r magnitude difference
+
+For positive fluxes, `Photometry.checks` records the observed r
+magnitude difference between Tractor and SDSS cModel or PS1 Kron.
+Inspect the same keys with `_mag` replaced by `_min_snr` (the lower
+statistical signal-to-noise ratio) and `_pull`. This pull uses the two
+reported statistical errors in quadrature. It compares the measured
+fluxes before extinction correction, scaling the comparison flux and its
+error by `10**(-0.4 * offset)`. The nominal Tractor minus comparison
+offset is 0 mag for SDSS and −0.1 mag for PS1. Correlated errors and
+aperture systematics are outside this check.
+
+A difference from that offset above 0.75 mag (SDSS) or 0.9 mag (PS1)
+rejects the SED by default, including when the ratio is highly uncertain.
+For an explicit diagnostic, call `hostsed.fit(phot, z_hel, z_cmb, aperture_review=True)`
+and keep the original result. If the lower S/N is at most 3 **and** the
+absolute pull is at most 3, the diagnostic caps grades at `weak`, records
+`aperture_review=True` in the result and keeps the `aperture_mismatch`
+flag. Other vetoes still apply. Saved checks without the additional
+precision information keep their original grading. The option never
+changes the input fluxes or their likelihood. A true aperture discrepancy
+can be hidden by noise. Keep the diagnostic separate from analysis
+samples and inspect the images for fragments, blends or lost outer light.
+Zero and negative r fluxes remain eligible for fitting but do not
+define a magnitude ratio.
+
+### Adding colours when the Tractor r measurement is missing or weak
+
+For a comparison on a sparse optical profile, opt into
+`sdss_anchor="detected"`. This uses the first fitted Tractor band above
+3 sigma, in r, i, g, z order, including the requested error floors.
+Set `sdss_bands="ui"` to try both u/r and i/r. The denominator is
+always the measured SDSS model r. This option requires both catalogues.
+
+```python
+from sncandler import hostsed
+
+base = hostsed.assemble(ra, dec, z_hel, tractor=local_tractor, ls_id=ls_id)
+extra = hostsed.assemble(ra, dec, z_hel, tractor=local_tractor, ls_id=ls_id,
+                         sdss=local_photoobj, sdss_anchor="detected", sdss_bands="ui")
+if "sdss_anchor" in extra.checks:
+    print(extra.checks["sdss_anchor"], extra.checks["sdss_model_r_snr"])
+    fits = [hostsed.fit(p, z_hel, z_cmb, colour_response=True, prior="flat", ir="off")
+            for p in (base, extra)]
+    for result in fits:
+        print(result["grade_logm"], result["flags"])
+else:
+    print(extra.table.loc[extra.table.band.str.startswith("sdss_"), ["band", "status", "flags"]])
+```
+
+Use the same identified galaxy, full neighbourhood and reddening in both
+tables. Require a measured extended profile (REX, EXP, DEV, SER), a
+positive half-light radius at most 20 arcsec, one clean SDSS galaxy,
+SDSS model r signal-to-noise above 10, and the photometric calibration
+bit for r and every requested colour. Request distinct bands from
+`ugiz`. A missing calibration or unusable measurement rejects the colour
+set together. There is no fallback to cModel in this mode. Negative
+numerator fluxes remain signed measurements.
+
+The statistical errors of the products share the same total and
+denominator. Keep the complete `Photometry` and use `colour_response=True`
+in both fits. The SDSS comparison can also reveal an aperture mismatch.
+Inspect the photometry and both sets of flags before interpreting a shift.
+Avoid adopting a result solely for its smaller reported uncertainty.
+
+### Fitting transferred colours
+
 On loading or joining tables, keep the `flags` column with each row.
 The covariance calculation checks shared anchor and denominator
 metadata, including the measured anchor's flux and statistical error
@@ -369,6 +448,15 @@ is applied, `model_flux_native` and `native_flux_<band>` give the unscaled stell
 including the synthetic r channels. `colour_factors` records the ratios for the best model.
 This correction cannot fix a colour gradient or deblending difference between surveys. Check
 held-out photometry and external mass estimates on the relevant sample before adopting it.
+
+If you explicitly supply a different total, for example a g measurement
+when r is missing, the product of that g flux and an SDSS u/r ratio
+can differ substantially from a u flux. The grid requires
+`colour_response=True` to use or predict such a measurement. Keep the
+anchor and all colour metadata together. The source label and the
+anchor recorded in `flags` must agree. The Bagpipes wrapper does not
+implement this cross-band response. The usual r-based collection and
+the cModel fallback are unchanged.
 
 ## Large galaxies and common apertures
 
@@ -406,6 +494,27 @@ This convolves the inferred log mass, log formed mass, log SFR and log dust lumi
 a common Gaussian after model selection. It preserves colour constraints and specific SFR.
 `fit_pz` also accepts this keyword. Posterior draws retain the shift in `log_norm_shift`.
 Keep any distance uncertainty separate. Avoid repeating an error already in the observations.
+
+### Separate Bagpipes runs
+
+`hostsed.fit_bagpipes` creates a fresh subdirectory of `workdir`
+on every call, even with the same `run_id`. Keep the returned
+`summary["run_folder"]` with your results. The filters and sampler
+products are under `Path(workdir) / summary["run_folder"]`.
+Repeated calls consume additional storage. Use separate processes
+for concurrent work because Bagpipes changes the working directory.
+
+In earlier versions, two calls with the same working directory and
+object name could load the first posterior for the second fit. If
+those inputs differed, rerun the affected fits in separate folders
+before comparing masses. The fast `hostsed.fit` grid has a separate
+implementation.
+
+The wrapper reports the redshift and distance method and uses the
+`n_posterior` rows selected by Bagpipes for all summaries and returned
+draws. The seed controls the draw selection and the optional common
+mass scatter. Bagpipes 1.3.6 calls Nautilus without passing it this
+seed. Expect sampling variation between repeated fits.
 
 ## Redshift and distance
 
@@ -744,8 +853,8 @@ from sncandler import hostcard
 
 ids = {k: "string" for k in ("name", "host_ls_id", "host_ps1_id",
                              "host_requested_ls_id", "host_requested_ps1_id")}
-before = pd.read_csv("previous.csv", dtype=ids)
-after = pd.read_csv("revised.csv", dtype=ids)
+before = pd.read_csv("previous.csv", dtype=ids, float_precision="round_trip")
+after = pd.read_csv("revised.csv", dtype=ids, float_precision="round_trip")
 checks = hostcard.compare_mass_tables(before, after, key="name")
 checks.loc[checks.needs_review].to_csv("review.csv", index=False)
 ```
@@ -753,12 +862,30 @@ checks.loc[checks.needs_review].to_csv("review.csv", index=False)
 The current rows keep their order. Removed rows appear last. The default
 `possible_stale` check finds a repeated value within 0.001 dex after a
 change in measured profile, imaging layer, mass scale, method or photometry
-hash, a shift
-over 2 arcsec, a redshift change over 0.001 or a fractional distance change
+hash, a shift over 2 arcsec, a redshift change over 0.001 (input or
+fitted) or a fractional distance change
 over 1 percent. Adjust `mass_atol`, `match_arcsec`, `z_limit` and
 `distance_rtol` to match the precision and conventions of the exports.
 A printed number can legitimately repeat. Check the original photometry,
 aperture, frame and fit inputs before replacing any measurement.
+
+| Output | Meaning |
+| --- | --- |
+| `delta_z` | New minus previous catalogue `z` |
+| `delta_z_used` | New minus previous `host_logm_z_hel`, the heliocentric redshift used for each adopted mass |
+| `old_fit_delta_z`, `fit_delta_z` | Fitted minus catalogue redshift within the previous and current table respectively |
+| `distance_term_dex` | Twice the base-10 logarithm of the ratio of new to previous `host_logm_dl_mpc` |
+
+Each comparison needs both named inputs. A missing fitted redshift
+stays unknown even when a spectroscopic redshift is present in another
+column. A change in the fitted redshift can trigger `fit_redshift_changed`
+even when the catalogue value is unchanged. The distance term describes
+the luminosity scaling at fixed wavelength redshift and fixed population
+weights. A refit can also change the weights, prior, rest-frame response
+or adopted profile. Use the term to investigate differences, without
+applying it again to a mass that already includes the distance change.
+When comparing near a mass cut always request `mass_threshold`. A small
+shift can cross the cut without triggering any input-change warning.
 
 `photometry_hash_status` reports `same`, `changed`, `missing`, `unpaired`,
 `invalid` or `incompatible`. A hash comparison needs the same format on
@@ -770,6 +897,31 @@ measured centre far from the requested one or a disagreement between
 `host_logm_z_hel` and `z`. Missing optional fields limit what can be checked.
 The function leaves both inputs intact. It never rescales a mass or
 combines measurements made on different mass scales.
+
+To audit a mass split, start with both original, unrounded exports on the
+same scale. For example, check a split at 10 dex and a proposed export
+with four significant digits.
+
+```python
+audit = hostcard.compare_mass_tables(before, after, mass_threshold=10., export_digits=4)
+changes = audit.loc[audit.crosses_threshold.fillna(False)]
+rounding = audit.loc[audit.old_rounding_flip.fillna(False) | audit.new_rounding_flip.fillna(False)]
+```
+
+`old_logm_above` and `new_logm_above` use strict `>`. The corresponding
+`*_logm_at_threshold` fields identify exact ties. `crosses_threshold`
+checks whether the strict split changed and `crosses_inclusive` checks
+`>=`. Neither uses the tolerance for repeated values. With `export_digits`
+(1 to 17), `crosses_after_rounding` repeats the strict check after formatting
+both mass columns with Python's general format and reading them back.
+The threshold stays fixed. A previously rounded file may have lost information.
+
+Missing masses, limits, unresolved normalizations and grades other than
+`ok`, `weak` or blank have unknown sides. Weak measurements prompt review.
+A crossing is also unknown if both mass scales are specified and differ.
+Missing scale or grade metadata cannot establish comparability. Verify it
+before interpreting any split. The flags describe point estimates. Use
+mass uncertainties and common systematic errors for scientific inference.
 
 ## Foreground stars
 
@@ -870,6 +1022,21 @@ the point mass at the mode for nonpositive normal draws. It does
 not include an extra model discrepancy or the optional finite-range
 mass integral. Predictions can still depend on the supplied grid,
 the likelihood approximation and any priors.
+
+When at least two held-out bands have usable measurements,
+`flux_prediction_joint` reports their `bands`, `observed_flux`,
+`conditional_mean`, `conditional_noise_cov` and `predictive_cov`.
+Read the vectors in microJy and the covariance matrices in microJy²,
+in the listed order. Check `conditional_covariance` before reading
+the moments. They require one consistent measurement covariance for
+the fitted bands and all measured holdouts. Limits are separate.
+The predictive matrix includes the remaining noise and uncertainty
+shared through the fitted amplitudes, shapes, priors and redshift nodes.
+For a flux difference use `C[0, 0] + C[1, 1] - 2*C[0, 1]` as its
+variance, with `C = np.asarray(result["flux_prediction_joint"]["predictive_cov"])`
+for a two-band check. Correlations can be substantial. Multiplying
+individual tail probabilities assumes independence. A Gaussian
+chi-square calibration can fail for a mixture.
 
 Both methods hold the measured covariance fixed, even when
 band floors or transferred colours depend on the observed flux.
@@ -1109,6 +1276,31 @@ XSC source. Carry the native quality flags into this row. An unreliable counterp
 returns rejected measurements. The reader keeps the Vega offset for `combine`.
 Fitting 2MASS remains opt-in.
 
+For a catalogue measurement, pass a complete local XSC DataFrame as
+`hostsed.assemble(ra, dec, xsc=table, ebv_sfd=ebv)`. A local Tractor table
+can be supplied alongside it. The default local source list then includes
+both tables. With an explicit `sources`, use `"2mass"` for the XSC. No
+online lookups are made when supplying local data. Provide foreground
+reddening if there is no local Tractor E(B−V). Add `use_2mass=True` to
+fit the accepted totals or select individual bands with `fit`.
+
+Include positions in degrees (`ra`, `dec` or native `decl`), `designation`
+or `2MASX` as text, `cc_flg` or `cc`, `vc`, the extrapolated magnitudes
+and their errors. Preserve the sign, leading zeros and any suffix on the
+[designation](https://irsa.ipac.caltech.edu/2MASS/download/allsky/format_xsc.html).
+A table returned by `query.twomass_xsc` for association alone lacks the
+extrapolated totals. An empty local table represents a completed search.
+
+Check the entire cone about the selected galaxy, including after any
+move to a larger galaxy. The radius is the largest of 5 arcsec, half
+the Tractor `shape_r` and `match_arcsec`. Keep flagged rows in this cone.
+[Close entries can be duplicates or fragments](https://irsa.ipac.caltech.edu/data/2MASS/docs/releases/allsky/doc/sec1_6c.html).
+Multiple entries, an offset beyond `match_arcsec` or unknown flag codes
+prompt review and leave the bands out. The accepted ID is recorded in
+`host["xsc_designation"]` and in each usable band's flags. Check
+`checks["xsc_nearby"]` and, for a single matched row, `checks["xsc_sep_arcsec"]`.
+A unique positional match still requires a check for blends or missed light.
+
 ## NOIRLab Source Catalog fallback
 
 For [NSC DR2](https://datalab.noirlab.edu/data/nsc), `host_r_proxy` and
@@ -1324,6 +1516,24 @@ sampling. The existing size checks and marginal status still apply.
 
 ### Sampling a PSF fitted to stars
 
+Keep the object whose size you want to measure out of the calibration
+sample. `morph.from_legacy` excludes sources within `max_sep` arcsec of
+the target in both the first field and the wider retry. This includes
+compact galaxies classified as point sources. For standalone work,
+pass `exclude_arcsec` to `morph.psf_from_stars`, or
+`exclude=(ra_deg, dec_deg, radius_arcsec)` to `morph.psf_stars`.
+The excluded objects can still disqualify nearby stars. A distinct
+bright neighbour even a fraction of a pixel away may bias the shape.
+
+When supplying a local `catalogue` to `morph.from_legacy`, include
+`ra`, `dec` and `type` for one imaging solution. Cover the full field
+used to find stars and mask neighbours. The fit recomputes angular
+separations about the requested coordinates. The nearest primary
+non-DUP row inside `max_sep` supplies the initial size and reported
+Tractor parameters. Missing shape measurements stay missing. With
+no `ref_cat`, the fit flags the missing Gaia mask and still uses
+segmentation and the other catalogue sources when masking is enabled.
+
 For a locally stable response, use several isolated stars at distinct
 fractional pixel positions. Fit the response directly to their measured
 pixels. For example, with integer pixel centres and each position in
@@ -1349,6 +1559,35 @@ nearly the same phase. A low value alone cannot certify a good PSF.
 Check isolated stars left out of calibration, their width spread, residuals
 and any spatial variation. Sampling the fitted model more finely does
 not add observations or recover arbitrary structure.
+
+For PSF calibration use isolated, positive stars. A detector pixel
+counts once. If fits from different stamps converge within half a
+pixel, the fit closest to its starting position is kept. A masked
+core at a fitted position or an unsuccessful individual width fit
+can remove a star. Check `star_indices` and `n_stars` again after
+upgrading. The positive-flux check applies only to calibrators.
+Forced measurements of science targets retain signed fluxes.
+
+For an independent check, use isolated stars excluded from calibration.
+
+```python
+if cal is not None:
+    ratio, err = morph.psf_scale_from_stars(
+        image, ivar, cal["psf"], check_positions, return_err=True,
+        psf_oversample=cal["psf_oversample"], psf_has_pixel=cal["psf_has_pixel"],
+    )
+```
+
+Supply positions and `half` in detector pixels. With `psf_has_pixel=True`
+the ratio describes the assigned effective PSF, including its pixel response.
+For a finely sampled optical PSF, use `psf_has_pixel=False` to integrate
+each trial profile over the detector after stretching it. These are different
+physical width ratios. A native stamp may miss structure below one pixel.
+Supply at least three increasing positive trial ratios in `scales`. The scan fits the centre,
+flux and local sky. It returns one width ratio and curvature error per
+input position. Missing values can indicate a masked or incomplete stamp,
+nonpositive calibration flux, fit failure or a minimum on the edge of
+the trial grid. Count them when assessing coverage.
 
 To try a position-dependent width in a small scene, keep the fitted
 `star_xy`, `scales` and `star_indices` together. The indices refer to
@@ -1447,6 +1686,31 @@ model floors and the common uncertainty in stellar dispersion. The fitted
 model reports `index_cov_order`, `index_cov_best` and `index_chi2_best`.
 A marginal pull for one line can disagree with the joint discrepancy.
 Interpret age and mass here as fibre quantities only.
+
+**Repeated observations.** A fit to duplicate spectra can reveal extra
+scatter beyond the formal pixel errors. Estimate the calibration with
+spectra from the same instrument, aperture, reduction and resolution,
+and check it on different objects. For two epochs use the quadrature
+sum of the two adjusted errors when comparing their difference.
+
+```python
+# Illustrative coefficients only. Keep the original (indices, cov) pair.
+calibration = {"Dn4000": (1.2, 0.01)} if "Dn4000" in indices else {}
+adj, adj_cov = hostsed.index_repeatability(indices, cov, calibration)
+check = hostsed.fit(fibre_photometry, z_hel, z_cmb, indices=adj,
+                    index_cov=adj_cov, balmer="drop")
+```
+
+For each pair `(a, b)` the new error is `hypot(a * error, b)`. The
+factor is at least one. The extra term is nonnegative and in the same
+units as the index. By default the extra variance is independent between
+indices, so off-diagonal terms are preserved. Use
+`scale_covariance=True` only when the scale factors also apply to the
+shared pixel errors. This multiplies covariance entry i,j by
+`a_i * a_j` before adding the extra diagonal term. Supply the full named
+measurement covariance. Apply the adjustment once and pass both outputs
+to the fit. Repeat differences can include aperture variations and do
+not measure a common bias. Keep model floors separate.
 
 For measurements produced by `hostspectra.measure`, the native-resolution
 `hda_raw` already includes the reported infill. Its error propagates the

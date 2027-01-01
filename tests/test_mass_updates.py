@@ -178,3 +178,217 @@ def test_explicit_ra_and_redshift_bounds_are_not_wrapped_sentinels():
     assert not t.possible_stale.any()
     assert t.shift_arcsec.isna().all() and t.delta_z.isna().all()
     assert "invalid_position" in t.comparison_flags.iat[0]
+
+
+@pytest.mark.parametrize("left,right", [("int64", "uint64"), ("Int64", "UInt64"), ("object", "object")])
+def test_distinct_large_integer_keys_survive_mass_outer_join(left, right):
+    i, j, high = 2**60 + 1, 2**60 + 2, 2**63 + 13
+    a = pd.DataFrame([row(host_logm=8.1), row(host_logm=9.3), row(host_logm=11.2)])
+    b = pd.DataFrame([row(host_logm=9.4), row(host_logm=10.9)])
+    a["name"] = pd.Series([i, j, -1], dtype=left)
+    b["name"] = pd.Series([j, high], dtype=right)
+    out = C.compare_mass_tables(a, b)
+    assert out.row_status.tolist() == ["paired", "added", "removed", "removed"]
+    assert [int(k) for k in out.name] == [j, high, i, -1]
+    assert all(isinstance(k, (int, np.integer)) for k in out.name)
+    np.testing.assert_allclose(out.old_logm, [9.3, np.nan, 8.1, 11.2])
+    np.testing.assert_allclose(out.new_logm, [9.4, 10.9, np.nan, np.nan])
+
+
+def test_keys_keep_leading_zeroes_and_text_separate_from_integers():
+    a = pd.DataFrame([row("040"), row("40"), row(40)])
+    b = pd.DataFrame([row(40), row("040")])
+    out = C.compare_mass_tables(a, b)
+    assert out.name.tolist() == [40, "040", "40"]
+    assert out.row_status.tolist() == ["paired", "paired", "removed"]
+
+
+@pytest.mark.parametrize("invalid", [True, np.bool_(False), pd.Timestamp("2024-02-02"), b"1"])
+def test_mass_comparison_refuses_keys_outside_text_or_integer(invalid):
+    with pytest.raises(ValueError, match="key"):
+        compare([row(invalid)], [row(1)])
+
+
+def test_threshold_is_optional_and_separate_from_the_stale_mass_tolerance():
+    a = [row("A", host_logm=10.), row("B", host_logm=9.9997), row("C", host_logm=10.0001)]
+    b = [row("A", host_logm=10.0001), row("B", host_logm=10.), row("C", host_logm=9.9999)]
+    assert "crosses_threshold" not in compare(a, b)
+    t = compare(a, b, mass_threshold=10., export_digits=4)
+    assert t.same_mass.all() and not t.possible_stale.any()
+    assert t.mass_threshold.eq(10.).all()
+    assert t.old_logm_above.tolist() == [False, False, True]
+    assert t.new_logm_above.tolist() == [True, False, False]
+    assert t.old_logm_at_threshold.tolist() == [True, False, False]
+    assert t.new_logm_at_threshold.tolist() == [False, True, False]
+    assert t.crosses_threshold.tolist() == [True, False, True]
+    assert t.crosses_inclusive.tolist() == [False, True, True]
+    assert t.crosses_after_rounding.tolist() == [False, False, False]
+    assert t.comparison_flags.str.contains("mass_rounding").tolist() == [True, False, True]
+    assert t.comparison_flags.str.contains("mass_at_threshold").tolist() == [True, True, False]
+    assert not t.inputs_changed.any() and t.needs_review.all()
+
+
+def test_threshold_rounding_counts_hidden_and_spurious_crossings():
+    a = [row("lost", host_logm=9.809), row("new", host_logm=10.001),
+         row("both", host_logm=10.002), row("far", host_logm=10.51)]
+    b = [row("lost", host_logm=10.0031), row("new", host_logm=10.0095),
+         row("both", host_logm=10.004), row("far", host_logm=10.54)]
+    t = compare(a, b, mass_threshold=10, export_digits=4)
+    assert t.crosses_threshold.tolist() == [True, False, False, False]
+    assert t.crosses_after_rounding.tolist() == [False, True, False, False]
+    assert t.old_rounding_flip.tolist() == [False, True, True, False]
+    assert t.new_rounding_flip.tolist() == [True, False, True, False]
+    assert t.needs_review.tolist() == [True, True, True, False]
+    assert t.old_logm.tolist() == [9.809, 10.001, 10.002, 10.51]
+
+
+def test_threshold_preserves_a_single_ulp_and_float_round_trip():
+    cut = 9.7
+    a = [row(host_logm=np.nextafter(cut, -np.inf))]
+    b = [row(host_logm=np.nextafter(cut, np.inf))]
+    v = compare(a, b, mass_threshold=cut, export_digits=np.int64(17))
+    assert v.crosses_threshold.iat[0] and v.crosses_after_rounding.iat[0]
+    assert not v.new_rounding_flip.iat[0] and not v.old_rounding_flip.iat[0]
+
+
+def test_comparison_does_not_classify_limits_missing_bad_or_unaligned_scales():
+    a = [row("old"), row("bad", host_logm_grade=" BAD "), row("weak", host_logm_grade="weak"),
+         row("limit", host_logm_grid_upper=10.6), row("missing", host_logm=None),
+         row("scale", host_logm_scale="scale a"), row("uncertain", host_logm_grade="pending")]
+    b = [row(k, host_logm=9.4) for k in ("bad", "weak", "limit", "missing", "added", "uncertain")]
+    b += [row("scale", host_logm=9.3, host_logm_scale="scale b")]
+    v = compare(a, b, mass_threshold=10., export_digits=4)
+    absent = ["old", "bad", "limit", "missing", "added", "scale", "uncertain"]
+    assert v.loc[absent, ["crosses_threshold", "crosses_inclusive", "crosses_after_rounding"]].isna().all().all()
+    assert v.loc[["bad", "limit", "missing", "uncertain", "added"], "old_logm_above"].isna().all()
+    assert pd.isna(v.at["old", "new_logm_above"])
+    assert v.at["weak", "crosses_threshold"] and "weak_mass" in v.at["weak", "comparison_flags"]
+    assert v.at["weak", "old_logm_grade"] == "weak" and v.at["uncertain", "needs_review"]
+    assert v.at["scale", "needs_review"] and "scale_changed" in v.at["scale", "comparison_flags"]
+    assert v.crosses_threshold.dtype == pd.BooleanDtype()
+
+
+@pytest.mark.parametrize("cut", [True, False, np.nan, np.inf, 0., 20., "10", [10.]])
+def test_threshold_requires_a_finite_mass(cut):
+    with pytest.raises(ValueError, match="mass_threshold"):
+        compare([row()], [row()], mass_threshold=cut)
+
+
+@pytest.mark.parametrize("digits", [True, 0, -1, 18, 1.5, "4"])
+def test_export_digits_are_significant_digits(digits):
+    with pytest.raises(ValueError, match="export_digits"):
+        compare([row()], [row()], mass_threshold=10., export_digits=digits)
+
+
+def test_rounding_requires_an_explicit_threshold():
+    with pytest.raises(ValueError, match="mass_threshold"):
+        compare([row()], [row()], export_digits=4)
+
+
+def test_empty_comparison_with_cut():
+    a = pd.DataFrame([row()]).iloc[:0]
+    t = C.compare_mass_tables(a, a, mass_threshold=10., export_digits=4)
+    assert t.empty and "crosses_after_rounding" in t
+
+@pytest.mark.parametrize("value", [True, np.bool_(False), pd.Timestamp(5), np.timedelta64(7, "ns"), 8+2j])
+def test_threshold_does_not_silently_read_wrong_mass_type(value):
+    with pytest.raises(ValueError, match="host_logm"):
+        compare([row(host_logm=value)], [row()], mass_threshold=10)
+
+
+def test_threshold_does_not_accept_timedelta_as_count_or_key():
+    with pytest.raises(ValueError, match="export_digits"):
+        compare([row()], [row()], mass_threshold=10, export_digits=np.timedelta64(2, "ns"))
+    frame = pd.DataFrame([row()])
+    frame["name"] = pd.array([np.timedelta64(1, "s")], dtype=object)
+    with pytest.raises(ValueError, match="key"):
+        C.compare_mass_tables(frame, frame)
+
+
+def test_threshold_refuses_key_shadowing_output_column():
+    frame = pd.DataFrame([row()]).rename(columns={"name": "mass_threshold"})
+    with pytest.raises(ValueError, match="key"):
+        C.compare_mass_tables(frame, frame, key="mass_threshold", mass_threshold=10)
+
+@pytest.mark.parametrize("cut", [9.3, 9.7, 10., 10.9])
+def test_round_trip_text_masses_preserve_sides_and_ties(cut):
+    lo, hi = np.nextafter(cut, -np.inf), np.nextafter(cut, np.inf)
+    a = [row(host_logm=format(lo, ".17g")), row("na", host_logm="...")]
+    b = [row(host_logm=format(hi, ".17g")), row("na", host_logm="")]
+    t = compare(a, b, mass_threshold=cut, export_digits=17)
+    assert t.at["A", "crosses_threshold"] and t.at["A", "crosses_inclusive"]
+    assert t.at["A", "old_logm"] == lo and t.at["A", "new_logm"] == hi
+    assert pd.isna(t.at["na", "crosses_threshold"])
+
+@pytest.mark.parametrize("given", [.08, np.nan])
+def test_redshift_used_for_the_mass_changes_with_the_same_or_missing_catalogue_z(given):
+    a = row(z=given, host_logm_z_hel=.065)
+    b = dict(a, host_logm_z_hel=.08)
+    t = compare([a], [b]).iloc[0]
+    assert t.inputs_changed and t.possible_stale and t.needs_review
+    assert t.delta_z_used == pytest.approx(.015)
+    assert "fit_redshift_changed" in t.comparison_flags.split("|")
+    assert "fit_redshift_mismatch" not in t.comparison_flags
+    if np.isfinite(given):
+        assert t.old_fit_delta_z == pytest.approx(-.015) and t.fit_delta_z == 0. and t.delta_z == 0.
+    else:
+        assert np.isnan(t.old_fit_delta_z) and np.isnan(t.fit_delta_z) and np.isnan(t.delta_z)
+    changed = compare([a], [dict(b, host_logm=10.30)]).iloc[0]
+    assert changed.inputs_changed and not changed.possible_stale
+
+
+def test_redshift_comparison_obeys_threshold_and_never_uses_unreported_fields():
+    a = row(z=np.nan, host_logm_z_hel=.002, host_zspec=.03)
+    b = dict(a, host_logm_z_hel=.003, host_zspec=.08)
+    assert not compare([a], [b]).needs_review.any()
+    assert compare([a], [b], z_limit=.0009).possible_stale.all()
+    assert compare([a], [dict(b, host_logm_z_hel=-.002)]).possible_stale.all()
+    for v in (np.nan, np.inf, -99., 99., None, ""):
+        r = compare([a], [dict(b, host_logm_z_hel=v)]).iloc[0]
+        assert not r.needs_review and np.isnan(r.delta_z_used)
+    r = compare([a], [row(z=.09)]).iloc[0]
+    assert not r.possible_stale and np.isnan(r.delta_z_used)
+
+
+def test_distance_term_is_geometric_and_never_edits_masses_or_crossings():
+    a = row(host_logm=9.95, host_logm_dl_mpc=50., host_logm_z_hel=.08)
+    b = dict(a, host_logm_dl_mpc=100.)
+    out = compare([a], [b], mass_threshold=10.).iloc[0]
+    assert out.distance_term_dex == pytest.approx(np.log10(4.))
+    assert out.delta_logm == 0. and out.possible_stale and not out.crosses_threshold
+    assert out.delta_z_used == 0.
+    assert compare([b], [a]).distance_term_dex.iloc[0] == pytest.approx(-np.log10(4.))
+    changed = compare([a], [dict(b, host_logm=9.98, host_logm_z_hel=.06)]).iloc[0]
+    assert changed.distance_term_dex == pytest.approx(np.log10(4.))
+    assert changed.delta_z_used == pytest.approx(-.02) and changed.delta_logm == pytest.approx(.03)
+
+
+def test_distance_term_requires_two_valid_recorded_fit_distances():
+    a = row(host_logm_dl_mpc="80", host_distance_mpc=91.)
+    for v in ("", np.inf, 0., -9., np.nan, None):
+        b = row(host_logm_dl_mpc=v, host_distance_mpc=80.)
+        t = compare([a], [b]).iloc[0]
+        assert np.isnan(t.distance_term_dex) and not t.inputs_changed
+    t = compare([a], [dict(a, host_logm_dl_mpc=81.), row("extra", host_logm_dl_mpc=90.)])
+    assert t.loc["A", "distance_term_dex"] == pytest.approx(2*np.log10(81./80.))
+    assert np.isnan(t.loc["extra", "distance_term_dex"])
+
+@pytest.mark.parametrize("value", [True, np.bool_(True), pd.Timestamp("2024-01-01"), pd.Timedelta(seconds=2), 1.+2.j])
+def test_non_measurement_metadata_cannot_invent_a_distance_or_a_redshift(value):
+    a = row(z=.04, host_logm_z_hel=.04, host_logm_dl_mpc=55., host_logm_photometry="catalogues")
+    b = row(z=value, host_logm_z_hel=value, host_logm_dl_mpc=value, host_logm_photometry="catalogues")
+    r = compare([a], [b]).iloc[0]
+    assert np.isnan(r.delta_z_used) and np.isnan(r.delta_z) and np.isnan(r.fit_delta_z)
+    assert np.isnan(r.delta_dl_fraction) and np.isnan(r.distance_term_dex) and not r.possible_stale
+    c = compare([a], [dict(a, host_distance_mpc=value)]).iloc[0]
+    assert "fit_distance_mismatch" not in c.comparison_flags
+
+
+def test_mixed_metadata_does_not_hide_real_measurements():
+    x = pd.DataFrame([row(k, host_logm_z_hel=.04, host_logm_dl_mpc=50.) for k in ("A", "B", "C")])
+    y = x.copy()
+    y["host_logm_z_hel"] = pd.Series([False, ".07", .04], dtype="object")
+    y["host_logm_dl_mpc"] = pd.Series([True, "55.", 50.], dtype="object")
+    t = C.compare_mass_tables(x, y)
+    assert t.possible_stale.tolist() == [False, True, False]
+    assert t.delta_z_used.isna().tolist() == t.distance_term_dex.isna().tolist() == [True, False, False]

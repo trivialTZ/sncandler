@@ -4,6 +4,85 @@ All notable changes to **`sncandler`** (formerly `sniakit`) are documented in th
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-31
+
+### Upgrading from 0.13
+
+- Refit objects that shared a Bagpipes working directory and object ID.
+  Older fits could silently return the posterior of an earlier object.
+  Save the new fit directory with each result.
+- Rebuild PSF calibrations and review measurements that used a 2MASS
+  extended source or SDSS colours. The filters on neighbours and the
+  checks on the colour anchor can change which data enter a fit.
+- Keep the full precision of stellar masses and record the redshift
+  used for each fit. See [local host measurements](docs/local-hosts.md)
+  for the comparison tools and optional diagnostics.
+
+### Changes
+
+- Report the joint conditional noise and posterior predictive covariance
+  for several measured bands held out together with `predictive_grid=True`.
+  Include shared model and measurement errors in predicted flux differences.
+  The fit, draws and single-band diagnostics are unchanged.
+
+- Compare the heliocentric redshift actually used in successive mass
+  fits, even if the input redshift is missing or unchanged. Report the
+  geometric distance term separately in `compare_mass_tables`. Exclude
+  flags, timestamps, durations and complex values from numeric
+  measurements in host comparisons.
+
+- Record both the lower r signal-to-noise and the flux difference in
+  sigma for SDSS and PS1 aperture comparisons. Keep the existing veto
+  by default. An explicit diagnostic fit with `aperture_review=True`
+  can examine a poorly constrained ratio, with a flag and grades
+  capped at `weak`. Other rejection criteria still apply.
+
+- Add an optional `sdss_anchor="detected"` to `hostsed.assemble` for
+  SDSS model colours anchored to a measured Tractor total when r is
+  weak or unavailable. Require calibrated colours, a well measured
+  denominator, and a unique extended counterpart. Use
+  `colour_response=True` for the fit.
+
+- Add half-light radius and point versus extended profile diagnostics to
+  `compare_reductions`. Treat zero-padded forms of one numeric Legacy
+  Surveys ID as the same profile while retaining both input strings.
+- Require a unique 2MASS XSC counterpart at the measured galaxy centre
+  for catalogue photometry. Record its designation and support offline
+  XSC cones. Ambiguous or displaced totals now stay out of fits.
+- Preserve exact integer event keys across signed and unsigned host tables.
+  Add optional `mass_threshold` and `export_digits` to `compare_mass_tables`
+  to audit strict and inclusive mass splits, ties and rounding effects.
+  Preserve the precision of decimal mass strings near a cut.
+- Add `hostsed.index_repeatability` for an explicit repeat-observation
+  error budget on fibre indices and their labelled covariance. The caller
+  supplies the calibration. Existing fits keep their original errors.
+- Require the model response for SDSS colours tied to a non-r total.
+  Reject saved colour rows whose source and anchor disagree. Excluding
+  the anchor still removes its dependent photometry.
+- Isolate each `fit_bagpipes` call in a fresh folder under `workdir`.
+  Reusing the default ID could otherwise silently reuse a different
+  fit. Refit affected objects. Report the folder and distance method,
+  respect the selected posterior rows and restore process settings
+  on success or failure.
+- Recompute separations for local Tractor catalogues in
+  `morph.from_legacy`. Ignore secondary detections and invalid positions
+  in image masks and calibration. Preserve missing shape parameters
+  and flag missing Gaia associations when masking neighbours.
+- Keep the size target out of stellar PSF calibration in both Legacy
+  fields. Check for subpixel neighbours, finite measurement weights
+  and the requested stamp size. Support masked and native FITS
+  columns in `morph.psf_stars`.
+- Measure stellar widths on finely sampled effective or optical PSFs.
+  Use an exact point source and apply the detector response only to an
+  optical input. Keep the declared sampling when changing the width.
+- Support lists and one-pass iterables for stellar width scans. Check
+  the trial grid, convergence and flux sign before estimating widths
+  and uncertainties. Preserve row alignment for missing coordinates.
+- Exclude repeated and negative reference stars when fitting the image
+  response. Recheck the mask, fitted centres and convergence after
+  fitting the common shape and individual widths. Rebuild the response
+  before trusting a width gradient from a saved calibration.
+
 ## [0.13.0] - 2026-12-31
 
 This release changes host searches, galaxy measurements and stellar masses.

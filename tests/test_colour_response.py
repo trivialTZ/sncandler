@@ -173,3 +173,48 @@ def test_direct_and_colour_inputs_can_share_a_missing_transmission():
     t, ledger = h.combine(c+[ref], .035)
     assert t.fit.all()
     assert ledger[0]["transfer_factor"] == pytest.approx(10**(-.4*.035*(h.mw_coefficient(ref.band)-h.mw_coefficient("sdss_r"))))
+
+@pytest.mark.parametrize("anchor", ["decam_g", "bass_g", "mzls_z"])
+@pytest.mark.parametrize("ebv", [0., .08])
+def test_cross_band_normalization_requires_the_ratio_response(anchor, ebv):
+    p, native, correction = synthetic(anchor, ebv, extra="ui")
+    # Even fairly noisy data can give a plausible fit to the wrong quantity.
+    t = p.table
+    t["err_total"] = np.hypot(t.err_total, .2*t.flux)
+    with pytest.raises(ValueError, match="colour_response=True"):
+        h.fit(p, Z, Z, **FAST)
+    out = h.fit(p, Z, Z, colour_response=True, **FAST)
+    assert out["grade_logm"] == "ok" and out["chi2_min"] < 1.e-7
+    factor = correction * native[anchor] / native["sdss_r"]
+    for key in ["sdss_u", "sdss_i"]:
+        assert out["colour_factors"][key] == pytest.approx(factor)
+        assert out["model_flux_best"][key] == pytest.approx(native[key]*factor)
+
+
+def test_non_r_response_only_required_for_used_or_predicted_bands(tmp_path):
+    p, _, _ = synthetic("decam_g", extra="ui")
+    p.table.loc[p.table.band.str.startswith("sdss_"), "fit"] = False
+    o = h.fit(p, Z, Z, **FAST)
+    assert not o["colour_response"]
+    with pytest.raises(ValueError, match="colour_response=True"):
+        h.fit(p, Z, Z, predict_bands="sdss_u", **FAST)
+    with pytest.raises(ValueError, match="colour_response=True"):
+        h.fit_bagpipes(p, Z, Z, bands=list(p.table.band), workdir=tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_holding_out_cross_band_anchor_removes_dependent_measurements():
+    p, _, _ = synthetic("decam_g", extra="ui")
+    out = h.fit(p, Z, Z, predict_bands="decam_g", **FAST)
+    assert set(out["bands"].split(",")) == {"decam_z", "wise_w1", "wise_w2"}
+    assert not out["colour_response"]
+
+
+@pytest.mark.parametrize("response", [False, True])
+def test_source_name_cannot_disagree_with_saved_anchor(response):
+    p, _, _ = synthetic(extra="ui")
+    p.table.loc[p.table.band == "sdss_i", "source"] = "SDSS_DR17_model_x_decam_z"
+    with pytest.raises(ValueError, match="anchor"):
+        h.fit(p, Z, Z, colour_response=response, **FAST)
+    with pytest.raises(ValueError, match="anchor"):
+        h.flux_covariance(p.table)

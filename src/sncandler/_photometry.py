@@ -205,3 +205,69 @@ def mix_predictions(components):
     noise = np.sqrt(np.average([r["conditional_noise_sd"]**2 for _, r in rows], weights=weights))
     result = _summary(rows[0][1]["observed_flux"], noise, weights, parts)
     return dict(conditional_covariance=source, **result)
+
+
+def _joint_moments(weights, means, covariances):
+    """Total covariance including differences between component predictions."""
+    w = np.asarray(weights, float)
+    w = w / w.sum()
+    means = np.asarray(means, float)
+    centre = w @ means
+    delta = means - centre
+    cov = np.tensordot(w, covariances, axes=1) + (delta.T * w) @ delta
+    return centre, cov
+
+
+def _joint_result(bands, source, observed, mean, noise, covariance):
+    if not all(np.all(np.isfinite(v)) for v in (observed, mean, noise, covariance)):
+        raise ValueError("non-finite held-out flux moments")
+    return dict(bands=list(bands), conditional_covariance=source, observed_flux=observed.tolist(),
+                conditional_mean=mean.tolist(), conditional_noise_cov=(.5*noise + .5*noise.T).tolist(),
+                predictive_cov=(.5*covariance + .5*covariance.T).tolist())
+
+
+def grid_joint(bands, source, observed, covariance, chunks):
+    """Conditional covariance over a grid of templates, each with a common amplitude."""
+    from scipy.special import ndtr
+
+    n = len(observed) - len(bands)
+    with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+        sd = np.sqrt(covariance.diagonal())
+        L = np.linalg.cholesky(covariance / sd[:, None] / sd[None, :])
+        beta = np.linalg.solve(L[:n, :n].T, L[n:, :n].T) * (sd[None, n:] / sd[:n, None])
+        residual = sd[n:, None] * L[n:, n:]
+        noise = residual @ residual.T
+        base = observed[:n] @ beta
+        weights, means, covs = [], [], []
+        for weight, t, slope in chunks(beta):
+            # The scalar normal variate for the amplitude is common to
+            # all filters. Preserve its atom at the mode for negative draws.
+            pdf = np.exp(-.5*t**2) / np.sqrt(2.*np.pi)
+            variance = ndtr(t) - t*pdf - pdf**2
+            centre = slope * (t+pdf)[:, None]
+            w = weight / weight.sum()
+            mu = w @ centre
+            delta = centre - mu
+            weights.append(weight.sum())
+            means.append(mu)
+            covs.append((delta.T * w) @ delta + (slope.T * (w*variance)) @ slope)
+        if not weights:
+            raise ValueError("no positive predictive weights")
+        mean, cov = _joint_moments(weights, means, covs)
+        return _joint_result(bands, source, observed[n:], base + mean, noise, noise + cov)
+
+
+def mix_joint(components):
+    """Mix the noise covariance and the full predictive covariance over the same components."""
+    rows = [(p, item) for p, item in components if p > 0.]
+    weights = np.array([p for p, _ in rows])
+    parts = [q for _, q in rows]
+    bands = parts[0].get("bands")
+    source = parts[0].get("conditional_covariance")
+    if (source not in ("assembled", "supplied") or
+            any(r.get("bands") != bands or r.get("conditional_covariance") != source
+                or r.get("observed_flux") != parts[0]["observed_flux"] for r in parts)):
+        return dict(conditional_covariance="incomplete")
+    mean, cov = _joint_moments(weights, [q["conditional_mean"] for q in parts], [q["predictive_cov"] for q in parts])
+    noise = np.average([q["conditional_noise_cov"] for q in parts], axis=0, weights=weights)
+    return _joint_result(bands, source, np.asarray(parts[0]["observed_flux"]), mean, noise, cov)

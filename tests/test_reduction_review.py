@@ -233,3 +233,103 @@ def test_comparison_can_use_wise_when_r_is_only_a_proxy():
     result = review(a,b)
     assert np.isnan(result.delta_r_mag) and result.wise_bands == 1
     assert result.comparison_flags == "wise_difference"
+
+
+def test_mixed_integer_key_comparison_rejects_a_near_match():
+    i = 2**60 + 7
+    a = pd.DataFrame([row()]).assign(name=pd.Series([i], dtype="int64"))
+    b = pd.DataFrame([alt()]).assign(name=pd.Series([i + 1], dtype="uint64"))
+    with pytest.raises(ValueError, match="keys"):
+        H.compare_reductions(a, b)
+
+
+def test_distinct_large_keys_reorder_despite_signedness():
+    x = 2**60 + 7
+    a = pd.DataFrame([row(), row()]).assign(name=pd.Series([x, x+1], dtype="Int64"))
+    b = pd.DataFrame([alt(host_flux_r=9.), alt(host_flux_r=2.)]).assign(name=pd.Series([x+1, x], dtype="UInt64"))
+    out = H.compare_reductions(a,b)
+    assert out.name.tolist() == [x, x+1]
+    np.testing.assert_allclose(out.delta_r_mag, [0., 2.5*np.log10(9./2.)])
+
+def test_shape_change_is_independent_of_aperture_light_and_r_proxy():
+    a = row(host_type="EXP", host_r_half=1.5, host_r_proxy="g")
+    b = alt(host_type="SER", host_r_half=4.5)
+    x, y = review(a, b), review(b, a)
+    assert x.primary_r_half == y.alternate_r_half == 1.5
+    assert x.alternate_r_half == y.primary_r_half == 4.5
+    assert x.r_half_ratio == pytest.approx(1. / 3.)
+    assert y.r_half_ratio == pytest.approx(3.)
+    assert not x.resolution_changed and not y.resolution_changed
+    assert x.comparison_flags == y.comparison_flags == "size_difference"
+    assert pd.isna(x.delta_r_mag)
+    assert not review(a, b, size_limit=3.).comparison_flags
+    assert not review(b, a, size_limit=3.).comparison_flags
+    assert review(a, b, size_limit=2.99).comparison_flags == "size_difference"
+
+
+def test_point_extended_change_ignores_any_saved_point_radius():
+    a = row(host_type=" PSF ", host_r_half=1.)
+    b = alt(host_type="REX", host_r_half=4.)
+    for p, q in ((a, b), (b, a)):
+        t = review(p, q)
+        assert t.resolution_changed and pd.isna(t.r_half_ratio)
+        assert t.comparison_flags == "resolution_change"
+    both = review(a, dict(b, host_type="PSF"))
+    assert pd.isna(both.primary_r_half) and pd.isna(both.alternate_r_half)
+    assert not both.resolution_changed and not both.comparison_flags
+
+
+@pytest.mark.parametrize("bad", [0., -99., np.nan, np.inf, None, "missing"])
+def test_missing_radius_is_not_a_size_change(bad):
+    t = review(row(host_type="EXP", host_r_half=bad), alt(host_type="DEV", host_r_half=3.))
+    assert pd.isna(t.primary_r_half) and pd.isna(t.r_half_ratio)
+    assert t.alternate_r_half == 3. and not t.resolution_changed
+    assert not t.comparison_flags
+
+
+@pytest.mark.parametrize("kw", [dict(host_source_id=None), dict(host_source_id=OLD), dict(host_source_id="opaque"),
+                                dict(host_ra=30.001), dict(host_type="DUP"), dict(host_type=None),
+                                dict(host_catalog="XSC"), dict(status="incomplete")])
+def test_no_shape_comparison_without_distinct_identified_ls_profiles(kw):
+    x = row(host_type="EXP", host_r_half=6.)
+    y = {**alt(host_type="REX", host_r_half=1.5), **kw}
+    q = review(x, y)
+    assert pd.isna(q.resolution_changed) and pd.isna(q.r_half_ratio)
+    assert "size_difference" not in q.comparison_flags
+    p = review(dict(x, host_type="PSF"), y)
+    assert pd.isna(p.resolution_changed) and "resolution_change" not in p.comparison_flags
+
+
+@pytest.mark.parametrize("limit", [True, np.bool_(True), 1., .1, np.inf, np.nan, "2", None, np.timedelta64(2, "s")])
+def test_reduction_size_limit_is_a_finite_factor_above_one(limit):
+    with pytest.raises(ValueError, match="size_limit"):
+        review(row(), alt(), size_limit=limit)
+
+
+def test_measured_tractor_size_comparison_survives_host_rows_and_csv():
+    a = pd.DataFrame([dict(name="A", **selected(shape_r=1.2))])
+    b = pd.DataFrame([dict(name="A", **selected(ls_id=int(NEW), shape_r=3.6))])
+    a, b = (pd.read_csv(StringIO(v.to_csv(index=False)), dtype={"host_source_id": "string"}) for v in (a, b))
+    out = H.compare_reductions(a, b)
+    assert out.r_half_ratio.iat[0] == pytest.approx(1. / 3.)
+    assert out.resolution_changed.dtype == pd.BooleanDtype()
+    assert "size_difference" in out.comparison_flags.iat[0]
+
+def test_zero_padded_ls_alias_cannot_count_as_an_independent_profile():
+    a = row(host_type="EXP", host_r_half=2., host_flux_w1=10., host_flux_w1_err=.1)
+    b = alt(host_type="DEV", host_r_half=9., host_flux_r=18., host_flux_w1=2.,
+            host_flux_w1_err=.1, host_source_id="00" + OLD)
+    t = review(a, b)
+    assert t.primary_source_id == OLD and t.alternate_source_id == "00" + OLD
+    assert t.same_profile and t.comparison_flags == "same_profile"
+    assert pd.isna(t.r_half_ratio) and pd.isna(t.delta_r_mag) and t.wise_bands == 0
+    u = review(a, dict(b, host_source_id="00" + str(int(OLD) + 1)))
+    assert not u.same_profile and u.factor_three and u.wise_bands == 1
+
+
+def test_padded_number_does_not_alias_other_labels_or_a_missing_key():
+    for text in (None, "", "Data", "0Data", "0"):
+        a = row(host_source_id="000" + OLD)
+        b = alt(host_source_id=text)
+        assert not review(a, b).same_profile
+    assert not review(row(host_source_id="000Data"), alt(host_source_id="Data")).same_profile

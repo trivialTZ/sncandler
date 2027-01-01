@@ -227,3 +227,189 @@ def test_ps1_inputs_are_consistent_and_do_not_mix_online_data():
                    dict(ps1_id=OID,ls_layer="ls-dr11")]:
         with pytest.raises(ValueError, match="ps1|tractor|ls_layer"):
             h.assemble(RA, DEC, .06, ebv_sfd=.01, **kwargs)
+
+def sd_colours(**changes):
+    return pd.DataFrame([sd(**{**dict(modelFlux_i=24., modelFluxIvar_i=2., calibStatus_i=1), **changes})])
+
+
+@pytest.mark.parametrize("changes,options,band", [
+    ({}, {}, "decam_r"),
+    (dict(flux_r=-5., flux_i=15., flux_ivar_i=2., mw_transmission_i=.9), {}, "decam_i"),
+    (dict(flux_ivar_r=0.), {}, "decam_g"),
+    (dict(flux_r=.1, release=9011), {}, "bass_g"),
+    (dict(flux_r=.1, release=9011, flux_g=1.5), {}, "mzls_z"),
+    (dict(flux_r=1.51), {}, "decam_g"),   # >3 without the five per cent floor
+    (dict(flux_r=1.51), dict(floors={"decam_r": 0.}), "decam_r"),
+    ({}, dict(fit={"decam_r": False}), "decam_g"),
+    ({}, dict(floors={"decam_r": .4, "decam_g": .4}), "decam_z"),
+])
+def test_detected_sdss_anchor_matches_direct_colour_measurements(monkeypatch, changes, options, band):
+    t, s = tractor(**changes), sd_colours()
+    kwargs = dict(sdss_bands="ui", sdss_anchor="detected", **options)
+    p = h.assemble(RA, DEC, .05, tractor=t, sdss=s, **kwargs)
+    a = mock_live(monkeypatch, s, t, **kwargs)
+    pd.testing.assert_frame_equal(p.table, a.table)
+    assert p.host["sdss_objid"] == OID
+    assert p.checks["sdss_anchor"] == band
+    assert p.checks["sdss_model_r_snr"] == pytest.approx(18. * np.sqrt(8.))
+    native = h.tractor_measurements(t.iloc[0])
+    anchor, = [m for m in native if m.band == band]
+    expected = h.combine(native + h.sdss_measurements(s.iloc[0], anchor, "ui"), .02, **options)[0]
+    pd.testing.assert_frame_equal(p.table, expected)
+    rows = p.table.set_index("band").loc[["sdss_u", "sdss_i"]]
+    assert rows.fit.all() and rows.source.eq("SDSS_DR17_model_x_" + band).all()
+    assert all(json.loads(f)["anchor"] == band for f in rows["flags"])
+    if changes.get("flux_ivar_r") == 0:
+        assert "r_tractor_minus_sdss_cmodel_mag" not in p.checks
+
+
+@pytest.mark.parametrize("ls,phot,why", [
+    (dict(flux_r=0., flux_g=1., flux_z=-1.), {}, "no_detected_anchor"),
+    (dict(shape_r=22.), {}, "large_host"),
+    (dict(shape_r=np.nan), {}, "sdss_profile"),
+    (dict(type="PSF"), {}, "sdss_profile"),
+    ({}, dict(modelFlux_r=10., modelFluxIvar_r=1.), "sdss_model_r_snr"),
+    ({}, dict(modelFlux_r=-70.), "sdss_model_r_snr"),
+    ({}, dict(modelFluxIvar_r=0.), "sdss_model_r_snr"),
+    ({}, dict(modelFluxIvar_r=np.inf), "sdss_model_r_snr"),
+    ({}, dict(calibStatus_r=0), "sdss_calib"),
+    ({}, dict(calibStatus_i=2), "sdss_calib"),
+    ({}, dict(modelFluxIvar_i=0.), "sdss_colour_data"),
+    ({}, dict(clean=0), "sdss_clean"),
+])
+def test_detected_anchor_never_substitutes_a_cmodel_or_an_incomplete_set(ls, phot, why):
+    p = h.assemble(RA, DEC, .05, tractor=tractor(**ls), sdss=sd_colours(**phot), sdss_bands="ui", sdss_anchor="detected")
+    rows = p.table.set_index("band").loc[["sdss_u", "sdss_i"]]
+    assert not rows.fit.any() and rows.status.eq("rejected").all()
+    assert all(json.loads(f)["why"] == why for f in rows["flags"])
+    assert "sdss_objid" not in p.host and "sdss_anchor" not in p.checks
+
+
+def test_detected_anchor_requires_a_calibration_and_a_unique_galaxy():
+    s = sd_colours()
+    for rows, why in [(s.drop(columns="calibStatus_r"), "sdss_calib"),
+                      (s.drop(columns="calibStatus_u"), "sdss_calib"),
+                      (pd.concat([s, s.assign(objID=OID + 1)]), "sdss_ambiguous")]:
+        p = h.assemble(RA, DEC, .05, tractor=tractor(), sdss=rows, sdss_anchor="detected")
+        assert json.loads(p.table.set_index("band").loc["sdss_u", "flags"])["why"] == why
+
+
+def test_sdss_anchor_is_optional_and_rejects_invalid_requests_before_fetch():
+    t = tractor(flux_ivar_r=0.)
+    old = h.assemble(RA, DEC, .05, tractor=t, sdss=sd_colours())
+    assert old.table.set_index("band").loc["sdss_u", "source"] == "SDSS_DR17_cmodel"
+    for kw in [dict(sdss_anchor="r"), dict(sdss_anchor=True), dict(sources="sdss"), dict(sources="ls"),
+               dict(large="always"), dict(sdss_bands=""), dict(sdss_bands="ur"), dict(sdss_bands="uu"),
+               dict(sdss_bands="x"), dict(sdss_bands=None)]:
+        with pytest.raises(ValueError, match="sdss_"):
+            h.assemble(RA, DEC, .05, **{"sdss_anchor": "detected", **kw})
+
+def test_detected_anchor_keeps_signed_colour_and_propagates_covariance():
+    s = sd_colours(modelFlux_u=-.2)
+    p = h.assemble(RA, DEC, .05, tractor=tractor(flux_ivar_r=0.), sdss=s, sdss_bands="ui", sdss_anchor="detected")
+    colours = p.table.set_index("band").loc[["decam_g", "sdss_u", "sdss_i"]].reset_index()
+    assert colours.loc[1, "flux"] < 0 and colours.fit.all()
+    cov = h.flux_covariance(colours)
+    assert cov[0, 1] < 0 and cov[1, 2] < 0 and cov[0, 2] > 0
+    assert np.linalg.eigvalsh(cov)[0] > 0
+
+
+def test_detected_anchor_uses_measured_r_for_aperture_diagnostics_only():
+    # The g flux must never be compared to an r magnitude.
+    s = sd_colours(cModelFlux_r=20.)
+    p = h.assemble(RA, DEC, .05, tractor=tractor(flux_g=2.), sdss=s, fit={"decam_r": False}, sdss_anchor="detected")
+    assert p.checks["sdss_anchor"] == "decam_g"
+    assert p.checks["r_tractor_minus_sdss_cmodel_mag"] == pytest.approx(0.)
+
+def test_missing_dust_correction_does_not_advertise_usable_sdss_colours():
+    p = h.assemble(RA, DEC, .05, tractor=tractor(ebv=np.nan), sdss=sd_colours(), sdss_anchor="detected")
+    row = p.table.set_index("band").loc["sdss_u"]
+    assert row.status == "rejected" and not row.fit
+    assert json.loads(row["flags"])["why"] == "missing Milky Way extinction"
+    assert "sdss_anchor" not in p.checks
+
+def assess_aperture(p, review=True, **extra):
+    # Isolate grading of the r aperture check from real template mismatch.
+    d = p.table[p.table.fit & p.table.status.eq("ok")]
+    o = dict(flags=[], n_bands=len(d), chi2_min=1., logm_p50=10., logm_p16=9.9, logm_p84=10.1,
+             log_ssfr_p16=-12., log_ssfr_p84=-11.9, log_age_lw_p16=9., log_age_lw_p84=9.1, rest_red_um=.85)
+    return h._assess(o, dict(p.checks, **extra), d, .05, .05, False, dict(log_ssfr=2., log_age_lw=2.), False, False, aperture_review=review)
+
+
+@pytest.mark.parametrize("survey,other", [("sdss", "cmodel"), ("ps1", "kron")])
+@pytest.mark.parametrize("weak", ["tractor", "comparison"])
+def test_review_of_unresolved_aperture_difference_is_opt_in(survey, other, weak):
+    # A large magnitude difference from a noisy denominator or numerator.
+    low = weak == "tractor"
+    t = tractor(flux_r=1. if low else 20., flux_ivar_r=.0025 if low else 4.)
+    if survey == "sdss":
+        phot = pd.DataFrame([sd(cModelFlux_r=20. if low else 1., cModelFluxIvar_r=4. if low else .0025)])
+    else:
+        phot = pd.DataFrame([ps(rKronMag=19.25 if low else 20.45, rKronMagErr=.02 if low else 3.)])
+    p = h.assemble(RA, DEC, .05, tractor=t, **{survey: phot})
+    key = f"r_tractor_minus_{survey}_{other}"
+    assert abs(p.checks[key + "_mag"]) > .9
+    strict = assess_aperture(p, review=False)
+    assert set(strict["grade"].values()) == {"bad"}
+    assert not strict.get("aperture_review")
+    o = assess_aperture(p)
+    assert o["aperture_review"]
+    assert set(o["grade"].values()) == {"weak"}
+    f, = [f for f in o["flags"] if f["code"] == "aperture_mismatch"]
+    assert f["level"] == "check" and "uncertain" in f["text"]
+    assert not any("do not see the same light" in v for v in p.checks["warnings"])
+    assert abs(p.checks[key + "_pull"]) <= 3.
+    assert p.checks[key + "_min_snr"] <= 3.
+    assert assess_aperture(p, bad=True)["grade_logm"] == "bad"
+    assert assess_aperture(p, w1_minus_w2_vega=1.2)["grade_log_sfr"] == "bad"
+    for held in ("decam_r", survey + "_r"):
+        _, checks = h._withhold(p.table, [held], p.checks)
+        assert not any(name.startswith(key) for name in checks)
+    assert key + "_mag" in p.checks
+
+
+def test_aperture_pull_uses_native_statistical_errors_and_preserves_large_conflicts():
+    p = h.assemble(RA, DEC, .05, tractor=tractor(flux_r=1., flux_ivar_r=1.),
+                   sdss=pd.DataFrame([sd(cModelFlux_r=20., cModelFluxIvar_r=4.)]))
+    key = "r_tractor_minus_sdss_cmodel"
+    assert p.checks[key + "_pull"] == pytest.approx(-19. / np.hypot(1., .5))
+    assert p.checks[key + "_min_snr"] == pytest.approx(1.)
+    assert assess_aperture(p)["grade_logm"] == "bad"
+    assert any("do not see the same light" in v for v in p.checks["warnings"])
+
+
+def test_ps1_aperture_pull_accounts_for_the_reference_offset():
+    p = h.assemble(RA, DEC, .05, tractor=tractor(flux_r=20., flux_ivar_r=4.), ps1=pd.DataFrame([ps(rKronMag=20., rKronMagErr=.1)]))
+    scale = 10**.04
+    # Match the separate AB conventions used by the catalogue readers.
+    kron = 10.**(.4 * (23.9 - 20.)) * scale
+    expected = (20. * 3.631 - kron) / np.hypot(.5 * 3.631, kron * .1 * np.log(10.) / 2.5)
+    assert p.checks["r_tractor_minus_ps1_kron_pull"] == pytest.approx(expected)
+
+
+def test_one_weak_aperture_comparison_never_overrides_a_second_strong_conflict():
+    p = h.assemble(RA, DEC, .05, tractor=tractor(), sdss=pd.DataFrame([sd(cModelFlux_r=1., cModelFluxIvar_r=.0025)]),
+                   ps1=pd.DataFrame([ps(rKronMag=22.)]))
+    o = assess_aperture(p)
+    assert o["grade_logm"] == "bad"
+    assert sorted(f["level"] for f in o["flags"] if f["code"] == "aperture_mismatch") == ["bad", "check"]
+
+@pytest.mark.parametrize("snr,pull,grade", [
+    (3., 3., "weak"), (3., -3., "weak"), (3., -3.0001, "bad"), (3.0001, 1., "bad"),
+    (0., 1., "bad"), (np.nan, 1., "bad"), (1., np.nan, "bad"),
+])
+def test_aperture_review_requires_both_conditions_and_known_precision(snr, pull, grade):
+    p = h.assemble(RA, DEC, .05, tractor=tractor())
+    key = "r_tractor_minus_sdss_cmodel"
+    checks = {key + "_mag": 1., key + "_pull": pull, key + "_min_snr": snr}
+    assert assess_aperture(p, **checks)["grade_logm"] == grade
+    assert assess_aperture(p, **{key + "_mag": 1.})["grade_logm"] == "bad"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("cModelFlux_r", np.inf), ("cModelFlux_r", -1.), ("cModelFluxIvar_r", 0.), ("cModelFluxIvar_r", np.inf),
+])
+def test_invalid_cmodel_flux_or_error_never_produces_an_aperture_ratio(field, value):
+    p = h.assemble(RA, DEC, .05, tractor=tractor(), sdss=sd_colours(**{field: value}))
+    assert not any(k.startswith("r_tractor_minus_sdss_cmodel") for k in p.checks)
+    assert p.table.set_index("band").loc["sdss_u", "fit"]

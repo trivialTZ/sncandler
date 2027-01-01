@@ -94,6 +94,7 @@ from __future__ import annotations
 
 import time
 from functools import lru_cache
+from numbers import Real
 
 import numpy as np
 from scipy import fft as sfft
@@ -1138,19 +1139,26 @@ def catalogue_mask(cat, wcs, shape, ra0, dec0, fwhm_arcsec, pixscale, keep_arcse
     k_re shape_r), doubled for sources with flux S/N > 500, but each disc ends keep_target FWHM short of (ra0, dec0) (at
     least 0.5 FWHM).  Sources within keep_arcsec (default 1 FWHM) of (ra0, dec0) are the target and kept.  Catches
     neighbours that the segmentation joins to the target in deep images."""
+    from .imphot import _image_sources
     from .sky import separation
     m = np.zeros(shape, bool)
     if cat is None or not len(cat):
         return m
-    c = cat[cat["type"].astype(str).str.strip() != "DUP"] if "type" in cat else cat
-    sep = separation(ra0, dec0, c.ra.to_numpy(float), c.dec.to_numpy(float))
+    c = _image_sources(cat, {"shape_r", "flux_r", "flux_ivar_r"})
+    if "type" in c:
+        c = c[c["type"] != "DUP"]
+    ra, dec = floats(c.ra), floats(c.dec)
+    valid = np.isfinite(ra) & (np.abs(dec) <= 90.)
+    c = c[valid]
+    sep = separation(ra0, dec0, ra[valid], dec[valid])
     c = c[sep > (keep_arcsec if keep_arcsec is not None else fwhm_arcsec)]
     if not len(c):
         return m
     px, py = wcs.world_to_pixel_values(c.ra.to_numpy(float), c.dec.to_numpy(float))
-    rr = np.maximum(k_fwhm * fwhm_arcsec, k_re * np.nan_to_num(c.shape_r.to_numpy(float))) / pixscale
+    radii = floats(c.shape_r) if "shape_r" in c else np.zeros(len(c))
+    rr = np.maximum(k_fwhm * fwhm_arcsec, k_re * np.where(np.isfinite(radii), radii, 0.)) / pixscale
     if "flux_r" in c and "flux_ivar_r" in c:
-        sn = np.abs(c.flux_r.to_numpy(float)) * np.sqrt(np.clip(c.flux_ivar_r.to_numpy(float), 0, None))
+        sn = np.abs(floats(c.flux_r)) * np.sqrt(np.clip(floats(c.flux_ivar_r), 0, None))
         rr = np.where(sn > 500, 2 * rr, rr)
     x0, y0 = wcs.world_to_pixel_values(ra0, dec0)                 # a disc stops short of the target's own region
     rr = np.minimum(rr, np.maximum(np.hypot(px - x0, py - y0) - keep_target * fwhm_arcsec / pixscale, 0.5 * fwhm_arcsec / pixscale))
@@ -1163,34 +1171,76 @@ def catalogue_mask(cat, wcs, shape, ra0, dec0, fwhm_arcsec, pixscale, keep_arcse
     return m
 
 
-def psf_scale_from_stars(image, ivar, psf, xys, half=10, scales=np.linspace(0.8, 1.25, 46), return_err=False):
-    """Width of the stars in an image relative to the PSF model: for each star (x, y) the scale s of scale_psf(psf, s) that
-    fits best (flux, centre and constant sky free; parabola through the three best chi2 values).  Returns an array of s
-    (nan where the stamp leaves the image, has masked pixels or the best s is at the end of `scales`); with return_err also
-    the 1-sigma error of each s from the chi2 curvature.  A median above 1 means the PSF model is too narrow here.
-    Checked on SYNTHETIC stars (tests)."""
-    out, err = [], []
+def psf_scale_from_stars(image, ivar, psf, xys, half=10, scales=np.linspace(0.8, 1.25, 46), return_err=False,
+                         *, psf_oversample=1, psf_has_pixel=True):
+    """Stellar width relative to the PSF model, one result per input (x, y).
+    Fit flux, centre and constant sky at each trial width and interpolate the
+    minimum of chi2 with the neighbouring two points. Positions and half are
+    in detector pixels. Supply the same psf_oversample and psf_has_pixel as
+    for Band. Scale the supplied response, including the pixel if present.
+    An optical PSF is stretched before detector integration. Supply at least three
+    finite positive scales in strictly increasing order. With return_err,
+    also return the 1-sigma error from the local curvature of chi2.
+
+    A median above 1 suggests the model is too narrow. A star gets NaN
+    for an incomplete or masked stamp, invalid position, boundary minimum
+    or unreliable fits in the three-point neighbourhood. Negative peaks
+    cannot supply a stellar width. See synthetic controls in the tests.
+    """
+    sampling = _sampling_factor(psf_oversample)
+    if not isinstance(psf_has_pixel, (bool, np.bool_)):
+        raise ValueError("psf_has_pixel must be boolean")
     image, ivar = floats(image), floats(ivar)
-    P = [scale_psf(psf, s) for s in scales]
-    for x, y in xys:
+    if image.ndim != 2 or ivar.shape != image.shape:
+        raise ValueError("image and inverse variance must be matched 2-D arrays")
+    if isinstance(half, (bool, np.bool_)) or not isinstance(half, (int, np.integer)) or half < 2:
+        raise ValueError("half must be an integer of at least 2")
+    message = "scales must contain at least three increasing positive finite numbers"
+    try:
+        grid = list(scales)
+    except TypeError as exc:
+        raise ValueError(message) from exc
+    if any(not isinstance(v, Real) or isinstance(v, (bool, np.bool_)) for v in grid):
+        raise ValueError(message)
+    scales = np.asarray(grid, float)
+    if len(scales) < 3 or not np.isfinite(scales).all() or scales[0] <= 0 or np.any(np.diff(scales) <= 0):
+        raise ValueError(message)
+    models = [scale_psf(psf, s) for s in scales]
+    out, err = [], []
+    for xy in xys:
+        out.append(np.nan)
+        err.append(np.nan)
+        x, y = floats(xy)
+        if not (np.isfinite(x) and np.isfinite(y)):
+            continue
         ix, iy = int(round(x)), int(round(y))
         sl = (slice(iy - half, iy + half + 1), slice(ix - half, ix + half + 1))
         if (iy - half < 0 or ix - half < 0 or iy + half >= image.shape[0] or ix + half >= image.shape[1]
                 or not (np.isfinite(image[sl]) & np.isfinite(ivar[sl]) & (ivar[sl] > 0)).all()):
-            out.append(np.nan); err.append(np.nan)
             continue
         d, iv = image[sl], ivar[sl]
-        c2 = []
-        for p in P:
-            prob = _Problem([Band(d, iv, p)], re_fixed=1e-3, n_fixed=1.0, q_fixed=(1.0, 0.0), e_prior=None)
-            c2.append(2 * least_squares(prob.resid, np.array([x - ix + half, y - iy + half]), x_scale="jac", max_nfev=100).cost)
-        k = int(np.argmin(c2))
-        if not 0 < k < len(scales) - 1:
-            out.append(np.nan); err.append(np.nan)
+        if np.ptp(d) == 0:
             continue
-        a2, a1, _ = np.polyfit(scales[k - 1:k + 2] - scales[k], c2[k - 1:k + 2], 2)
-        out.append(float(scales[k] - a1 / (2 * a2)) if a2 > 0 else float(scales[k]))
-        err.append(float(1 / np.sqrt(a2)) if a2 > 0 else np.nan)
+        c2, valid = [], []
+        for p in models:
+            band = Band(d, iv, p, psf_oversample=sampling, psf_has_pixel=psf_has_pixel)
+            prob = _Problem([band], re_fixed=0., n_fixed=1.0, q_fixed=(1.0, 0.0), e_prior=None)
+            r = least_squares(prob.resid, np.array([x - ix + half, y - iy + half]), x_scale="jac", max_nfev=100)
+            c2.append(2*r.cost)
+            flux = prob.linear(r.x)[1][0]
+            valid.append(r.success and np.isfinite(flux) and flux > 0 and np.max(abs(np.rint(r.x)-half)) <= half-2)
+        k = int(np.argmin(c2))
+        if not 0 < k < len(scales)-1 or not all(valid[k-1:k+2]):
+            continue
+        # Slopes on each side give the curvature even for irregular spacing.
+        left, right = np.diff(scales[k-1:k+2])
+        down = (c2[k-1]-c2[k])/left
+        up = (c2[k+1]-c2[k])/right
+        a = (up+down)/(left+right)
+        if not np.isfinite(a) or a <= 0:
+            continue
+        out[-1] = float(scales[k] + .5*(right-up/a))
+        err[-1] = float(1/np.sqrt(a))
     return (np.array(out), np.array(err)) if return_err else np.array(out)
 
 
@@ -1209,7 +1259,11 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
     once, each with its own centre, flux and constant sky.  It is the PSF of the image as delivered: detector pixel,
     stacking and resampling included.  floor: share of each star's peak added to the noise, so that a bright star does not
     decide alone; robust loss.  core: add to the Moffat the round residual that all stars share (real coadd PSFs are not
-    Moffats: without it n = 4 galaxies come out 0.03-0.07 dex too large).  Stars within `half` pixels of the edge or with masked cores are left out, and so is, one at
+    Moffats: without it n = 4 galaxies come out 0.03-0.07 dex too large).
+    A calibrator needs positive fitted flux and a valid central 5 by 5 at its input and fitted
+    positions. Repeated detector pixels count once. When fits in separate stamps converge
+    within half a pixel, keep the closest starting position. Use isolated stars.
+    Stars within `half` pixels of the edge or with masked cores are left out, and so is, one at
     a time, any object whose own width is more than max_dev from the median width of the others (a galaxy or a blend that
     the catalogue calls a star); two objects that disagree by more than that decide nothing.
     psf_oversample=k evaluates the fitted effective response at k samples per detector pixel. Pass the same
@@ -1221,11 +1275,20 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
     phase_resultant). The last pair is the mean resultant length of the fitted fractional
     pixel coordinates on each axis. Near one means little phase diversity on that axis."""
     k = _sampling_factor(psf_oversample)
+    for name, v, lower in (("half", half, 2), ("stamp_half", stamp_half, 1), ("min_stars", min_stars, 1)):
+        if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) or v < lower:
+            raise ValueError(f"{name} must be an integer of at least {lower}")
+    for name, v in (("max_dev", max_dev), ("floor", floor)):
+        if not isinstance(v, Real) or isinstance(v, bool) or not np.isfinite(v) or v < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
     yy, xx = np.mgrid[:2 * half + 1, :2 * half + 1]
     image, ivar = floats(image), floats(ivar)
+    if image.ndim != 2 or ivar.shape != image.shape:
+        raise ValueError("image and inverse variance must be matched 2-D arrays")
     seen = set()
     st, origins, indices = [], [], []
-    for index, (x, y) in enumerate(xys):
+    for index, xy in enumerate(xys):
+        x, y = floats(xy)
         if not (np.isfinite(x) and np.isfinite(y)):
             continue
         ix, iy = int(round(x)), int(round(y))
@@ -1250,33 +1313,79 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
     if len(st) < min_stars:
         return None
 
-    def one(j, x0, y0, lf, lb, g1, g2):
+    def one(j, x0, y0, lf, lb, g1, g2, *, flux=False):
         d, w = st[j][:2]
         m = _moffat(xx, yy, x0, y0, np.exp(lf), 1.5 + np.exp(lb), g1, g2).ravel()
         A, b = np.column_stack([m, np.ones(m.size)]) * w.ravel()[:, None], (d * w).ravel()
-        return b - A @ _lsq(A, b)
+        c = _lsq(A, b)
+        return c[0] if flux else b - A @ c
+
+    def retained(fits):
+        valid = []
+        for j, fit in enumerate(fits):
+            if fit is None or not np.isfinite(fit).all():
+                continue
+            x, y = fit[:2]
+            u, v = round(x), round(y)
+            if min(u, v, 2*half-u, 2*half-v) < 2:
+                continue
+            if not (st[j][1][v-2:v+3, u-2:u+3] > 0).all():
+                continue
+            f = one(j, *fit, flux=True)
+            if not np.isfinite(f) or f <= 0:
+                continue
+            dist = np.hypot(x-st[j][2], y-st[j][3])
+            valid.append((dist, j, x+origins[j][0], y+origins[j][1]))
+        found = {}
+        for _, j, x, y in sorted(valid):
+            if all(np.hypot(x-u, y-v) > .5 for u, v in found.values()):
+                found[j] = x, y
+        return sorted(found)
+
+    def keep(rows):
+        for values in (st, origins, indices, alone):
+            values[:] = [values[j] for j in rows]
+
+    initial = len(st)
+    fits = []
     alone = []
     for j in range(len(st)):
         q = least_squares(lambda q: one(j, q[1], q[2], q[0], np.log(1.8), 0.0, 0.0), [np.log(3.5), *st[j][2:4]], loss="soft_l1", x_scale="jac")
         alone.append(float(q.x[0]))
-    n_dropped = 0
-    while len(st) > 1:
-        dev = [abs(a - np.median(alone[:j] + alone[j + 1:])) for j, a in enumerate(alone)]
-        if max(dev) <= max_dev:
-            break
-        if len(st) <= max(min_stars, 2):
+        fits.append((*q.x[1:3], q.x[0], np.log(1.8), 0., 0.) if q.success else None)
+    rows = retained(fits)
+    while len(rows) >= min_stars:
+        keep(rows)
+        while len(st) > 1:
+            dev = [abs(a - np.median(alone[:j] + alone[j + 1:])) for j, a in enumerate(alone)]
+            if max(dev) <= max_dev:
+                break
+            if len(st) <= max(min_stars, 2):
+                return None
+            worst = int(np.argmax(dev))
+            keep([j for j in range(len(st)) if j != worst])
+        p0 = np.r_[np.median(alone), np.log(1.8), 0.0, 0.0, np.ravel([a[2:4] for a in st])]
+        r = least_squares(lambda p: np.concatenate([one(j, p[4 + 2*j], p[5 + 2*j], *p[:4]) for j in range(len(st))]), p0,
+                          loss="soft_l1", x_scale="jac", max_nfev=200)
+        if not r.success:
             return None
-        j = int(np.argmax(dev))
-        st.pop(j), alone.pop(j), origins.pop(j), indices.pop(j)
-        n_dropped += 1
-    p0 = np.r_[np.median(alone), np.log(1.8), 0.0, 0.0, np.ravel([a[2:4] for a in st])]
-    r = least_squares(lambda p: np.concatenate([one(j, p[4 + 2 * j], p[5 + 2 * j], *p[:4]) for j in range(len(st))]), p0,
-                      loss="soft_l1", x_scale="jac", max_nfev=200)
-    if not r.success:
+        lf, lb, g1, g2 = r.x[:4]
+        rows = retained([(*pos, *r.x[:4]) for pos in r.x[4:].reshape(-1, 2)])
+        if len(rows) < len(st):
+            continue
+        # Every individual scale contributes to the spatial interpolation. If a fit
+        # fails, the common response must also be refitted on the retained stars.
+        sc, fits = [], []
+        for j, pos in enumerate(r.x[4:].reshape(-1, 2)):
+            z = least_squares(lambda q: one(j, q[1], q[2], lf + q[0], lb, g1, g2), [0., *pos], x_scale="jac")
+            sc.append(float(np.exp(z.x[0])))
+            good = z.success and np.isfinite(sc[-1]) and sc[-1] > 0.
+            fits.append((*z.x[1:3], lf+z.x[0], lb, g1, g2) if good else None)
+        rows = retained(fits)
+        if len(rows) == len(st):
+            break
+    else:
         return None
-    lf, lb, g1, g2 = r.x[:4]
-    sc = [float(np.exp(least_squares(lambda q: one(j, q[1], q[2], lf + q[0], lb, g1, g2), [0.0, *r.x[4 + 2 * j:6 + 2 * j]], x_scale="jac").x[0]))
-          for j in range(len(st))]
     half_grid = k * stamp_half
     Y, X = np.mgrid[-half_grid:half_grid + 1, -half_grid:half_grid + 1] / k
     P = _moffat(X, Y, 0.0, 0.0, np.exp(lf), 1.5 + np.exp(lb), g1, g2)
@@ -1303,7 +1412,7 @@ def star_psf(image, ivar, xys, half=20, stamp_half=31, floor=0.01, min_stars=2, 
     return dict(psf=_unit_psf(P), fwhm_pix=float(np.exp(lf)), beta=float(1.5 + np.exp(lb)), shear=(float(g1), float(g2)),
                 psf_oversample=k, psf_has_pixel=True, phase_resultant=tuple(map(float, phase)),
                 scales=np.array(sc), width_sd=float(np.std(sc, ddof=1)) if len(sc) > 1 else np.nan, n_stars=len(st),
-                n_dropped=n_dropped, star_indices=np.array(indices),
+                n_dropped=initial-len(st), star_indices=np.array(indices),
                 star_xy=np.asarray(origins) + r.x[4:].reshape(-1, 2))
 
 
@@ -1311,7 +1420,7 @@ def local_psf(calibration, x, y):
     """Optional width interpolation for an effective PSF returned by star_psf.
 
     Supply the target (x, y) in the same zero-based detector coordinates as star_xy. Fit a
-    plane to log(scales) using at least six distinct retained stars. Require the target in
+    plane to log(scales) using at least six retained stars more than half a pixel apart. Require the target in
     their convex hull, lower leave-one-out RMS than both a fitted constant and the unscaled
     PSF, and the same sign of the adjustment after leaving out any one star. This tests
     the width interpolation conditional on the common fitted shape. It cannot validate
@@ -1323,7 +1432,7 @@ def local_psf(calibration, x, y):
     of the target scale), and loo_rms, constant_rms, common_rms (log widths). Unavailable
     diagnostics are None. If unsupported, psf and fwhm_pix retain their common values.
     """
-    from scipy.spatial import ConvexHull, QhullError
+    from scipy.spatial import ConvexHull, QhullError, cKDTree
 
     p = _unit_psf(calibration["psf"])
     k = _sampling_factor(calibration["psf_oversample"])
@@ -1344,7 +1453,7 @@ def local_psf(calibration, x, y):
     if n < 6:
         return out
     out["status"] = "geometry"
-    if len(np.unique(xy, axis=0)) < n:
+    if cKDTree(xy).query_pairs(.5):
         return out
     centre, extent = xy.mean(axis=0), np.ptp(xy, axis=0).max()
     z = (xy - centre) / extent
@@ -1384,21 +1493,47 @@ def local_psf(calibration, x, y):
     return dict(out, status="ok", supported=True, scale=scale, fwhm_pix=float(fw)*scale, psf=scale_psf(p, scale))
 
 
-def psf_stars(cat, wcs, shape, band="r", half=20, mag=(17.5, 21.5), snr_min=100.0, isolation_arcsec=5.0, dmag=3.0):
-    """Pixel positions of usable PSF stars in a Tractor table (query.legacy_surveys): type PSF, `mag` in this band,
-    S/N above snr_min, no source within isolation_arcsec brighter than the star + dmag, the stamp inside the image."""
+def psf_stars(cat, wcs, shape, band="r", half=20, mag=(17.5, 21.5), snr_min=100.0, isolation_arcsec=5.0, dmag=3.0,
+              *, exclude=None):
+    """Pixel positions of isolated PSF stars with usable measurements and full stamps.
+
+    Accept a Tractor table with type, ra, dec, flux and inverse variance in the requested band.
+    Require type PSF, magnitude within mag and S/N above snr_min. Any other non-DUP row within
+    isolation_arcsec brighter than the star + dmag can veto it, even at subpixel separation.
+    Optional exclude=(ra_deg, dec_deg, radius_arcsec) removes candidates within the given
+    radius. They still count as possible neighbours when checking isolation.
+    """
+    from .imphot import _image_sources
     from .sky import separation
-    if cat is None or not len(cat) or not {"type", f"flux_{band}", f"flux_ivar_{band}"} <= set(cat.columns):
+
+    if exclude is not None:
+        pos = floats(exclude)
+        if pos.shape != (3,) or not np.isfinite(pos).all() or abs(pos[1]) > 90. or pos[2] < 0.:
+            raise ValueError("exclude needs finite (ra, dec, radius_arcsec) with valid declination and non-negative radius")
+    if cat is None or not len(cat):
         return []
-    c = cat[cat["type"].astype(str).str.strip() != "DUP"]
-    f, iv = c[f"flux_{band}"].to_numpy(float), c[f"flux_ivar_{band}"].to_numpy(float)
-    m = np.where(f > 0, 22.5 - 2.5 * np.log10(np.where(f > 0, f, 1.0)), 99.0)
-    ra, dec = c["ra"].to_numpy(float), c["dec"].to_numpy(float)
-    ok = (c["type"].astype(str).str.strip() == "PSF").to_numpy() & (m > mag[0]) & (m < mag[1]) & (f * np.sqrt(np.clip(iv, 0, None)) > snr_min)
+    flux, weight = f"flux_{band}", f"flux_ivar_{band}"
+    keys = {"type", "ra", "dec", flux, weight}
+    c = _image_sources(cat, keys)
+    if not keys <= set(c.columns):
+        return []
+    kind = c["type"].to_numpy()
+    ra, dec = floats(c["ra"]), floats(c["dec"])
+    keep = (kind != "DUP") & np.isfinite(ra) & (np.abs(dec) <= 90.)
+    kind, ra, dec = kind[keep], ra[keep], dec[keep]
+    f, iv = floats(c[flux])[keep], floats(c[weight])[keep]
+    valid = (f > 0.) & np.isfinite(f)
+    m = np.full(len(f), np.inf)
+    m[valid] = 22.5 - 2.5 * np.log10(f[valid])
+    ok = valid & (kind == "PSF") & (m > mag[0]) & (m < mag[1]) & np.isfinite(iv) & (iv > 0.)
+    ok[ok] &= f[ok] * np.sqrt(iv[ok]) > snr_min
+    if exclude is not None:
+        ok &= separation(pos[0], pos[1], ra, dec) > pos[2]
     out = []
     for i in np.flatnonzero(ok):
-        sep = separation(ra[i], dec[i], ra, dec)
-        if (m[(sep > 0.3) & (sep < isolation_arcsec)] < m[i] + dmag).any():
+        near = separation(ra[i], dec[i], ra, dec) < isolation_arcsec
+        near[i] = False
+        if (m[near] < m[i] + dmag).any():
             continue
         x, y = (float(v) for v in wcs.world_to_pixel_values(ra[i], dec[i]))
         if half < x < shape[1] - half - 1 and half < y < shape[0] - half - 1:
@@ -1406,12 +1541,15 @@ def psf_stars(cat, wcs, shape, band="r", half=20, mag=(17.5, 21.5), snr_min=100.
     return out
 
 
-def psf_from_stars(ra, dec, bands="griz", size_arcsec=120.0, layer="ls-dr10", catalogue=None, min_stars=2, widen_arcsec=240.0, **kw):
+def psf_from_stars(ra, dec, bands="griz", size_arcsec=120.0, layer="ls-dr10", catalogue=None, min_stars=2, widen_arcsec=240.0,
+                   *, exclude_arcsec=None, **kw):
     """star_psf for a Legacy Surveys position: the cutout of size_arcsec around it and the Tractor stars in it; bands that
-    find fewer than min_stars are tried once more on widen_arcsec (None: not).  Returns (dict band -> PSF stamp,
+    find fewer than min_stars are tried once more on widen_arcsec (None disables it). Set exclude_arcsec to omit
+    stars this close to (ra, dec) from calibration in both fields. Returns (dict band -> PSF stamp,
     dict band -> dict(n_stars, fwhm_arcsec, width_sd, beta, field_arcsec)); bands with too few stars are absent."""
     from . import imphot, query
     psfs, info = {}, {}
+    exclude = None if exclude_arcsec is None else (ra, dec, exclude_arcsec)
     for size in (size_arcsec, widen_arcsec):
         todo = "".join(b for b in bands if b not in psfs)
         if not todo or size is None:
@@ -1419,7 +1557,7 @@ def psf_from_stars(ra, dec, bands="griz", size_arcsec=120.0, layer="ls-dr10", ca
         cat = catalogue if catalogue is not None and size == size_arcsec else query.legacy_surveys(ra, dec, radius=0.71 * size)
         cut = imphot.legacy_cutout(ra, dec, size, todo, layer)
         for i, b in enumerate(cut["bands"]):
-            xy = psf_stars(cat, cut["wcs"], cut["image"][i].shape, b)
+            xy = psf_stars(cat, cut["wcs"], cut["image"][i].shape, b, half=kw.get("half", 20), exclude=exclude)
             p = star_psf(cut["image"][i], cut["ivar"][i], xy, min_stars=min_stars, **kw) if len(xy) >= min_stars else None
             if p is not None:
                 psfs[b] = p["psf"]
@@ -1436,7 +1574,12 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
     fit_bands).  Returns the fit dict plus psf_source, psf_info, the Tractor row of the target (tractor_type,
     tractor_shape_r, tractor_sersic, ...), the bands used, the masked share and the cutout layer.
 
-    psf      'stars' (default): psf_from_stars, i.e. measured in the image; only the bands that find no two stars take the
+    catalogue  local Tractor rows for one imaging layer covering the current field. Recompute sep in
+             arcsec from ra and dec, including when reusing a cone from another position. Only
+             primary detections other than DUP within max_sep can supply the target metadata.
+             Missing profile parameters are reported as nan.
+    psf      'stars' (default) measures the PSF from stars outside the target's max_sep matching radius.
+             Bands without two usable calibration stars at native sampling take the
              viewer's coadd PSF (psf_source 'viewer (too few stars)' if that is every band, else 'stars (viewer: z)' with
              the bands named).  'viewer': always the viewer's.  A flag says when the viewer's r stamp is less than 0.55 of the
              Tractor's psfsize_r wide: then the two are not on one pixel scale and the sizes are wrong.
@@ -1464,14 +1607,29 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
             raise ValueError("PSFs from stars or the viewer already include the detector pixel")
         if psf == "viewer" and k != 1:
             raise ValueError("the viewer supplies only a native PSF (psf_oversample=1)")
-    cat = query.legacy_surveys(ra, dec, radius=85.0 if psf == "stars" and not psfs else 60.0) if catalogue is None else catalogue
+    if not isinstance(max_sep, Real) or not np.isfinite(max_sep) or max_sep < 0.:
+        raise ValueError("max_sep must be a finite non-negative radius in arcsec")
+    if catalogue is None:
+        cat = query.legacy_surveys(ra, dec, radius=85.0 if psf == "stars" and not psfs else 60.0)
+    elif len(catalogue):
+        # Re-centre the supplied rows. The user controls the field extent, including
+        # any sources outside the cutout whose light may enter a mask or star stamp.
+        cat = query.tractor_rows(ra, dec, catalogue, radius=180. * 3600.)
+    else:
+        cat = catalogue
     row = None
     if cat is not None and len(cat):
-        c = cat.sort_values("sep") if "sep" in cat else cat
-        c = c[c["type"].astype(str).str.strip() != "DUP"] if "type" in c else c
+        c = cat[cat["type"].astype(str).str.strip() != "DUP"].sort_values("sep")
         if len(c) and float(c["sep"].iloc[0]) <= max_sep:
             row = c.iloc[0]
-    rs = float(row["shape_r"]) if row is not None and np.isfinite(row["shape_r"]) else 1.0
+
+    def parameter(name):
+        v = float(floats([row.get(name, np.nan)])[0]) if row is not None else np.nan
+        return v if np.isfinite(v) else np.nan
+
+    rs = parameter("shape_r")
+    if not np.isfinite(rs):
+        rs = 1.0
     size = size_arcsec or float(np.clip(12 * rs, 30.0, 120.0))
     cut = imphot.legacy_cutout(ra, dec, size, bands, layer)
     want = [b for i, b in enumerate(cut["bands"]) if (cut["ivar"][i] > 0).mean() > 0.5 and (fit_bands is None or b in fit_bands)]
@@ -1479,7 +1637,8 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
         return dict(status="failed", flags=["no band with data"], layer=cut["layer"])
     psfd, source, info = dict(psfs or {}), "given", {}
     if not psfs and psf == "stars":
-        psfd, info = psf_from_stars(ra, dec, "".join(want), layer=layer, catalogue=cat, psf_oversample=k)
+        psfd, info = psf_from_stars(ra, dec, "".join(want), layer=layer, catalogue=cat, psf_oversample=k,
+                                    exclude_arcsec=max_sep)
         source = "stars"
     lack = [] if psfs else [b for b in want if b not in psfd]
     odd = []
@@ -1501,10 +1660,13 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
     x0, y0 = cut["xy"]
     mask = np.zeros(ims[0].shape, bool)
     if mask_neighbours:
+        if cat is not None and len(cat) and "ref_cat" not in cat:
+            odd.append("No Gaia associations (ref_cat missing). Using only segmentation and catalogue masks")
         sx, sy, srad = imphot.stars_to_mask(cat, ra, dec)
         if len(sx):
             px, py = cut["wcs"].world_to_pixel_values(sx, sy)
-            mask |= imphot.disc_mask(mask.shape, px, py, srad / cut["pixscale"])
+            projected = np.isfinite(px) & np.isfinite(py)
+            mask |= imphot.disc_mask(mask.shape, px[projected], py[projected], srad[projected] / cut["pixscale"])
         other, _ = segment_mask(ims, ivs, x0, y0)
         fwhm = min(psf_fwhm(psfd[cut["bands"][i]], oversample=k) for i in use) * cut["pixscale"]
         mask |= other | catalogue_mask(cat, cut["wcs"], mask.shape, ra, dec, fwhm, cut["pixscale"])
@@ -1517,7 +1679,7 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
                    bands=[cut["bands"][i] for i in use], wcs=cut["wcs"], **fit_kw)
     if f["status"] == "failed" and any("image too small" in x for x in f["flags"]) and size < 120.0 and size_arcsec is None:
         g = from_legacy(ra, dec, bands, 120.0, layer, cat, mask_neighbours, max_sep, fit_bands, psf, psfd, sys_floor, **fit_kw)
-        g.update(psf_source=source, psf_info=info, flags=g["flags"] + odd)
+        g.update(psf_source=source, psf_info=info, flags=g["flags"] + [s for s in odd if s not in g["flags"]])
         return g
     f["flags"] += odd
     f.update(psf_source=source, psf_info=info, psf_fwhm_err=fit_kw["psf_fwhm_err"], psf_oversample=k, psf_has_pixel=bool(has_pixel),
@@ -1530,8 +1692,8 @@ def from_legacy(ra, dec, bands="griz", size_arcsec=None, layer="ls-dr10", catalo
         if x < 0.5:
             f["flags"].append("R_e < 0.5 FWHM: sizes this small scatter 0.10 dex beyond the errors (COSMOS check)")
     if row is not None:
-        f.update(tractor_type=str(row["type"]).strip(), tractor_shape_r=float(row["shape_r"]), tractor_sersic=float(row["sersic"]),
-                 tractor_e1=float(row["shape_e1"]), tractor_e2=float(row["shape_e2"]), tractor_sep=float(row["sep"]))
+        f.update(tractor_type=str(row["type"]).strip(), tractor_shape_r=parameter("shape_r"), tractor_sersic=parameter("sersic"),
+                 tractor_e1=parameter("shape_e1"), tractor_e2=parameter("shape_e2"), tractor_sep=float(row["sep"]))
     return f
 
 

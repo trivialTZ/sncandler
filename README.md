@@ -8,7 +8,7 @@
 **Give it a supernova's name. Get its host galaxy, spectra and ZTF light curve, with errors and sources.**
 
 [![CI](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml/badge.svg)](https://github.com/trivialTZ/sncandler/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.13.0-D97706)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.14.0-D97706)](CHANGELOG.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-2563EB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0D9488)](LICENSE)
 
@@ -86,7 +86,7 @@ Each picture is made by a script in [`examples/`](examples/README.md), from publ
 
 ## Tested against published data
 
-The table reports version 0.12.0 for hosts, masses, light-curve fits and line velocities, and 0.9.0 for large galaxies and ZTF images. Version 0.13.0 changes host searches and stellar masses. See the [validation record](docs/VALIDATION.md) and [upgrade notes](CHANGELOG.md#upgrading-from-012).
+The table reports version 0.12.0 for hosts, masses, light-curve fits and line velocities, and 0.9.0 for large galaxies and ZTF images. Later releases changed host searches, photometry and stellar masses. See the [validation record](docs/VALIDATION.md) and the upgrade notes for [0.13](CHANGELOG.md#upgrading-from-012) and [0.14](CHANGELOG.md#upgrading-from-013).
 
 | Question | Test | Result |
 |---|---|---|

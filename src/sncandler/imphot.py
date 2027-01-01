@@ -368,6 +368,20 @@ def psf_match(image, kernel):
 
 
 # ------------------------------------------------------------------ masks
+def _image_sources(cat, fields):
+    """Primary Tractor detections for masking or calibration, preserving missing values."""
+    from ._native import columns, text
+    from ._redshifts import positive_flag
+
+    t = columns(cat, (), "Tractor sources", optional=set(fields) | {"type", "ra", "dec", "brick_primary"})
+    if "brick_primary" in t:
+        t = t[positive_flag(text(t["brick_primary"]))].copy()
+    for key in ("type", "ref_cat"):
+        if key in t:
+            t[key] = text(t[key])
+    return t
+
+
 def star_radius_arcsec(gmag):
     """Mask radius for a Gaia star: 2" x 10^(0.12 (18 - G)), between 2" and 12"."""
     g = np.where(np.isfinite(gmag) & (np.asarray(gmag, float) > 0), gmag, 18.0)
@@ -376,16 +390,24 @@ def star_radius_arcsec(gmag):
 
 def stars_to_mask(cat, ra0, dec0):
     """Gaia point sources from a Tractor table (query.legacy_surveys) to mask: (ra, dec, radius").  A Gaia source within 1"
-    of (ra0, dec0) without significant parallax or proper motion (S/N <= 3) is the galaxy's nucleus and is kept."""
+    of (ra0, dec0) without significant parallax or proper motion (S/N <= 3) is the galaxy's nucleus and is kept.
+    Require a Gaia association. Use the minimum radius when the G magnitude is missing."""
+    from .sky import separation
+
     if cat is None or not len(cat):
         return np.zeros(0), np.zeros(0), np.zeros(0)
-    star = (cat.type.astype(str).str.strip() == "PSF").to_numpy() & cat.ref_cat.astype(str).str.strip().isin(["G2", "GE", "G3"]).to_numpy()
-
+    cat = _image_sources(cat, {"ref_cat", "gaia_phot_g_mean_mag", "pmra", "pmdec", "parallax",
+                               "pmra_ivar", "pmdec_ivar", "parallax_ivar"})
+    if not {"ref_cat", "type", "ra", "dec"} <= set(cat):
+        return np.zeros(0), np.zeros(0), np.zeros(0)
+    ra, dec = floats(cat.ra), floats(cat.dec)
+    good = np.isfinite(ra) & (np.abs(dec) <= 90.)
+    star = good & cat.type.eq("PSF").to_numpy(bool) & cat.ref_cat.isin(["G2", "GE", "G3"]).to_numpy(bool)
     x, y, plx = _astrometry.tractor_significance(cat)
     moving = (plx > 3) | (np.abs(x) > 3) | (np.abs(y) > 3)
-    from .sky import separation
-    star &= ~((separation(ra0, dec0, cat.ra.to_numpy(float), cat.dec.to_numpy(float)) <= 1.0) & ~moving)
-    return cat.ra.to_numpy(float)[star], cat.dec.to_numpy(float)[star], star_radius_arcsec(cat.gaia_phot_g_mean_mag.to_numpy(float)[star])
+    star[good] &= (separation(ra0, dec0, ra[good], dec[good]) > 1.0) | moving[good]
+    mag = floats(cat.gaia_phot_g_mean_mag) if "gaia_phot_g_mean_mag" in cat else np.full(len(cat), np.nan)
+    return ra[star], dec[star], star_radius_arcsec(mag[star])
 
 
 def disc_mask(shape, xs, ys, r_pix):
